@@ -1,0 +1,27 @@
+[package]
+name = "restai-client-embed"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Transport-free LLM conversion and billing for WASM and native clients"
+readme = "README.md"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["protocols"]
+protocols = ["protocol-openai", "protocol-anthropic", "protocol-gemini"]
+protocol-openai = ["restai-kernel/protocol-openai"]
+protocol-anthropic = ["restai-kernel/protocol-anthropic"]
+protocol-gemini = ["restai-kernel/protocol-gemini"]
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+restai-kernel = { path = "../kernel", default-features = false }
+wasm-bindgen = { version = "=0.2.129", optional = true }
+
+[[example]]
+name = "convert"
+required-features = ["protocol-openai", "protocol-anthropic"]

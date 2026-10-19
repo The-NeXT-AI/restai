@@ -1,0 +1,2074 @@
+//! One native HTTP execution pipeline, used by CLI and embedded gateways.
+//! Pure conversion/usage comes from restai-kernel; I/O and scheduling stay here.
+
+mod admission;
+use admission::RequestTicket;
+pub(crate) mod body;
+mod limits;
+mod media;
+mod operations;
+mod server_tools;
+mod transport;
+mod upstream;
+pub use limits::Resources;
+use limits::{BodyLease, Scope, ScopePermit};
+
+use body::{WireBody, event_batches, frames, full, json_body};
+
+use crate::{
+    Error, Result,
+    buffer::{BufferLease, BufferPool, PooledBytes},
+    config::{Config, Route},
+    plugin::{self, Filter, Registry, RequestContext},
+    protocol::{ProtocolAdapter, StreamDecoder, StreamEncoder},
+    sse,
+    state::Phase,
+};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use http::{Request, Response, StatusCode, header};
+use http_body::{Body as HttpBody, Frame};
+use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
+use serde_json::{Value, json};
+use std::{
+    convert::Infallible,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::OwnedSemaphorePermit,
+    time::{Instant, timeout},
+};
+
+// The default preserves the existing SDK body type; only the private wire path
+// uses scatter/gather data so one buffer chain becomes one HTTP chunk.
+pub type Body<D = Bytes> = UnsyncBoxBody<D, Error>;
+static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+struct PreparedRoute {
+    s3_audio: bool,
+    s3_video: bool,
+    access_route_id: Option<usize>,
+    config: Route,
+    label: Arc<str>,
+    effective_model: Option<Arc<str>>,
+    metering_model: Option<Arc<str>>,
+    client: Arc<dyn ProtocolAdapter>,
+    upstream: Arc<dyn ProtocolAdapter>,
+    headers: http::HeaderMap,
+    model_json: Option<Bytes>,
+    urls: [reqwest::Url; 2],
+    pools: [Option<Arc<transport::OriginPool>>; 2],
+    path_metadata: Option<crate::protocol::RequestMetadata>,
+    admission: Arc<Scope>,
+    reading_admission: Arc<Scope>,
+    upstream_admission: Arc<Scope>,
+}
+pub struct PreparedGateway {
+    server_tools: Option<Arc<crate::server_tools::Prepared>>,
+    access_lane: usize,
+    config: Config,
+    registry: Registry,
+    routes: Vec<PreparedRoute>,
+    routing: crate::routing::PreparedRouting,
+    metric_series: Vec<Option<Arc<crate::telemetry::Series>>>,
+    unmatched_metrics: Option<Arc<crate::telemetry::Series>>,
+    unmatched_label: Arc<str>,
+    metrics_key: Option<String>,
+    reporter: Option<Arc<crate::telemetry::FileReporter>>,
+    route_index: Option<std::collections::HashMap<String, usize>>,
+    http: Arc<transport::ClientPool>,
+    pool: Arc<BufferPool>,
+    pub(crate) resources: Arc<Resources>,
+    route_limit: usize,
+    reading_limit: usize,
+    upstream_limit: usize,
+    gateway_key: Option<String>,
+    media_store: Option<Arc<crate::storage::Store>>,
+    media_admission: Option<Arc<Scope>>,
+    access: Option<Arc<crate::access::PreparedAccess>>,
+    portal: Option<Arc<crate::portal::Portal>>,
+}
+struct Lifecycle {
+    // Provider completion and downstream delivery are independent. Once the
+    // complete source response has been validated, output-hook/encoding errors
+    // cannot revoke its trusted final usage. Stream parser errors still can.
+    upstream_complete: bool,
+    server_tool_run: bool,
+    server_tool_resources: Option<Box<server_tools::RunResources>>,
+    access: Option<RequestTicket>,
+    observation: Option<crate::telemetry::Observation>,
+    deployment: Option<crate::routing::Lease>,
+    ctx: RequestContext,
+    filters: Vec<Box<dyn Filter>>,
+    _permit: Option<OwnedSemaphorePermit>,
+    _scopes: smallvec::SmallVec<[ScopePermit; 2]>,
+    _body_budget: BodyLease,
+    observer: Option<Arc<dyn crate::Observer>>,
+}
+impl Drop for Lifecycle {
+    fn drop(&mut self) {
+        plugin::finalize(&mut self.ctx);
+        if self.ctx.state.phase() == Phase::Failed && !self.upstream_complete {
+            if let Some(a) = &mut self.access {
+                a.invalidate_usage();
+            }
+            if let Some(d) = &mut self.deployment {
+                d.invalidate_usage();
+            }
+            if let Some(o) = &mut self.observation
+                && !self.server_tool_run
+            {
+                o.report.usage_complete = false;
+            }
+        }
+        if let Some(deployment) = &mut self.deployment {
+            // Output hooks/encoding are gateway failures, not a reason to open
+            // the circuit for a provider that completed successfully.
+            deployment.finish(if self.upstream_complete {
+                Phase::Completed
+            } else {
+                self.ctx.state.phase()
+            });
+        }
+        if let Some(observation) = &mut self.observation {
+            observation.finish(self.ctx.state.phase());
+            if self.ctx.state.phase() == Phase::Failed && observation.report.error.is_none() {
+                observation.report.error = Some("upstream_or_stream_failure");
+            }
+            if let Some(access) = &self.access
+                && access.metered()
+            {
+                observation.usage(access.usage(), access.usage_complete());
+            }
+        }
+        for filter in self.filters.iter_mut().rev() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                filter.on_finish(&self.ctx)
+            }))
+            .is_err()
+            {
+                tracing::warn!("gateway finish hook panicked");
+            }
+        }
+        if let Some(observer) = &self.observer {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.on_finish(&self.ctx)
+            }));
+        }
+        tracing::info!(request_id=self.ctx.id,route=%self.ctx.route,phase=?self.ctx.state.phase(),elapsed_ms=self.ctx.started.elapsed().as_millis(),"request finalized");
+    }
+}
+// Transformed responses no longer borrow the upstream slab. Return it before
+// handing output to a potentially slow client; raw responses retain ownership.
+fn response_bytes(lease: BufferLease, transformed: Option<Bytes>) -> (Bytes, Option<PooledBytes>) {
+    if let Some(output) = transformed {
+        drop(lease);
+        (output, None)
+    } else {
+        let owner = lease.freeze();
+        (owner.bytes().clone(), Some(owner))
+    }
+}
+pub(crate) fn error_response(
+    error: &Error,
+    protocol: Option<&dyn ProtocolAdapter>,
+) -> Response<WireBody> {
+    let message = match error {
+        Error::Policy { reason, .. } => (*reason).into(),
+        Error::Invalid(m) | Error::Unsupported(m) => m.clone(),
+        Error::Limit(m) => format!("limit exceeded: {m}"),
+        Error::Timeout(m) => format!("timeout: {m}"),
+        Error::Busy => "gateway at capacity".into(),
+        Error::Json(_) | Error::CompatJson(_) => "invalid JSON request".into(),
+        _ => "upstream or gateway failure".into(),
+    };
+    let body = protocol.map_or_else(
+        || json!({"error":{"type":"gateway_error","message":message}}),
+        |adapter| adapter.error_body(error.status(), &message),
+    );
+    let mut builder = Response::builder().status(error.status());
+    if let Error::Policy { retry_after, .. } = error {
+        if let Some(seconds) = retry_after {
+            builder = builder.header(header::RETRY_AFTER, seconds.to_string());
+        }
+        if error.status() == StatusCode::UNAUTHORIZED {
+            builder = builder.header(header::WWW_AUTHENTICATE, "Bearer");
+        }
+    }
+    builder
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(full(Bytes::from(
+            crate::json::to_vec(&body).expect("serializable error"),
+        )))
+        .expect("static response")
+}
+impl Lifecycle {
+    async fn finish_accounting(&mut self) -> Result<()> {
+        if let Some(t) = &mut self.access {
+            t.finish().await?;
+        }
+        Ok(())
+    }
+    fn durable(&self) -> bool {
+        self.access.as_ref().is_some_and(|t| t.durable())
+    }
+
+    fn strict_metering(&self) -> bool {
+        self.access.as_ref().is_some_and(|a| a.metered())
+            || self
+                .deployment
+                .as_ref()
+                .is_some_and(|d| d.requires_metering())
+    }
+    fn wants_usage(&self) -> bool {
+        self.strict_metering() || self.observation.as_ref().is_some_and(|o| o.usage_enabled)
+    }
+    fn observe_usage(
+        &mut self,
+        record: &crate::billing::BillingRecord,
+        complete: bool,
+    ) -> Result<()> {
+        if let Some(a) = &mut self.access {
+            a.observe(record, complete)?;
+        }
+        if let Some(d) = &mut self.deployment {
+            d.observe(record, complete)?;
+        }
+        if let Some(o) = &mut self.observation {
+            o.usage(record, complete);
+        }
+        Ok(())
+    }
+}
+impl PreparedGateway {
+    /// Pin accepted routing policies/debt immediately before publishing a snapshot.
+    /// Native composition hosts must call this only after ALL workers prepare;
+    /// an abandoned candidate must never commit its new IDs to shared state.
+    pub fn commit_prepared_state(&self) {
+        self.resources.routing.commit(&self.routing);
+    }
+    pub async fn flush_telemetry(&self, grace: Duration) -> bool {
+        let Some(sink) = &self.reporter else {
+            return true;
+        };
+        sink.close();
+        let deadline = Instant::now() + grace;
+        while sink.pending() != 0 && sink.healthy() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        sink.pending() == 0 && sink.healthy()
+    }
+
+    pub fn deployment_status(&self) -> Vec<crate::routing::DeploymentStatus> {
+        self.routing.status()
+    }
+    pub fn metrics(&self) -> String {
+        let mut text = self.resources.telemetry.render();
+        if let Some(tools) = &self.server_tools {
+            text.push_str(&tools.shared.metrics());
+        }
+        use std::fmt::Write;
+        for (id, inflight) in self.routing.quota_status() {
+            let _ = writeln!(
+                text,
+                "restai_upstream_quota_inflight{{quota=\"{id}\"}} {inflight}"
+            );
+        }
+        for d in self.deployment_status() {
+            let id = d.id.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(
+                text,
+                "restai_deployment_inflight{{deployment=\"{id}\"}} {}\nrestai_deployment_failures_total{{deployment=\"{id}\"}} {}\nrestai_deployment_dispatches_total{{deployment=\"{id}\"}} {}\nrestai_deployment_rejections_total{{deployment=\"{id}\"}} {}",
+                d.inflight, d.failures, d.dispatched, d.rejected
+            );
+        }
+        let _ = writeln!(
+            text,
+            "restai_buffered_body_bytes {}\nrestai_inflight_requests {}\nrestai_reading_requests {}\nrestai_upstream_drains {}\nrestai_ready {}",
+            self.resources.bodies.used(),
+            self.config.max_inflight - self.resources.inflight.available_permits(),
+            self.config.max_reading - self.resources.reading.available_permits(),
+            self.resources.tasks.status().upstream_drains,
+            u8::from(self.ready())
+        );
+        if let Some(sink) = &self.reporter {
+            let _ = writeln!(
+                text,
+                "restai_telemetry_exporter_healthy {}\nrestai_telemetry_exporter_pending {}\nrestai_telemetry_exporter_dropped_total {}",
+                u8::from(sink.healthy()),
+                sink.pending(),
+                sink.dropped()
+            );
+        }
+        if let Some(a) = self.accounting_status() {
+            let _ = writeln!(
+                text,
+                "restai_accounting_pending {}\nrestai_accounting_healthy {}\nrestai_accounting_unknown_total {}\nrestai_accounting_settled_total {}",
+                a.pending,
+                u8::from(a.healthy),
+                a.unknown,
+                a.settled
+            );
+        }
+        text
+    }
+    pub fn ready(&self) -> bool {
+        self.accounting_status()
+            .is_none_or(|s| s.healthy && !s.closed)
+            && (!self.config.observability.readiness_requires_deployments || self.routing.ready())
+    }
+    pub fn metrics_authorized(&self, headers: &http::HeaderMap) -> bool {
+        let mut h = headers.get_all(header::AUTHORIZATION).iter();
+        let supplied = h
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        h.next().is_none()
+            && self
+                .metrics_key
+                .as_ref()
+                .zip(supplied)
+                .is_some_and(|(key, v)| constant_time_eq(key.as_bytes(), v.as_bytes()))
+    }
+
+    pub fn accounting_status(&self) -> Option<crate::access::AccountingStatus> {
+        self.portal
+            .as_ref()
+            .map(|p| p.status())
+            .or_else(|| self.access.as_ref().and_then(|a| a.accounting_status()))
+    }
+
+    pub(crate) fn server_tools_config(
+        &self,
+    ) -> Option<Arc<crate::server_tools::ServerToolsConfig>> {
+        self.registry.server_tools().cloned()
+    }
+    pub(crate) fn has_protocol(&self, name: &str) -> bool {
+        self.registry.adapter(name).is_ok()
+    }
+
+    pub(crate) fn prepare(
+        config: Config,
+        registry: Registry,
+        resources: Arc<Resources>,
+        previous: Option<&Self>,
+        secrets: &crate::config::secrets::ResolvedSecrets,
+    ) -> Result<Arc<Self>> {
+        config.validate(&registry)?;
+        let server_tools = registry
+            .server_tools()
+            .map(|tools| {
+                crate::server_tools::Prepared::prepare(
+                    tools.clone(),
+                    &config,
+                    secrets,
+                    &resources.server_tools,
+                )
+            })
+            .transpose()?;
+        let media_store = config
+            .media_storage
+            .as_ref()
+            .map(|c| {
+                crate::storage::Store::prepare(
+                    c,
+                    secrets,
+                    previous
+                        .filter(|p| {
+                            p.config.connect_timeout_secs == config.connect_timeout_secs
+                                && p.config.upstream_ca_file == config.upstream_ca_file
+                        })
+                        .and_then(|p| p.media_store.as_ref()),
+                    &config,
+                )
+            })
+            .transpose()?;
+        let media_admission = config
+            .media_storage
+            .as_ref()
+            .map(|_| resources.upstream("s3:media-storage"));
+        let http = transport::ClientPool::prepare(&config, previous.map(|old| &old.http))?;
+        let (routing, expanded) =
+            crate::routing::PreparedRouting::prepare(&config, &registry, &resources.routing)?;
+        let base_count = config.routes.len();
+        let all_routes: Vec<_> = config.routes.iter().chain(expanded.iter()).collect();
+        let mut routes = all_routes
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(route_index, r)| {
+                let upstream = registry.adapter(&r.upstream_protocol)?;
+                let key = r
+                    .api_key_env
+                    .as_deref()
+                    .map(|name| secrets.get(name))
+                    .transpose()?;
+                let urls = upstream.upstream_urls(
+                    reqwest::Url::parse(&r.upstream_url).expect("validated URL"),
+                    r.upstream_model.as_deref(),
+                )?;
+                let headers = upstream.upstream_headers(key.as_deref())?;
+                Ok(PreparedRoute {
+                    s3_audio: config
+                        .media_storage
+                        .as_ref()
+                        .is_some_and(|s| s.audio_routes.contains(&r.path)),
+                    s3_video: config
+                        .media_storage
+                        .as_ref()
+                        .is_some_and(|s| s.video_routes.contains(&r.path)),
+                    access_route_id: None,
+                    config: r.clone(),
+                    label: r.path.as_str().into(),
+                    metering_model: routing.metering_model(route_index).map(Arc::from),
+                    effective_model: r.upstream_model.as_deref().map(Arc::from).or_else(|| {
+                        upstream
+                            .path_metadata(urls[0].path())
+                            .ok()
+                            .flatten()
+                            .map(|m| Arc::from(m.model))
+                    }),
+                    pools: [http.origin(&urls[0]), http.origin(&urls[1])],
+                    urls,
+                    admission: resources.route(&r.path),
+                    reading_admission: resources.reader(&r.path),
+                    upstream_admission: resources.upstream(
+                        &reqwest::Url::parse(&r.upstream_url)
+                            .expect("validated URL")
+                            .origin()
+                            .ascii_serialization(),
+                    ),
+                    path_metadata: registry
+                        .adapter(&r.client_protocol)?
+                        .path_metadata(&r.path)?,
+                    client: registry.adapter(&r.client_protocol)?,
+                    upstream,
+                    headers,
+                    model_json: r
+                        .upstream_model
+                        .as_ref()
+                        .map(crate::json::to_vec)
+                        .transpose()?
+                        .map(Bytes::from),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let gateway_key = config
+            .gateway_api_key_env
+            .as_deref()
+            .map(|name| secrets.get(name))
+            .transpose()?;
+        let origin_count = all_routes
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(i, _)| *i >= base_count || !routing.has_path(*i))
+            .map(|(_, r)| {
+                reqwest::Url::parse(&r.upstream_url)
+                    .expect("validated URL")
+                    .origin()
+                    .ascii_serialization()
+            })
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let reading_limit = config.max_reading.div_ceil(config.routes.len());
+        let route_limit = config
+            .max_route_inflight
+            .unwrap_or_else(|| config.max_inflight.div_ceil(config.routes.len()));
+        let upstream_limit = config
+            .max_upstream_inflight
+            .unwrap_or_else(|| config.max_inflight.div_ceil(origin_count));
+        let access_lane = previous
+            .map(|p| p.access_lane)
+            .unwrap_or_else(|| resources.next_access_lane.fetch_add(1, Ordering::Relaxed));
+        let portal = config
+            .portal
+            .as_ref()
+            .map(|p| {
+                crate::portal::Portal::prepare(
+                    p,
+                    secrets.get(&p.service_token_env)?,
+                    &resources.portal,
+                )
+            })
+            .transpose()?;
+        if config.portal.is_none()
+            && resources
+                .portal
+                .lock()
+                .map_err(|_| Error::Config("portal state poisoned".into()))?
+                .is_some()
+        {
+            return Err(Error::Config("disabling portal requires restart".into()));
+        }
+        let access = config
+            .access
+            .as_ref()
+            .map(|a| {
+                crate::access::PreparedAccess::prepare(
+                    a,
+                    secrets,
+                    &resources.access,
+                    access_lane,
+                    &config.routes,
+                )
+            })
+            .transpose()?;
+        if config.access.is_none()
+            && resources
+                .access
+                .lock()
+                .map_err(|_| Error::Config("access state poisoned".into()))?
+                .is_some()
+        {
+            return Err(Error::Config(
+                "disabling access requires a new instance".into(),
+            ));
+        }
+        for route in &mut routes {
+            route.access_route_id = access.as_ref().and_then(|p| p.route_id(&route.config.path));
+        }
+        let route_index = if base_count >= 8 {
+            Some(
+                routes
+                    .iter()
+                    .take(base_count)
+                    .enumerate()
+                    .map(|(i, r)| (r.config.path.clone(), i))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let metric_series = config
+            .routes
+            .iter()
+            .map(|r| {
+                if config.observability.enabled {
+                    resources.telemetry.series(&r.path).map(Some)
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let unmatched_metrics = if config.observability.enabled {
+            Some(resources.telemetry.series("__unmatched__")?)
+        } else {
+            None
+        };
+        // Accounting startup may have created a previously absent journal; check
+        // physical aliases again before opening a best-effort telemetry writer.
+        config.observability.validate(&config)?;
+        let reporter = resources.telemetry.reporter(&config.observability)?;
+        let metrics_key = config
+            .observability
+            .metrics_key_env
+            .as_deref()
+            .map(|k| secrets.get(k))
+            .transpose()?;
+        if let (Some(metrics), Some(portal)) = (&metrics_key, &config.portal)
+            && constant_time_eq(
+                metrics.as_bytes(),
+                secrets.get(&portal.service_token_env)?.as_bytes(),
+            )
+        {
+            return Err(Error::Config(
+                "metrics credentials cannot equal portal service credentials".into(),
+            ));
+        }
+        if metrics_key
+            .as_ref()
+            .zip(gateway_key.as_ref())
+            .is_some_and(|(metrics, api)| constant_time_eq(metrics.as_bytes(), api.as_bytes()))
+        {
+            return Err(Error::Config(
+                "metrics credentials cannot equal gateway credentials".into(),
+            ));
+        }
+
+        Ok(Arc::new(Self {
+            server_tools,
+            routing,
+            metric_series,
+            unmatched_metrics,
+            unmatched_label: "__unmatched__".into(),
+            metrics_key,
+            reporter,
+            route_index,
+            access_lane,
+            access,
+            portal,
+            pool: previous
+                .filter(|old| {
+                    old.config.buffer_size == config.buffer_size
+                        && old.config.cached_buffers == config.cached_buffers
+                })
+                .map(|old| old.pool.clone())
+                .unwrap_or_else(|| BufferPool::new(config.buffer_size, config.cached_buffers)),
+            resources,
+            route_limit,
+            reading_limit,
+            upstream_limit,
+            config,
+            registry,
+            routes,
+            http,
+            gateway_key,
+            media_store,
+            media_admission,
+        }))
+    }
+    pub async fn handle<B>(
+        self: Arc<Self>,
+        req: Request<B>,
+        observer: Option<Arc<dyn crate::Observer>>,
+    ) -> std::result::Result<Response<WireBody>, Infallible>
+    where
+        B: HttpBody<Data = Bytes> + Send + 'static,
+        B::Error: Send,
+    {
+        let index = self.route_index.as_ref().map_or_else(
+            || {
+                self.routes
+                    .iter()
+                    .take(self.config.routes.len())
+                    .position(|r| r.config.path == req.uri().path())
+            },
+            |index| index.get(req.uri().path()).copied(),
+        );
+        let index = index.or_else(|| {
+            self.routes
+                .iter()
+                .take(self.config.routes.len())
+                .position(|r| {
+                    r.client.operation().is_some()
+                        && crate::protocol::operations::resource_id(
+                            &r.config.path,
+                            req.uri().path(),
+                        )
+                        .is_some()
+                })
+        });
+        let reports = observer.as_ref().is_some_and(|o| o.reports_enabled());
+        let id = REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        let trace = if self.config.observability.trace_context {
+            crate::telemetry::TraceContext::from_parent(
+                req.headers()
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok()),
+            )
+        } else {
+            None
+        };
+        let mut observation =
+            if self.config.observability.enabled || reports || self.reporter.is_some() {
+                Some(crate::telemetry::Observation::new(
+                    id,
+                    index
+                        .map(|i| self.routes[i].label.clone())
+                        .unwrap_or_else(|| self.unmatched_label.clone()),
+                    trace,
+                    index
+                        .and_then(|i| self.metric_series[i].clone())
+                        .or_else(|| self.unmatched_metrics.clone()),
+                    self.access_lane,
+                    if reports { observer.clone() } else { None },
+                    self.config.observability.usage,
+                ))
+            } else {
+                None
+            };
+        if let Some(o) = &mut observation {
+            o.reporter = self.reporter.clone();
+        }
+        let Some(index) = index else {
+            if let Some(o) = &mut observation {
+                o.report.status = 404;
+                o.report.phase = "failed";
+                o.report.error = Some("route_not_found");
+            }
+            return Ok(Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header("x-request-id", id.to_string())
+                .body(full(Bytes::from_static(b"not found")))
+                .expect("static response"));
+        };
+        let protocol = self.routes[index].client.clone();
+        let result = self
+            .clone()
+            .proxy(index, req, observer, &mut observation, id)
+            .await;
+        let mut response = match result {
+            Ok(response) => {
+                if let Some(o) = &mut observation {
+                    o.report.status = response.status().as_u16();
+                    o.report.phase = if response.status().is_success() {
+                        "completed"
+                    } else {
+                        "failed"
+                    };
+                }
+                response
+            }
+            Err(error) => {
+                if let Some(o) = &mut observation {
+                    o.error(&error);
+                }
+                tracing::warn!(kind=?error.status(),"request rejected or upstream failed");
+                error_response(&error, Some(protocol.as_ref()))
+            }
+        };
+        if !response.headers().contains_key("x-request-id") {
+            response.headers_mut().insert(
+                "x-request-id",
+                id.to_string().parse().expect("numeric request id"),
+            );
+        }
+        Ok(response)
+    }
+    async fn proxy<B>(
+        self: Arc<Self>,
+        index: usize,
+        req: Request<B>,
+        observer: Option<Arc<dyn crate::Observer>>,
+        observation: &mut Option<crate::telemetry::Observation>,
+        id: u64,
+    ) -> Result<Response<WireBody>>
+    where
+        B: HttpBody<Data = Bytes> + Send + 'static,
+        B::Error: Send,
+    {
+        let route = &self.routes[index];
+        let c = &self.config;
+        let allowed_method = route.client.operation().map_or("POST", |s| s.method());
+        if !route
+            .client
+            .operation()
+            .map_or(req.method().as_str() == allowed_method, |s| {
+                s.allows_method(req.method().as_str())
+            })
+        {
+            return Ok(Response::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .header(
+                    header::ALLOW,
+                    route
+                        .client
+                        .operation()
+                        .map_or(allowed_method, |s| s.allow()),
+                )
+                .body(full(Bytes::new()))
+                .expect("static response"));
+        }
+        let mut access = if let Some(plan) = &self.access {
+            plan.admit_peer(req.extensions().get::<crate::access::TransportPeer>())
+                .map_err(crate::access::Rejection::error)?;
+            let key = plan
+                .authenticate_index(req.headers(), route.access_route_id)
+                .map_err(crate::access::Rejection::error)?;
+            if let Some(o) = observation {
+                let (tenant, credential) = plan.identity(key);
+                o.report.tenant_id = Some(tenant);
+                o.report.credential_id = Some(credential);
+            }
+            Some(RequestTicket::Local(
+                plan.begin(key).map_err(crate::access::Rejection::error)?,
+            ))
+        } else if let Some(portal) = &self.portal {
+            Some(RequestTicket::Portal(
+                portal
+                    .authenticate(req.headers(), &route.config.path)
+                    .await?,
+            ))
+        } else {
+            None
+        };
+        if let Some(key) = &self.gateway_key {
+            let supplied = req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "));
+            if !supplied.is_some_and(|s| constant_time_eq(s.as_bytes(), key.as_bytes())) {
+                return Ok(Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .body(full(Bytes::from_static(b"unauthorized")))
+                    .expect("static response"));
+            }
+        }
+        if route.client.operation().is_none()
+            && !req
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| {
+                    s.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .eq_ignore_ascii_case("application/json")
+                })
+        {
+            return Err(Error::Invalid(
+                "Content-Type must be application/json".into(),
+            ));
+        }
+        if let Some(spec) = route.client.operation()
+            && req.method() == http::Method::POST
+        {
+            let ct = req
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if route.s3_audio && !ct.eq_ignore_ascii_case("application/json") {
+                return Err(Error::Unsupported("S3 audio route requires a JSON file.object reference; upload directly to its presigned S3 URL".into()));
+            }
+            if !(ct.eq_ignore_ascii_case("application/json")
+                || spec.upload() && ct.eq_ignore_ascii_case("multipart/form-data"))
+            {
+                return Err(Error::Invalid(
+                    "operation requires JSON or its supported multipart upload".into(),
+                ));
+            }
+        }
+        if req
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .is_some_and(|v| v != "identity")
+        {
+            return Err(Error::Invalid(
+                "compressed requests are not supported".into(),
+            ));
+        }
+        if req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_some_and(|n| n > c.max_request_bytes as u64)
+        {
+            return Err(Error::Limit("request body bytes"));
+        }
+        let mut ctx = RequestContext::new(id, route.config.path.clone());
+        if let Some(host) = req.extensions().get::<crate::HostContext>() {
+            ctx.metadata = host.metadata.clone();
+        }
+        if let (Some(access), Some(o)) = (&access, observation.as_mut()) {
+            let (tenant, key) = access.identity();
+            o.report.tenant_id = Some(tenant);
+            o.report.credential_id = Some(key);
+        }
+        let mut slot = Some(Lifecycle {
+            upstream_complete: false,
+            server_tool_run: false,
+            server_tool_resources: None,
+            observation: observation.take(),
+            deployment: None,
+            access: access.take(),
+            ctx,
+            filters: self.registry.filters(&route.config.filters)?,
+            _permit: None,
+            _scopes: smallvec::SmallVec::new(),
+            _body_budget: self.resources.bodies.lease(),
+            observer,
+        });
+        let result = self.execute(index, req, &mut slot).await;
+        if let Err(error) = &result
+            && let Some(life) = slot.as_mut()
+        {
+            let _ = life.ctx.state.advance(Phase::Failed);
+            if let Some(o) = &mut life.observation {
+                o.error(error);
+            }
+        }
+        result
+    }
+    async fn execute<B>(
+        self: Arc<Self>,
+        index: usize,
+        req: Request<B>,
+        slot: &mut Option<Lifecycle>,
+    ) -> Result<Response<WireBody>>
+    where
+        B: HttpBody<Data = Bytes> + Send + 'static,
+        B::Error: Send,
+    {
+        let route = &self.routes[index];
+        let c = &self.config;
+        let reading_scope = route.reading_admission.acquire(self.reading_limit)?;
+        let reading = self
+            .resources
+            .reading
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Busy)?;
+        let mut request_budget = self.resources.bodies.lease();
+        let life = slot.as_mut().expect("request lifecycle");
+        let id = life.ctx.id;
+        life.ctx.state.advance(Phase::Reading)?;
+        let operation_head = route
+            .client
+            .operation()
+            .map(|_| operations::RequestHead::new(&req));
+        let mut body = Box::pin(req.into_body());
+        let mut lease = self.pool.checkout();
+        timeout(Duration::from_secs(c.body_timeout_secs), async {
+            while let Some(frame) = body.frame().await {
+                let frame =
+                    frame.map_err(|_| Error::Invalid("incomplete HTTP request body".into()))?;
+                if let Ok(bytes) = frame.into_data() {
+                    if lease.data_mut().len().saturating_add(bytes.len()) > c.max_request_bytes {
+                        return Err(Error::Limit("request body bytes"));
+                    }
+                    request_budget.resize(lease.data_mut().len() + bytes.len())?;
+                    lease.data_mut().extend_from_slice(&bytes);
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::Timeout("request body"))??;
+        drop(reading);
+        drop(reading_scope);
+        if let Some(access) = &mut life.access {
+            access.end_reading();
+        }
+        // A partial/slow upload never reserves an upstream execution slot.
+        life._scopes
+            .push(route.admission.acquire(self.route_limit)?);
+
+        life._permit = Some(
+            self.resources
+                .inflight
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::Busy)?,
+        );
+        if let Some(o) = &mut life.observation {
+            o.report.request_bytes = lease.data_mut().len() as u64;
+        }
+        if let Some(head) = operation_head {
+            return self
+                .clone()
+                .execute_operation(index, head, lease, request_budget, slot)
+                .await;
+        }
+        if self.access.is_some() || self.portal.is_some() {
+            crate::json::with_slice(
+                lease.data_mut(),
+                crate::protocol::media::reject_shared_references,
+            )?;
+        }
+        #[cfg(feature = "protocol-gemini")]
+        if (self.access.is_some() || self.portal.is_some())
+            && route.client.name() == "gemini-interactions"
+        {
+            crate::json::with_slice(
+                lease.data_mut(),
+                crate::protocol::interactions::validate_shared_request,
+            )?;
+        }
+        let request_filters = life.filters.iter().any(|f| f.needs_request_json());
+        let native_identity = route
+            .client
+            .passthrough_metadata(lease.data_mut(), &route.config.path)?;
+        if native_identity.is_some()
+            && (route.config.upstream_model.is_some()
+                || route.config.client_protocol != route.config.upstream_protocol
+                || request_filters
+                || self.routing.has_path(index))
+        {
+            return Err(Error::Unsupported("native agent requests require a fixed same-protocol route without model aliases, model routing or request hooks".into()));
+        }
+        let mut filtered_input = if request_filters {
+            let mut input: Value = crate::json::from_mut_slice(lease.data_mut())?;
+            if !input.is_object() {
+                return Err(Error::Invalid("request JSON must be object".into()));
+            }
+            for filter in &mut life.filters {
+                if filter.needs_request_json() {
+                    if filter.asynchronous() {
+                        filter.on_request_async(&mut life.ctx, &mut input).await?;
+                    } else {
+                        filter.on_request(&mut life.ctx, &mut input)?;
+                    }
+                }
+            }
+            if !input.is_object() {
+                return Err(Error::Invalid("plugin request must remain object".into()));
+            }
+            Some(input)
+        } else {
+            None
+        };
+        if (self.access.is_some() || self.portal.is_some())
+            && let Some(input) = &filtered_input
+        {
+            crate::protocol::media::reject_shared_references(crate::json::Ref::Compat(input))?;
+        }
+        #[cfg(feature = "protocol-gemini")]
+        if route.client.name() == "gemini-interactions"
+            && let Some(input) = &filtered_input
+        {
+            // Hooks may change provider identities or storage flags. Check the
+            // effective input again rather than trusting the pre-hook proof.
+            if self.access.is_some() || self.portal.is_some() {
+                crate::protocol::interactions::validate_shared_request(crate::json::Ref::Compat(
+                    input,
+                ))?;
+            }
+            if input.get("agent").is_some() {
+                return Err(Error::Unsupported(
+                    "request hooks cannot introduce native agent execution".into(),
+                ));
+            }
+        }
+        if let Some(tools) = &self.server_tools
+            && (tools.wants_request(&route.config.path, lease.data_mut())
+                || filtered_input
+                    .as_ref()
+                    .is_some_and(|v| v.get("_restai").is_some())
+                    && tools.wants_request(&route.config.path, b"_restai"))
+        {
+            let mut input = if let Some(input) = filtered_input.take() {
+                input
+            } else {
+                crate::json::from_slice(lease.data_mut())?
+            };
+            let selection = tools.select(
+                &route.config.path,
+                &mut input,
+                life.access.as_ref().map(|a| a.identity()),
+            )?;
+            if let Some(selection) = selection {
+                if let Some(meta) = &route.path_metadata {
+                    input["model"] = json!(meta.model);
+                    input["stream"] = json!(meta.stream);
+                }
+                let request = route.client.decode_request(input)?;
+                drop(lease);
+                drop(request_budget);
+                return self
+                    .clone()
+                    .execute_server_tools(index, selection, request, slot)
+                    .await;
+            }
+            filtered_input = Some(input);
+        }
+        let mut routing_canonical = if self.routing.has_path(index)
+            && (route.client.builtin_protocol().is_none() || route.client.asynchronous())
+        {
+            let input = if let Some(input) = filtered_input.take() {
+                input
+            } else {
+                crate::json::from_mut_slice(lease.data_mut())?
+            };
+            Some(if route.client.asynchronous() {
+                route.client.decode_request_async(input).await?
+            } else {
+                route.client.decode_request(input)?
+            })
+        } else {
+            None
+        };
+        let mut routing_scan = None;
+        let selected = if self.routing.has_path(index) {
+            let input_bytes: &[u8] = lease.data_mut();
+            let filtered_metadata = if let Some(canonical) = &routing_canonical {
+                Some(crate::protocol::RequestMetadata {
+                    model: canonical.model.clone(),
+                    stream: canonical.stream,
+                    include_usage: canonical.include_usage,
+                })
+            } else if let Some(input) = &filtered_input {
+                Some(if route.client.asynchronous() {
+                    route
+                        .client
+                        .request_metadata_async(input, &route.config.path)
+                        .await?
+                } else {
+                    route.client.request_metadata(input, &route.config.path)?
+                })
+            } else {
+                None
+            };
+            let scanned = if filtered_metadata.is_none() && route.path_metadata.is_none() {
+                Some(crate::json::raw::scan(input_bytes, None)?)
+            } else {
+                None
+            };
+            let model = filtered_metadata
+                .as_ref()
+                .or(route.path_metadata.as_ref())
+                .map(|m| m.model.as_str())
+                .or_else(|| scanned.as_ref().map(|m| m.model.as_ref()))
+                .expect("routing metadata");
+            let output_cap = if self.routing.has_token_limits(index) {
+                if let Some(canonical) = &routing_canonical {
+                    canonical.max_tokens
+                } else if let Some(input) = &filtered_input {
+                    route.client.output_limit(crate::json::Ref::Compat(input))
+                } else {
+                    crate::json::with_slice(input_bytes, |v| Ok(route.client.output_limit(v)))?
+                }
+            } else {
+                None
+            };
+            let selection = self
+                .routing
+                .select_with(index, model, output_cap, |target| {
+                    let target = &self.routes[target];
+                    life.access.as_ref().is_none_or(|a| {
+                        a.allows_model(
+                            target
+                                .metering_model
+                                .as_deref()
+                                .or(target.effective_model.as_deref())
+                                .unwrap_or(model),
+                        )
+                    })
+                })?;
+            if let Some(o) = &mut life.observation {
+                o.report.deployment = Some(selection.lease.id());
+                o.report.client_model = Some(selection.model.clone());
+            }
+            life.deployment = Some(selection.lease);
+            let chosen = &self.routes[selection.route];
+            if chosen.config.client_protocol == chosen.config.upstream_protocol
+                && !request_filters
+                && chosen.client.builtin_protocol().is_some()
+                && !chosen.client.asynchronous()
+                && !chosen.upstream.asynchronous()
+            {
+                routing_scan = scanned.map(crate::json::raw::Metadata::into_owned);
+            }
+            selection.route
+        } else {
+            index
+        };
+        let route = &self.routes[selected];
+        // Acquire the selected origin, not the legacy placeholder's origin.
+        life._scopes
+            .push(route.upstream_admission.acquire(self.upstream_limit)?);
+        let model_in_path = route.path_metadata.is_some();
+        let convert = route.config.client_protocol != route.config.upstream_protocol
+            || route.client.asynchronous()
+            || route.upstream.asynchronous()
+            || route.client.builtin_protocol().is_none()
+            || route.upstream.builtin_protocol().is_none();
+
+        let force_upstream_usage = route.upstream.name() == "openai"
+            && (life.access.as_ref().is_some_and(|a| a.requires_metering())
+                || life
+                    .deployment
+                    .as_ref()
+                    .is_some_and(|d| d.requires_metering()));
+        let mut request_owner = None;
+        let (metadata, chain) = if let Some(mut canonical) = routing_canonical.take() {
+            let metadata = crate::protocol::RequestMetadata {
+                model: canonical.model.clone(),
+                stream: canonical.stream,
+                include_usage: canonical.include_usage,
+            };
+            canonical.stream = route.config.stream.unwrap_or(metadata.stream);
+            canonical.include_usage |= force_upstream_usage;
+            if let Some(model) = &route.config.upstream_model {
+                canonical.model = model.clone();
+            }
+            let output = if route.upstream.asynchronous() {
+                route.upstream.encode_request_async(&canonical).await?
+            } else {
+                route.upstream.encode_request(&canonical)?
+            };
+            let chain = Bytes::from(crate::json::to_vec(&output)?).into();
+            drop(lease);
+            (metadata, chain)
+        } else if !convert && !request_filters && route.client.builtin_protocol().is_some() {
+            let body = lease.freeze();
+            let native = native_identity;
+            if native.is_some() && route.config.upstream_model.is_some() {
+                return Err(Error::Invalid(
+                    "native agent requests cannot use an upstream_model alias".into(),
+                ));
+            }
+            let path_model = native
+                .as_ref()
+                .or(route.path_metadata.as_ref())
+                .map(|meta| meta.model.as_str());
+            let raw = if let Some(scan) = routing_scan.take() {
+                scan
+            } else {
+                crate::json::raw::scan(body.bytes(), path_model)?
+            };
+            let chain = crate::json::raw::rewrite_cached_with_usage(
+                body.bytes().clone(),
+                &raw,
+                if model_in_path {
+                    None
+                } else {
+                    route
+                        .config
+                        .upstream_model
+                        .as_deref()
+                        .zip(route.model_json.as_ref())
+                },
+                if model_in_path {
+                    None
+                } else {
+                    route.config.stream
+                },
+                force_upstream_usage && route.config.stream.unwrap_or(raw.stream),
+                c.max_request_bytes,
+            )?;
+            let metadata = crate::protocol::RequestMetadata {
+                model: raw.model.into_owned(),
+                stream: if model_in_path {
+                    route.path_metadata.as_ref().expect("path metadata").stream
+                } else {
+                    raw.stream
+                },
+                include_usage: raw.include_usage,
+            };
+            request_owner = Some(body);
+            (metadata, chain)
+        } else if convert && !request_filters {
+            if lease.data_mut().len() >= c.json_offload_threshold_bytes
+                && route.client.builtin_protocol().is_some()
+                && route.upstream.builtin_protocol().is_some()
+                && !route.client.asynchronous()
+                && !route.upstream.asynchronous()
+            {
+                let job = self
+                    .resources
+                    .json_jobs
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::Busy)?;
+                let client = route.client.clone();
+                let upstream = route.upstream.clone();
+                let config = route.config.clone();
+                let activity = self
+                    .resources
+                    .tasks
+                    .enter(crate::integrations::tasks::Kind::Json);
+                let (metadata, chain, budget) = tokio::task::spawn_blocking(move || {
+                    let _activity = activity;
+                    let _job = job;
+                    let (metadata, mut canonical) =
+                        client.decode_request_buffer(lease.data_mut(), &config.path)?;
+                    canonical.stream = config.stream.unwrap_or(metadata.stream);
+                    canonical.include_usage |= force_upstream_usage;
+                    if let Some(model) = config.upstream_model {
+                        canonical.model = model;
+                    }
+                    let output = upstream.encode_request(&canonical)?;
+                    let output = Bytes::from(crate::json::to_vec(&output)?);
+                    drop(lease);
+                    drop(canonical);
+                    request_budget.resize(output.len())?;
+                    Ok::<_, Error>((
+                        metadata,
+                        crate::buffer::BufferChain::from(output),
+                        request_budget,
+                    ))
+                })
+                .await
+                .map_err(|_| Error::Protocol("request conversion task failed".into()))??;
+                request_budget = budget;
+                (metadata, chain)
+            } else {
+                let (metadata, mut canonical) = if route.client.asynchronous() {
+                    route
+                        .client
+                        .decode_request_buffer_async(lease.data_mut(), &route.config.path)
+                        .await?
+                } else {
+                    route
+                        .client
+                        .decode_request_buffer(lease.data_mut(), &route.config.path)?
+                };
+                canonical.stream = route.config.stream.unwrap_or(metadata.stream);
+                canonical.include_usage |= force_upstream_usage;
+                if let Some(model) = &route.config.upstream_model {
+                    canonical.model = model.clone();
+                }
+                let output = if route.upstream.asynchronous() {
+                    route.upstream.encode_request_async(&canonical).await?
+                } else {
+                    route.upstream.encode_request(&canonical)?
+                };
+                let mut chain = crate::buffer::BufferChain::default();
+                chain.push(Bytes::from(crate::json::to_vec(&output)?));
+                drop(lease);
+                (metadata, chain)
+            }
+        } else {
+            let mut input = filtered_input.take().expect("filtered request JSON");
+            let mut decoded = if route.client.asynchronous() {
+                Some(route.client.decode_request_async(input.clone()).await?)
+            } else {
+                None
+            };
+            let metadata = if let Some(request) = &decoded {
+                crate::protocol::RequestMetadata {
+                    model: request.model.clone(),
+                    stream: request.stream,
+                    include_usage: request.include_usage,
+                }
+            } else {
+                route.client.request_metadata(&input, &route.config.path)?
+            };
+            let stream = route.config.stream.unwrap_or(metadata.stream);
+            let output = if convert {
+                if model_in_path {
+                    input["model"] = json!(metadata.model);
+                    input["stream"] = json!(stream);
+                }
+                let mut canonical = if let Some(request) = decoded.take() {
+                    request
+                } else {
+                    route.client.decode_request(input)?
+                };
+                canonical.stream = stream;
+                canonical.include_usage |= force_upstream_usage;
+                if let Some(model) = &route.config.upstream_model {
+                    canonical.model = model.clone();
+                }
+                if route.upstream.asynchronous() {
+                    route.upstream.encode_request_async(&canonical).await?
+                } else {
+                    route.upstream.encode_request(&canonical)?
+                }
+            } else {
+                if force_upstream_usage && stream {
+                    if input
+                        .get("stream_options")
+                        .is_some_and(|v| !v.is_object() && !v.is_null())
+                    {
+                        return Err(Error::Invalid("stream_options must be object".into()));
+                    }
+                    input["stream_options"]["include_usage"] = json!(true);
+                }
+                if !model_in_path {
+                    if let Some(model) = &route.config.upstream_model {
+                        input["model"] = json!(model);
+                    }
+                    if route.config.stream.is_some() {
+                        input["stream"] = json!(stream);
+                    }
+                }
+                input
+            };
+            let mut chain = crate::buffer::BufferChain::default();
+            chain.push(Bytes::from(crate::json::to_vec(&output)?));
+            drop(lease);
+            (metadata, chain)
+        };
+        life.ctx.state.advance(Phase::Routing)?;
+        let model = metadata.model;
+        let stream = route.config.stream.unwrap_or(metadata.stream);
+        let include_usage = metadata.include_usage;
+        if model.is_empty() || model.len() > 256 {
+            return Err(Error::Invalid("model must have 1..=256 bytes".into()));
+        }
+        life.ctx.client_model = model.clone();
+        if let Some(o) = &mut life.observation {
+            o.report.upstream_model = route.effective_model.clone();
+            o.report.metering_model = route
+                .metering_model
+                .clone()
+                .or_else(|| o.report.upstream_model.clone());
+            if o.exports_reports() {
+                if o.report.client_model.is_none() {
+                    o.report.client_model = Some(model.as_str().into());
+                }
+                if o.report.upstream_model.is_none() {
+                    o.report.upstream_model = o.report.client_model.clone();
+                }
+                if o.report.metering_model.is_none() {
+                    o.report.metering_model = o.report.upstream_model.clone();
+                }
+            }
+        }
+        let output_len = chain.byte_len();
+        if output_len > c.max_request_bytes {
+            return Err(Error::Limit("upstream request bytes"));
+        }
+        request_budget.resize(output_len)?;
+        if let Some(d) = &mut life.deployment {
+            d.reserve_tokens(
+                &chain,
+                route.upstream.as_ref(),
+                route.effective_model.as_deref().unwrap_or(&model),
+                stream,
+            )?;
+        }
+        if let Some(access) = &mut life.access {
+            access.bind_supplier(
+                &route.config.upstream_url,
+                route.effective_model.as_deref().unwrap_or(&model),
+            );
+            access
+                .admit_with_adapter(
+                    &chain,
+                    route.effective_model.as_deref().unwrap_or(&model),
+                    route.metering_model.as_deref(),
+                    route.upstream.as_ref(),
+                    stream,
+                )
+                .await?;
+        }
+        life.ctx.state.advance(Phase::Connecting)?;
+        if let Some(d) = &mut life.deployment {
+            d.dispatched();
+        }
+        if let Some(access) = &mut life.access {
+            access.dispatched();
+        }
+        let response = self
+            .send_inference(
+                route,
+                chain,
+                stream,
+                life.observation.as_ref().and_then(|o| o.report.trace),
+                life.access.as_ref().and_then(|a| a.correlation()),
+            )
+            .await?;
+        drop(request_owner);
+        drop(request_budget);
+        if let Some(t) = &mut life.access {
+            t.upstream_headers(response.headers());
+        }
+        life.ctx.state.advance(Phase::Headers)?;
+        if let Some(o) = &mut life.observation {
+            o.report.status = if response.status().is_success() {
+                200
+            } else {
+                response.status().as_u16()
+            };
+            o.headers(
+                response
+                    .headers()
+                    .get("x-request-id")
+                    .or_else(|| response.headers().get("request-id")),
+            );
+        }
+        if !response.status().is_success()
+            && let Some(d) = &mut life.deployment
+        {
+            d.rejected(
+                response.status(),
+                response.headers().get(header::RETRY_AFTER),
+            );
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            let mut reply = error_response(
+                &Error::Protocol("upstream rejected request".into()),
+                Some(route.client.as_ref()),
+            );
+            *reply.status_mut() = if status.is_client_error() || status.is_server_error() {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            if let Some(v) = response.headers().get(header::RETRY_AFTER) {
+                reply.headers_mut().insert(header::RETRY_AFTER, v.clone());
+            }
+            life.ctx.state.advance(Phase::Failed)?;
+            let version = response.version();
+            upstream::recycle(
+                &self.resources,
+                response.bytes_stream(),
+                version,
+                c.upstream_drain_timeout_ms,
+                c.upstream_drain_max_bytes,
+            );
+            return Ok(reply);
+        }
+        if response
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .is_some_and(|v| v != "identity")
+        {
+            return Err(Error::Protocol(
+                "compressed upstream body despite identity negotiation".into(),
+            ));
+        }
+        if stream {
+            let content_type = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !content_type
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("text/event-stream")
+            {
+                return Err(Error::Protocol("expected text/event-stream".into()));
+            }
+            life.ctx.state.advance(Phase::Streaming)?;
+            let codecs = if convert
+                || (route.config.upstream_protocol == "openai"
+                    && route.config.client_protocol == "openai"
+                    && life.strict_metering()
+                    && !include_usage)
+            {
+                Some((
+                    route.upstream.stream_decoder(c.max_event_bytes),
+                    route.client.stream_encoder_at(
+                        &model,
+                        include_usage,
+                        c.max_event_bytes,
+                        crate::integrations::epoch_seconds(),
+                    ),
+                ))
+            } else {
+                None
+            };
+            let stream_body = self.clone().stream_body(
+                response,
+                slot.take().expect("request lifecycle"),
+                codecs,
+                route.config.upstream_protocol.clone(),
+                route.client.clone(),
+            );
+            Ok(Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-cache, no-transform")
+                .header("x-accel-buffering", "no")
+                .header("x-request-id", id.to_string())
+                .body(stream_body)
+                .expect("static headers"))
+        } else {
+            if response
+                .content_length()
+                .is_some_and(|n| n > c.max_response_bytes as u64)
+            {
+                return Err(Error::UpstreamLimit("upstream response bytes"));
+            }
+            if !convert
+                && !life.wants_usage()
+                && !life
+                    .filters
+                    .iter()
+                    .any(|f| f.needs_response_json() || f.needs_billing())
+                && let Some(length) = response.content_length()
+            {
+                life.ctx.state.advance(Phase::Streaming)?;
+                return Ok(Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_LENGTH, length)
+                    .header("x-request-id", id.to_string())
+                    .body(body::raw_json(
+                        response,
+                        slot.take().expect("request lifecycle"),
+                        length,
+                        Duration::from_secs(c.body_timeout_secs),
+                    ))
+                    .expect("static headers"));
+            }
+            let mut upstream = response.bytes_stream();
+            let mut lease = self.pool.checkout();
+            timeout(Duration::from_secs(c.body_timeout_secs), async {
+                while let Some(chunk) = upstream.next().await {
+                    let chunk = chunk.map_err(Error::http)?;
+                    if lease.data_mut().len().saturating_add(chunk.len()) > c.max_response_bytes {
+                        return Err(Error::UpstreamLimit("upstream response bytes"));
+                    }
+                    if let Some(o) = &mut life.observation {
+                        o.chunk(chunk.len(), false);
+                    }
+                    life._body_budget
+                        .resize(lease.data_mut().len() + chunk.len())?;
+                    lease.data_mut().extend_from_slice(&chunk);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| Error::Timeout("upstream response body"))??;
+            // When converting, reuse one parsed provider object for canonical decode + trusted usage.
+            let mut metered_completion = None;
+            let strict_metering = life.strict_metering();
+            let meter_in_job = life.wants_usage()
+                && convert
+                && lease.data_mut().len() >= c.json_offload_threshold_bytes
+                && !life
+                    .filters
+                    .iter()
+                    .any(|f| f.needs_billing() || f.needs_response_json())
+                && !route.upstream.asynchronous()
+                && !route.client.asynchronous()
+                && route.upstream.builtin_protocol().is_some()
+                && route.client.builtin_protocol().is_some();
+            if life.wants_usage() && !meter_in_job {
+                let mut trusted = crate::billing::BillingRecord::default();
+                if convert
+                    && !route.upstream.asynchronous()
+                    && !life.filters.iter().any(|f| f.needs_billing())
+                {
+                    metered_completion = Some(
+                        (if strict_metering {
+                            route
+                                .upstream
+                                .decode_response_metered_buffer(lease.data_mut(), &mut trusted)
+                        } else {
+                            route
+                                .upstream
+                                .decode_response_observed_buffer(lease.data_mut(), &mut trusted)
+                        })
+                        .map_err(|e| Error::Protocol(e.to_string()))?,
+                    );
+                } else {
+                    if let Err(error) = route.upstream.observe_usage(&mut trusted, lease.data_mut())
+                    {
+                        if life.strict_metering() {
+                            return Err(Error::Protocol(error.to_string()));
+                        }
+                        if let Some(o) = &mut life.observation {
+                            o.report.error = Some("invalid_optional_usage");
+                        }
+                    }
+                }
+                life.observe_usage(&trusted, true)?;
+            }
+            if life.wants_usage() && !meter_in_job {
+                life.upstream_complete = true;
+            }
+            if life.filters.iter().any(|f| f.needs_billing()) {
+                let input = crate::billing::BillingInput {
+                    protocol: &route.config.upstream_protocol,
+                    source: "response",
+                    data: lease.data_mut(),
+                    event: None,
+                };
+                plugin::observe_billing(&mut life.filters, &mut life.ctx, input, c.max_event_bytes)
+                    .await
+                    .map_err(|e| Error::Protocol(e.to_string()))?;
+            }
+            let response_filters = life.filters.iter().any(|f| f.needs_response_json());
+            let (output, owner) = if convert
+                && metered_completion.is_none()
+                && !response_filters
+                && lease.data_mut().len() >= c.json_offload_threshold_bytes
+                && route.upstream.builtin_protocol().is_some()
+                && route.client.builtin_protocol().is_some()
+                && !route.upstream.asynchronous()
+                && !route.client.asynchronous()
+            {
+                let job = self
+                    .resources
+                    .json_jobs
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::Busy)?;
+                let upstream = route.upstream.clone();
+                let client = route.client.clone();
+                let mut budget =
+                    std::mem::replace(&mut life._body_budget, self.resources.bodies.lease());
+                let activity = self
+                    .resources
+                    .tasks
+                    .enter(crate::integrations::tasks::Kind::Json);
+                let (output, budget, trusted) = tokio::task::spawn_blocking(move || {
+                    let _activity = activity;
+                    let _job = job;
+                    let mut trusted = crate::billing::BillingRecord::default();
+                    let mut completion = if meter_in_job {
+                        if strict_metering {
+                            upstream.decode_response_metered_buffer(lease.data_mut(), &mut trusted)
+                        } else {
+                            upstream.decode_response_observed_buffer(lease.data_mut(), &mut trusted)
+                        }
+                    } else {
+                        upstream.decode_response_buffer(lease.data_mut())
+                    }
+                    .map_err(|e| Error::Protocol(e.to_string()))?;
+                    completion.model = model;
+                    // Return a validated source meter even if client encoding or
+                    // output-budget admission fails. Those are delivery failures.
+                    let output = client
+                        .encode_response_at(&completion, crate::integrations::epoch_seconds())
+                        .map_err(|e| Error::Protocol(e.to_string()))
+                        .and_then(|value| crate::json::to_vec(&value).map(Bytes::from))
+                        .and_then(|output| {
+                            budget.resize(output.len())?;
+                            Ok(output)
+                        });
+                    drop(lease);
+                    drop(completion);
+                    Ok::<_, Error>((
+                        output,
+                        budget,
+                        if meter_in_job { Some(trusted) } else { None },
+                    ))
+                })
+                .await
+                .map_err(|_| Error::Protocol("response conversion task failed".into()))??;
+                life._body_budget = budget;
+                if let Some(trusted) = trusted {
+                    life.observe_usage(&trusted, true)?;
+                }
+                life.upstream_complete = true;
+                (output?, None)
+            } else {
+                let output = if convert || response_filters {
+                    let mut value = if convert {
+                        let mut completion = if let Some(completion) = metered_completion.take() {
+                            Ok(completion)
+                        } else if route.upstream.asynchronous() {
+                            route
+                                .upstream
+                                .decode_response_buffer_async(lease.data_mut())
+                                .await
+                        } else {
+                            route.upstream.decode_response_buffer(lease.data_mut())
+                        }
+                        .map_err(|e| Error::Protocol(e.to_string()))?;
+                        life.upstream_complete = true;
+                        completion.model = model;
+                        if route.client.asynchronous() {
+                            route.client.encode_response_async(&completion).await
+                        } else {
+                            route.client.encode_response_at(
+                                &completion,
+                                crate::integrations::epoch_seconds(),
+                            )
+                        }
+                        .map_err(|e| Error::Protocol(e.to_string()))?
+                    } else {
+                        let value = crate::json::from_mut_slice(lease.data_mut())
+                            .map_err(|_| Error::Protocol("invalid upstream JSON".into()))?;
+                        life.upstream_complete = true;
+                        value
+                    };
+                    for filter in &mut life.filters {
+                        if filter.needs_response_json() {
+                            if filter.asynchronous() {
+                                filter.on_response_async(&mut life.ctx, &mut value).await?;
+                            } else {
+                                filter.on_response(&mut life.ctx, &mut value)?;
+                            }
+                        }
+                    }
+                    Some(Bytes::from(crate::json::to_vec(&value)?))
+                } else {
+                    life.upstream_complete = true;
+                    None
+                };
+                response_bytes(lease, output)
+            };
+            if output.len() > c.max_response_bytes {
+                return Err(Error::UpstreamLimit("response/plugin expansion"));
+            }
+            life.ctx.state.advance(Phase::Streaming)?;
+            life._body_budget.resize(output.len())?;
+            let output_len = output.len();
+            life.finish_accounting().await?;
+            let body = json_body(output, owner, slot.take().expect("request lifecycle"));
+            Ok(Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, output_len)
+                .header("x-request-id", id.to_string())
+                .body(body)
+                .expect("static response"))
+        }
+    }
+    async fn send_inference(
+        &self,
+        route: &PreparedRoute,
+        chain: crate::buffer::BufferChain,
+        stream: bool,
+        trace: Option<crate::telemetry::TraceContext>,
+        correlation: Option<String>,
+    ) -> Result<transport::UpstreamResponse> {
+        let output_len = chain.byte_len();
+        let output = if chain.len() == 1 {
+            reqwest::Body::from(chain.into_iter().next().expect("one segment"))
+        } else {
+            reqwest::Body::wrap_stream(futures_util::stream::iter(
+                chain.into_iter().map(Ok::<_, std::io::Error>),
+            ))
+        };
+        let url = route.urls[usize::from(stream)].clone();
+        let (client, pool_lease) = self
+            .http
+            .select(&url, route.pools[usize::from(stream)].as_ref());
+        let mut request = client
+            .post(url)
+            .header(header::CONTENT_LENGTH, output_len)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT_ENCODING, "identity")
+            .header(
+                header::ACCEPT,
+                if stream {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            )
+            .body(output);
+        for (name, value) in &route.headers {
+            request = request.header(name, value.clone());
+        }
+        if let Some(trace) = trace {
+            request = request.header("traceparent", trace.header());
+        }
+        if let Some(id) = correlation {
+            request = request.header("x-client-request-id", id);
+        }
+        let response = timeout(
+            Duration::from_secs(self.config.upstream_header_timeout_secs),
+            request.send(),
+        )
+        .await
+        .map_err(|_| Error::Timeout("upstream headers"))?
+        .map_err(|error| {
+            let error = error.without_url();
+            tracing::debug!(error=?error, "upstream request transport failed");
+            Error::http(error)
+        })?;
+        Ok(transport::UpstreamResponse::new(response, pool_lease))
+    }
+    fn stream_body(
+        self: Arc<Self>,
+        response: transport::UpstreamResponse,
+        mut life: Lifecycle,
+        mut codecs: Option<(Box<dyn StreamDecoder>, Box<dyn StreamEncoder>)>,
+        upstream_protocol: String,
+        client: Arc<dyn ProtocolAdapter>,
+    ) -> WireBody {
+        frames(async_stream::try_stream! {
+            let version=response.version();
+            let mut upstream=response.bytes_stream();
+            let c=&self.config;
+            let filter_sse=life.filters.iter().any(|f|f.needs_sse_events());
+            let billing=life.filters.iter().any(|f|f.needs_billing());
+            let funded=life.strict_metering();
+            let observe_only=life.observation.as_ref().is_some_and(|o|o.usage_enabled)&&!funded;
+            let usage_adapter=if observe_only{Some(self.registry.adapter(&upstream_protocol)?)}else{None};
+            let mut observed_record=crate::billing::BillingRecord::default();
+            let transform=codecs.is_some()||filter_sse;
+            if life.observation.is_some() && let Some((decoder,_))=&mut codecs {decoder.enable_content_observation();}
+            let mut meter_only=if funded&&codecs.is_none(){Some(self.registry.adapter(&upstream_protocol)?.stream_decoder(c.max_event_bytes))}else{None};
+            if life.observation.is_some() && let Some(decoder)=&mut meter_only {decoder.enable_content_observation();}
+            if funded {
+                if let Some((decoder,_))=&mut codecs && !decoder.enable_billing(){
+                    Err::<(),Error>(Error::Config("funded adapter lacks trusted metering".into()))?;
+                }
+                if let Some(decoder)=&mut meter_only && !decoder.enable_billing(){
+                    Err::<(),Error>(Error::Config("funded adapter lacks trusted metering".into()))?;
+                }
+            }
+            let mut discard=MeterOnlyEncoder;
+            let parse=transform||billing||funded;
+            let mut analytics_active=observe_only;
+            let mut input_events=Vec::new();let mut pending=Vec::new();
+            let mut sse=sse::Decoder::new(c.max_event_bytes);
+            let mut idle_remaining=Duration::from_secs(c.stream_idle_timeout_secs);
+            let total=Instant::now()+Duration::from_secs(c.max_stream_secs);
+            let mut heartbeat=Instant::now()+Duration::from_secs(c.heartbeat_secs);
+            loop {
+                // Charge idle time only while polling the upstream. Time spent
+                // suspended on a slow downstream is backpressure, not upstream idle.
+                let waiting=Instant::now();let deadline=(waiting+idle_remaining).min(total);
+                let next=tokio::select!{
+                    biased;
+                    _=tokio::time::sleep_until(deadline)=>{Err(Error::Timeout("upstream SSE idle or stream lifetime"))},
+                    item=upstream.next()=>Ok(Some(item)),
+                    _=tokio::time::sleep_until(heartbeat)=>Ok(None),
+                };
+                idle_remaining=idle_remaining.saturating_sub(waiting.elapsed());
+                let next=match next{Ok(v)=>v,Err(error)=>{life.ctx.state.advance(Phase::Failed)?;let packet=stream_error_for(&error,Some(client.as_ref()));if !transform{Err::<(),Error>(error)?;}yield Frame::data(packet.into());break;}};
+                if next.is_none(){if transform{yield Frame::data(Bytes::from_static(b": restai heartbeat\n\n").into());}heartbeat=Instant::now()+Duration::from_secs(c.heartbeat_secs);continue;}
+                let item=next.expect("checked");
+                let chunk=match item {
+                    Some(Ok(chunk))=>chunk,
+                    Some(Err(_))=>{life.ctx.state.advance(Phase::Failed)?;let error=Error::Protocol("upstream stream read failed".into());let packet=stream_error_for(&error,Some(client.as_ref()));if !transform{Err::<(),Error>(error)?;}yield Frame::data(packet.into());break;}
+                    None=>{
+                        let finished=async {
+                            if !parse{return Ok(Vec::new());}sse.finish()?;
+                            let mut out=Vec::new();if let Some((decoder,encoder))=&mut codecs {
+                                let was_complete=decoder.is_complete();
+                                let result=crate::protocol::finish_stream(decoder.as_mut(),encoder.as_mut(),&mut out).await;
+                                // A fused encoder can fail after the decoder accepted
+                                // EOF/its final marker. Preserve only a NEW completion;
+                                // an error on an already-ended decoder remains invalid.
+                                if result.is_err()&&!was_complete&&decoder.is_complete(){
+                                    if funded && let Some(record)=decoder.billing(){life.observe_usage(record,decoder.billing_complete())?;}
+                                    life.upstream_complete=true;
+                                }
+                                result?;
+                            }
+                            if let Some(decoder)=&mut meter_only {decoder.finish()?;}
+                            if funded {let record=codecs.as_ref().and_then(|(d,_)|d.billing()).or_else(||meter_only.as_ref().and_then(|d|d.billing()));if let Some(record)=record {let complete=codecs.as_ref().is_some_and(|(d,_)|d.billing_complete())||meter_only.as_ref().is_some_and(|d|d.billing_complete());life.observe_usage(record,complete)?;}}
+                            life.upstream_complete=true;
+                            plugin::filter_events_async(&mut life.filters,&mut life.ctx,out,c.max_event_bytes).await
+                        }.await;
+                        match finished {
+                            Ok(mut events)=>{life.finish_accounting().await?;for output in event_batches(&mut events){yield Frame::data(output?);}life.ctx.state.advance(Phase::Completed)?;}
+                            Err(error)=>{life.ctx.state.advance(Phase::Failed)?;let packet=stream_error_for(&error,Some(client.as_ref()));if !transform {Err::<(),Error>(error)?;}yield Frame::data(packet.into());}
+                        }
+                        break;
+                    }
+                };
+                if let Some(o)=&mut life.observation {o.chunk(chunk.len(),false);}
+                idle_remaining=Duration::from_secs(c.stream_idle_timeout_secs);
+                heartbeat=Instant::now()+Duration::from_secs(c.heartbeat_secs);
+                if !parse {
+                    if analytics_active && let Some(adapter)=&usage_adapter {
+                        for start in (0..chunk.len()).step_by(c.buffer_size) {
+                            let fragment=chunk.slice(start..chunk.len().min(start+c.buffer_size));
+                            if sse.push_bytes_into(fragment,&mut input_events).is_err(){analytics_active=false;sse=sse::Decoder::new(c.max_event_bytes);input_events.clear();if let Some(o)=&mut life.observation{o.report.error=Some("invalid_optional_sse");}break;}
+                            for event in input_events.drain(..){match adapter.observe_stream_usage(&mut observed_record,&event){Ok(complete)=>life.observe_usage(&observed_record,complete)?,Err(_)=>{if let Some(o)=&mut life.observation{o.report.error=Some("invalid_optional_usage");}}}}
+                        }
+                    }
+                    yield Frame::data(chunk.into());continue;
+                }
+                // Bound each parser batch even when an upstream coalesces many small events.
+                for start in (0..chunk.len()).step_by(c.buffer_size){
+                    let fragment=chunk.slice(start..chunk.len().min(start+c.buffer_size));
+                    let transformed=async {
+                        // A malformed frame/event following a terminal in the same
+                        // chunk must still invalidate the source, not settle it.
+                        life.upstream_complete=false;
+                        sse.push_bytes_into(fragment,&mut input_events)?;
+                        for event in input_events.drain(..){
+                            life.upstream_complete=false;
+                            if let Some(adapter)=&usage_adapter && let Ok(complete)=adapter.observe_stream_usage(&mut observed_record,&event) {life.observe_usage(&observed_record,complete)?;}
+                            // Retain raw data only for subscribed hooks. Trusted source
+                            // decoding/metering precedes fallible presentation hooks.
+                            let billing_event=billing.then(||event.clone());
+                            if let Some((decoder,encoder))=&mut codecs{
+                                let was_complete=decoder.is_complete();
+                                let result=crate::protocol::transcode_event_bounded(decoder.as_mut(),encoder.as_mut(),event,&mut pending,c.max_event_bytes.saturating_mul(4)).await;
+                                if result.is_err()&&!was_complete&&decoder.is_complete(){
+                                    if funded && let Some(record)=decoder.billing(){life.observe_usage(record,decoder.billing_complete())?;}
+                                    life.upstream_complete=true;
+                                }
+                                result?;
+                            }
+                            else if let Some(decoder)=&mut meter_only {decoder.transcode_into(event,&mut discard,&mut pending)?;}
+                            else if filter_sse {pending.push(event);}
+                            if let Some(o)=&mut life.observation && o.report.first_content_micros.is_none(){let content=codecs.as_ref().is_some_and(|(d,_)|d.has_content())||meter_only.as_ref().is_some_and(|d|d.has_content());if content{o.chunk(0,true);}}
+                            if funded {let decoder=codecs.as_ref().map(|(d,_)|d.as_ref()).or_else(||meter_only.as_ref().map(|d|d.as_ref()));if let Some(decoder)=decoder && let Some(record)=decoder.billing() {life.observe_usage(record,decoder.billing_complete())?;}}
+                            life.upstream_complete=codecs.as_ref().is_some_and(|(d,_)|d.is_complete())||meter_only.as_ref().is_some_and(|d|d.is_complete());
+                            if let Some(event)=&billing_event {
+                                let input=crate::billing::BillingInput {protocol:&upstream_protocol,source:"sse",data:&event.data,event:event.event.as_deref()};
+                                plugin::observe_billing(&mut life.filters,&mut life.ctx,input,c.max_event_bytes).await?;
+                            }
+                        }
+                        if filter_sse{pending=plugin::filter_events_async(&mut life.filters,&mut life.ctx,std::mem::take(&mut pending),c.max_event_bytes.saturating_mul(4)).await?;}
+                        else{plugin::validate_events(&pending,c.max_event_bytes.saturating_mul(4))?;}
+                        Ok::<(),Error>(())
+                    }.await;
+                    match transformed{
+                        Ok(())=>{let terminal=codecs.as_ref().is_some_and(|(d,_)|d.is_complete())||meter_only.as_ref().is_some_and(|d|d.is_complete());if !(life.durable() && terminal) {for output in event_batches(&mut pending){yield Frame::data(output?);}}}
+                        Err(error)=>{life.ctx.state.advance(Phase::Failed)?;let packet=stream_error_for(&error,Some(client.as_ref()));if !transform {Err::<(),Error>(error)?;}yield Frame::data(packet.into());return;}
+                    }
+                }
+                let terminal=codecs.as_ref().is_some_and(|(d,_)|d.is_complete())||meter_only.as_ref().is_some_and(|d|d.is_complete());
+                if terminal {
+                    if life.durable() && let Err(error)=sse.finish() {life.ctx.state.advance(Phase::Failed)?;life.upstream_complete=false;Err::<(),Error>(error)?;}
+                    life.upstream_complete=true;
+                    life.finish_accounting().await?;
+                }
+                for output in event_batches(&mut pending) { yield Frame::data(output?); }
+                if !transform {yield Frame::data(chunk.into());}
+                if terminal {
+                    life.ctx.state.advance(Phase::Completed)?;
+                    upstream::recycle(&self.resources, upstream, version,
+                        c.upstream_drain_timeout_ms, c.upstream_drain_max_bytes);
+                    break;
+                }
+            }
+        })
+    }
+}
+struct MeterOnlyEncoder;
+impl StreamEncoder for MeterOnlyEncoder {
+    fn encode(&mut self, _: crate::protocol::Delta) -> Result<Vec<crate::sse::Event>> {
+        Ok(Vec::new())
+    }
+    fn encode_text_into(&mut self, _: &str, _: &mut Vec<crate::sse::Event>) -> Result<()> {
+        Ok(())
+    }
+    fn encode_arguments_into(
+        &mut self,
+        _: usize,
+        _: &str,
+        _: &mut Vec<crate::sse::Event>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+fn stream_error(error: &Error) -> Bytes {
+    stream_error_for(error, None)
+}
+fn stream_error_for(error: &Error, adapter: Option<&dyn ProtocolAdapter>) -> Bytes {
+    let message = match error {
+        Error::Timeout(m) => format!("timeout: {m}"),
+        Error::Limit(m) => format!("limit exceeded: {m}"),
+        _ => "upstream stream failed or ended prematurely".into(),
+    };
+    let body = adapter.map_or_else(
+        || json!({"type":"error","error":{"type":"gateway_error","message":message}}),
+        |adapter| adapter.stream_error_body(&message),
+    );
+    Bytes::from(format!(
+        "event: error\ndata: {}\n\n",
+        crate::json::to_string(&body).expect("serializable stream error")
+    ))
+}
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+    #[test]
+    fn transformed_response_returns_upstream_slab_before_output_is_consumed() {
+        let pool = BufferPool::new(1024, 1);
+        let mut lease = pool.checkout();
+        lease.data_mut().extend_from_slice(b"original response");
+        let pointer = lease.data_mut().as_ptr();
+        let (output, owner) = response_bytes(lease, Some(Bytes::from_static(b"converted")));
+        assert!(owner.is_none());
+        assert_eq!(pool.cached(), 1);
+        let mut recycled = pool.checkout();
+        assert_eq!(recycled.data_mut().as_ptr(), pointer);
+        recycled.data_mut().extend_from_slice(b"reused");
+        assert_eq!(output, "converted");
+    }
+    #[test]
+    fn raw_response_retains_upstream_slab_and_recycles_after_all_references_drop() {
+        let pool = BufferPool::new(1024, 1);
+        let mut lease = pool.checkout();
+        lease.data_mut().extend_from_slice(b"raw response");
+        let (output, owner) = response_bytes(lease, None);
+        assert_eq!(pool.cached(), 0);
+        assert_eq!(output, "raw response");
+        drop(output);
+        assert_eq!(pool.cached(), 0);
+        drop(owner);
+        assert_eq!(pool.cached(), 1);
+    }
+}

@@ -1,0 +1,285 @@
+//! Standalone HTTP listener shell; request execution lives in gateway-runtime.
+mod transport;
+use crate::{Error, Result, config::Config, plugin::Registry};
+use bytes::Bytes;
+use http::{Request, Response, header};
+use http_body_util::combinators::UnsyncBoxBody;
+use hyper::{body::Incoming, service::service_fn};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use restai_gateway_runtime::native::{self, PreparedGateway, WireBody, full};
+pub use restai_gateway_runtime::state;
+use std::{convert::Infallible, sync::Arc, time::Duration};
+use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet, time::timeout};
+use tokio_util::sync::CancellationToken;
+pub type Body<D = Bytes> = UnsyncBoxBody<D, Error>;
+pub(crate) struct Resources {
+    connections: Arc<Semaphore>,
+    shared: Arc<native::Resources>,
+}
+impl Resources {
+    pub(crate) fn new(config: &Config) -> Arc<Self> {
+        Arc::new(Self {
+            connections: Arc::new(Semaphore::new(config.max_connections)),
+            shared: native::resources(config),
+        })
+    }
+}
+pub struct Gateway {
+    config: Config,
+    engine: Arc<PreparedGateway>,
+    pub(crate) resources: Arc<Resources>,
+}
+pub(crate) type GatewaySnapshots = Arc<arc_swap::ArcSwap<Vec<Arc<Gateway>>>>;
+#[derive(Clone)]
+enum GatewaySource {
+    Fixed(Arc<Gateway>),
+    Reloading {
+        snapshots: GatewaySnapshots,
+        worker: usize,
+    },
+}
+impl GatewaySource {
+    fn current(&self) -> Arc<Gateway> {
+        match self {
+            Self::Fixed(gateway) => gateway.clone(),
+            Self::Reloading { snapshots, worker } => snapshots.load()[*worker].clone(),
+        }
+    }
+}
+impl Gateway {
+    pub fn new(config: Config, registry: Registry) -> Result<Arc<Self>> {
+        config.validate(&registry)?;
+        let resources = Resources::new(&config);
+        let gateway = Self::prepare(config, registry, resources, None)?;
+        gateway.commit_prepared_state();
+        Ok(gateway)
+    }
+    pub(crate) fn prepare(
+        config: Config,
+        registry: Registry,
+        resources: Arc<Resources>,
+        previous: Option<&Self>,
+    ) -> Result<Arc<Self>> {
+        let engine = native::prepare_candidate(
+            config.clone(),
+            registry,
+            resources.shared.clone(),
+            previous.map(|old| old.engine.as_ref()),
+        )?;
+        Ok(Arc::new(Self {
+            config,
+            engine,
+            resources,
+        }))
+    }
+    pub(crate) fn commit_prepared_state(&self) {
+        self.engine.commit_prepared_state();
+    }
+    pub(crate) async fn flush_telemetry(&self) {
+        let _ = self
+            .engine
+            .flush_telemetry(Duration::from_millis(100))
+            .await;
+    }
+    pub fn metrics(&self) -> String {
+        self.engine.metrics()
+    }
+    pub fn ready(&self) -> bool {
+        self.engine.ready()
+    }
+    pub fn deployment_status(&self) -> Vec<restai_gateway_runtime::routing::DeploymentStatus> {
+        self.engine.deployment_status()
+    }
+    pub fn accounting_status(&self) -> Option<restai_gateway_runtime::access::AccountingStatus> {
+        self.engine.accounting_status()
+    }
+    pub(crate) async fn flush_accounting(&self) -> Result<()> {
+        self.resources.shared.stop_accounting();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(self.config.shutdown_timeout_secs);
+        loop {
+            match self.accounting_status() {
+                None => return Ok(()),
+                Some(s) if s.pending == 0 && s.healthy && s.closed => return Ok(()),
+                Some(s) if !s.healthy => {
+                    return Err(Error::Config(
+                        "accounting writer failed; funds require reconciliation".into(),
+                    ));
+                }
+                _ => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Timeout("accounting drain"));
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+    pub async fn serve(
+        self: Arc<Self>,
+        listener: TcpListener,
+        stop: CancellationToken,
+    ) -> Result<()> {
+        Self::serve_source(GatewaySource::Fixed(self), listener, stop).await
+    }
+    pub(crate) async fn serve_reloading(
+        snapshots: GatewaySnapshots,
+        worker: usize,
+        listener: TcpListener,
+        stop: CancellationToken,
+    ) -> Result<()> {
+        Self::serve_source(
+            GatewaySource::Reloading { snapshots, worker },
+            listener,
+            stop,
+        )
+        .await
+    }
+    async fn serve_source(
+        source: GatewaySource,
+        listener: TcpListener,
+        stop: CancellationToken,
+    ) -> Result<()> {
+        source
+            .current()
+            .config
+            .validate_listener(listener.local_addr()?)?;
+        let mut tasks = JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "connection task failed");
+                    }
+                }
+                accepted = listener.accept() => {
+                    let (socket, peer) = accepted?;
+                    let gateway = source.current();
+                    let Ok(permit) = gateway.resources.connections.clone().try_acquire_owned() else {
+                        drop(socket);
+                        continue;
+                    };
+                    socket.set_nodelay(true)?;
+                    let header_timeout = gateway.config.header_timeout_secs;
+                    let write_timeout = gateway.config.downstream_write_timeout_secs;
+                    // Transport settings belong to the connection. Request snapshots
+                    // are acquired separately, including on existing keep-alive sockets.
+                    drop(gateway);
+                    let source = source.clone();
+                    let shutdown = stop.clone();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        let service = service_fn(move |mut req: Request<Incoming>| {
+                            req.extensions_mut().insert(restai_gateway_runtime::access::TransportPeer(peer));
+                            source.current().handle(req)
+                        });
+                        let mut builder = hyper::server::conn::http1::Builder::new();
+                        builder.timer(TokioTimer::new())
+                            .header_read_timeout(Duration::from_secs(header_timeout));
+                        let connection = builder.serve_connection(
+                            TokioIo::new(transport::TimedIo::new(socket, Duration::from_secs(write_timeout))),
+                            service,
+                        );
+                        tokio::pin!(connection);
+                        tokio::select! {
+                            result = &mut connection => {
+                                if let Err(error) = result {
+                                    tracing::debug!(%peer, %error, "connection closed");
+                                }
+                            }
+                            _ = shutdown.cancelled() => {
+                                connection.as_mut().graceful_shutdown();
+                                let _ = connection.await;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        let grace = source.current().config.shutdown_timeout_secs;
+        let drain = async { while tasks.join_next().await.is_some() {} };
+        if timeout(Duration::from_secs(grace), drain).await.is_err() {
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
+        Ok(())
+    }
+    async fn handle(
+        self: Arc<Self>,
+        request: Request<Incoming>,
+    ) -> std::result::Result<Response<WireBody>, Infallible> {
+        if request.uri().path() == "/healthz" {
+            return Ok(Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(full(Bytes::from_static(b"{\"status\":\"ok\"}")))
+                .expect("static response"));
+        }
+        if request.uri().path() == "/readyz" {
+            return Ok(Response::builder()
+                .status(if self.ready() { 200 } else { 503 })
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(full(Bytes::from_static(if self.ready() {
+                    b"{\"ready\":true}"
+                } else {
+                    b"{\"ready\":false}"
+                })))
+                .expect("static readiness"));
+        }
+        if self.config.observability.metrics_path.as_deref() == Some(request.uri().path()) {
+            if request.method() != http::Method::GET {
+                return Ok(Response::builder()
+                    .status(405)
+                    .header(header::ALLOW, "GET")
+                    .body(full(Bytes::new()))
+                    .expect("static method"));
+            }
+            if !self.engine.metrics_authorized(request.headers()) {
+                return Ok(Response::builder()
+                    .status(401)
+                    .header(header::WWW_AUTHENTICATE, "Bearer")
+                    .body(full(Bytes::new()))
+                    .expect("metrics auth"));
+            }
+            return Ok(Response::builder()
+                .header(
+                    header::CONTENT_TYPE,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                )
+                .body(full(Bytes::from(self.metrics())))
+                .expect("metrics response"));
+        }
+        self.engine.clone().handle(request, None).await
+    }
+}
+
+#[cfg(all(test, feature = "protocol-openai"))]
+mod listener_tests {
+    use super::*;
+    #[tokio::test]
+    async fn supplied_public_listener_cannot_bypass_configured_loopback_auth_guard() {
+        let config = Config {
+            routes: vec![crate::config::Route {
+                path: "/chat".into(),
+                client_protocol: "openai".into(),
+                upstream_protocol: "openai".into(),
+                upstream_url: "http://127.0.0.1:1".into(),
+                upstream_model: None,
+                api_key_env: None,
+                stream: None,
+                filters: Vec::new(),
+            }],
+            ..Config::default()
+        };
+        let gateway = Gateway::new(config, Registry::builtins()).unwrap();
+        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let error = gateway
+            .serve(listener, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("allow_unauthenticated"));
+    }
+}

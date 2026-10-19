@@ -1,0 +1,116 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1126,6 +1126,7 @@
+  "tokio",
+  "tokio-util",
+  "toml",
++ "tower",
+  "tower-service",
+  "tracing",
+ ]
+@@ -1605,8 +1606,10 @@
+  "pin-project-lite",
+  "sync_wrapper",
+  "tokio",
++ "tokio-util",
+  "tower-layer",
+  "tower-service",
++ "tracing",
+ ]
+ 
+ [[package]]
+--- a/src/gateway_runtime/Cargo.toml
++++ b/src/gateway_runtime/Cargo.toml
+@@ -17,6 +17,7 @@
+ javascript = ["dep:rquickjs", "dep:base64", "dep:ring", "dep:subtle", "dep:flate2", "dep:roxmltree", "dep:encoding_rs", "dep:percent-encoding"]
+ 
+ [dependencies]
++tower = { version = "0.5.3", features = ["limit"] }
+ tower-service = { version = "0.3.3", optional = true }
+ restai-kernel = { path = "../kernel", default-features = false }
+ async-stream = "0.3.6"
+--- a/src/gateway_runtime/src/config.rs
++++ b/src/gateway_runtime/src/config.rs
+@@ -31,6 +31,8 @@
+     pub body_timeout_secs: u64,
+     pub downstream_write_timeout_secs: u64,
+     pub connect_timeout_secs: u64,
++    /// Additional PEM trust anchors for private HTTPS upstreams; verification stays enabled.
++    pub upstream_ca_file: Option<std::path::PathBuf>,
+     pub upstream_header_timeout_secs: u64,
+     pub stream_idle_timeout_secs: u64,
+     pub max_stream_secs: u64,
+@@ -63,6 +65,7 @@
+             body_timeout_secs: 30,
+             downstream_write_timeout_secs: 30,
+             connect_timeout_secs: 10,
++            upstream_ca_file: None,
+             upstream_header_timeout_secs: 60,
+             stream_idle_timeout_secs: 90,
+             max_stream_secs: 900,
+--- a/src/gateway_runtime/src/engine/mod.rs
++++ b/src/gateway_runtime/src/engine/mod.rs
+@@ -186,19 +186,30 @@
+             .as_deref()
+             .map(|name| secrets.get(name))
+             .transpose()?;
+-        let http = if let Some(old) =
+-            previous.filter(|old| old.config.connect_timeout_secs == config.connect_timeout_secs)
+-        {
++        let http = if let Some(old) = previous.filter(|old| {
++            old.config.connect_timeout_secs == config.connect_timeout_secs
++                && old.config.upstream_ca_file == config.upstream_ca_file
++        }) {
+             old.http.clone()
+         } else {
+-            reqwest::Client::builder()
++            let mut builder = reqwest::Client::builder()
+                 .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
+                 .redirect(reqwest::redirect::Policy::none())
+                 .no_proxy()
+                 .pool_idle_timeout(Duration::from_secs(90))
+-                .tcp_nodelay(true)
+-                .build()
+-                .map_err(Error::http)?
++                .tcp_nodelay(true);
++            if let Some(path) = &config.upstream_ca_file {
++                let pem = std::fs::read(path)?;
++                let certificates =
++                    reqwest::Certificate::from_pem_bundle(&pem).map_err(Error::http)?;
++                if certificates.is_empty() {
++                    return Err(Error::Config("upstream CA bundle is empty".into()));
++                }
++                for certificate in certificates {
++                    builder = builder.add_root_certificate(certificate);
++                }
++            }
++            builder.build().map_err(Error::http)?
+         };
+         let origin_count = config
+             .routes
+--- a/src/gateway_runtime/src/policy.rs
++++ b/src/gateway_runtime/src/policy.rs
+@@ -23,6 +23,7 @@
+     pub cached_buffers: usize,
+     pub body_timeout_secs: u64,
+     pub connect_timeout_secs: u64,
++    pub upstream_ca_file: Option<std::path::PathBuf>,
+     pub upstream_header_timeout_secs: u64,
+     pub stream_idle_timeout_secs: u64,
+     pub max_stream_secs: u64,
+@@ -55,6 +56,7 @@
+             cached_buffers: c.cached_buffers,
+             body_timeout_secs: c.body_timeout_secs,
+             connect_timeout_secs: c.connect_timeout_secs,
++            upstream_ca_file: c.upstream_ca_file,
+             upstream_header_timeout_secs: c.upstream_header_timeout_secs,
+             stream_idle_timeout_secs: c.stream_idle_timeout_secs,
+             max_stream_secs: c.max_stream_secs,
+@@ -82,6 +84,7 @@
+             cached_buffers: self.cached_buffers,
+             body_timeout_secs: self.body_timeout_secs,
+             connect_timeout_secs: self.connect_timeout_secs,
++            upstream_ca_file: self.upstream_ca_file.clone(),
+             upstream_header_timeout_secs: self.upstream_header_timeout_secs,
+             stream_idle_timeout_secs: self.stream_idle_timeout_secs,
+             max_stream_secs: self.max_stream_secs,

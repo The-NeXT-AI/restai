@@ -1,0 +1,200 @@
+{
+  "review_date": "2026-10-18",
+  "note": "Fetched public official documentation; HTML is dynamic and schemas/URLs are mutable. Hashes identify bytes reviewed, not immutable vendor contracts. Fixtures are hand-adapted synthetic examples, not vendor transcripts or adapter-generated roundtrips. No inference or paid API calls.",
+  "sources": [
+    {
+      "id": "openai-chat",
+      "url": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "cache_file": "restai-openai-chat.html",
+      "bytes": 2171791,
+      "sha256": "b4a3e59610bc2844bdf26500c441da7c83d1e013027fca97eb603c54ee81a6cf",
+      "scope": "chat completions: request roles, tool calls, usage chunk and terminal",
+      "title": "Create chat completion | OpenAI API Reference"
+    },
+    {
+      "id": "responses-create",
+      "url": "https://developers.openai.com/api/reference/resources/responses/methods/create",
+      "cache_file": "restai-responses-create.html",
+      "bytes": 17104076,
+      "sha256": "320ddd01e63881517fa526f8f8562347ad6a169b8824994cb968ed4bb308293a",
+      "scope": "Responses create, input items, output text, functions, status and usage",
+      "title": "Create a model response | OpenAI API Reference"
+    },
+    {
+      "id": "openai-responses",
+      "url": "https://developers.openai.com/api/reference/resources/responses/streaming-events",
+      "cache_file": "restai-openai-responses.html",
+      "bytes": 2294173,
+      "sha256": "4250db6ab598379feb6a0f8f163239617cf208a939c6f6dd62904e2a41980db4",
+      "scope": "Responses lifecycle, sequence_number, content/function delta/done",
+      "title": "Responses streaming events | OpenAI API Reference"
+    },
+    {
+      "id": "anthropic-messages",
+      "url": "https://platform.claude.com/docs/en/api/messages/create",
+      "cache_file": "restai-anthropic-messages.html",
+      "bytes": 1659076,
+      "sha256": "5078553e88e041b366f432ebf0e8052ac54f430d0b748f8c1eae1f06916cd903",
+      "scope": "Messages request and response, tool_use/tool_result and limits",
+      "title": "Create a Message - Claude API Reference"
+    },
+    {
+      "id": "anthropic-stream",
+      "url": "https://platform.claude.com/docs/en/build-with-claude/streaming",
+      "cache_file": "restai-anthropic-stream.html",
+      "bytes": 1912173,
+      "sha256": "103a7008e028831b01b8ce5a220feeb9e396ea7697caef726474764ea2597c91",
+      "scope": "Messages stream lifecycle, ping, partial_json, cumulative usage and error",
+      "title": "Streaming messages - Claude Platform Docs"
+    },
+    {
+      "id": "gemini",
+      "url": "https://ai.google.dev/api/generate-content",
+      "cache_file": "restai-gemini.html",
+      "bytes": 1230174,
+      "sha256": "bd1dc85d153d9da92c273ea9adcfb0879214f4ee816931cb9b98ead4a5a93c6f",
+      "scope": "GenerateContent REST, candidates, finish reasons, content, usage",
+      "title": "Generating content &nbsp;|&nbsp; Gemini API &nbsp;|&nbsp; Google AI for Developers"
+    },
+    {
+      "id": "interactions",
+      "url": "https://ai.google.dev/static/api/interactions.openapi.json",
+      "cache_file": "restai-interactions.json",
+      "bytes": 498125,
+      "sha256": "901d2a659084705d57ffabf3401762a062fbd1de79c84553902142a8b0582e76",
+      "scope": "Interactions steps OpenAPI, native status, optional arguments delta, usage"
+    },
+    {
+      "id": "google-discovery",
+      "url": "https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta",
+      "cache_file": "restai-google-discovery.json",
+      "bytes": 384454,
+      "sha256": "f3961521e1e437ee4186e06b04c6e9388e1b4291abae434cb60f2ae9e83e2720",
+      "scope": "REST schema: Part is a data union; FunctionCall.args optional object; Predict envelopes"
+    },
+    {
+      "id": "openai-images",
+      "url": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+      "cache_file": "restai-openai-images.html",
+      "bytes": 846138,
+      "sha256": "725e39bd40dd185d5cee9b645fc7e68ddb975a18d9166a1895efb34083bbc4a4",
+      "scope": "Image generation response bytes and legacy response_format limitation",
+      "title": "Create image | OpenAI API Reference"
+    },
+    {
+      "id": "openai-speech",
+      "url": "https://developers.openai.com/api/reference/resources/audio/subresources/speech/methods/create",
+      "cache_file": "restai-openai-speech.html",
+      "bytes": 673967,
+      "sha256": "da1403f342796c129741b8b2cdffbf6066f475fb90ccb2d7c4668adc1820a092",
+      "scope": "Speech formats, voice and speed",
+      "title": "Create speech | OpenAI API Reference"
+    },
+    {
+      "id": "openai-embeddings",
+      "url": "https://developers.openai.com/api/reference/resources/embeddings/methods/create",
+      "cache_file": "restai-openai-embeddings.html",
+      "bytes": 652075,
+      "sha256": "aed33b92a9a23e6181ad5847d69143eb02a5af55d29a3619cc379255aeebf646",
+      "scope": "Embedding input, float/base64, index and token usage",
+      "title": "Create embeddings | OpenAI API Reference"
+    },
+    {
+      "id": "openai-videos",
+      "url": "https://developers.openai.com/api/reference/resources/videos/methods/create",
+      "cache_file": "restai-openai-videos.html",
+      "bytes": 761601,
+      "sha256": "9aeee604478a4c353e3204c45def5cd2dc8d578d86eb1dc3a6b06ff94bea5cfe",
+      "scope": "Native video jobs, no cross-provider conversion",
+      "title": "Create a video | OpenAI API Reference"
+    },
+    {
+      "id": "imagen",
+      "url": "https://ai.google.dev/gemini-api/docs/imagen",
+      "cache_file": "restai-imagen.html",
+      "bytes": 65459,
+      "sha256": "69f7436a1f70bb49cd6d24021b9a6cbf9ee40d920e0663062bf7e17080223af7",
+      "scope": "Imagen overview only; current HTML does not establish sampleCount wire details; use earlier official SDK evidence in multimodal-sources.json",
+      "title": "Generate images using Imagen &nbsp;|&nbsp; Gemini API &nbsp;|&nbsp; Google AI for Developers"
+    },
+    {
+      "id": "speech",
+      "url": "https://ai.google.dev/gemini-api/docs/speech-generation",
+      "cache_file": "restai-speech.html",
+      "bytes": 270139,
+      "sha256": "5c337f504bac92fcf8900bdd9ddcf3169b986bbd7974f1dde1f4998d5a51f287",
+      "scope": "Google audio generation formats: only explicitly declared PCM is converted; no model-default assumption",
+      "title": "Text-to-speech generation (TTS) &nbsp;|&nbsp; Gemini API &nbsp;|&nbsp; Google AI for Developers"
+    },
+    {
+      "id": "cohere-embed",
+      "url": "https://docs.cohere.com/v2/reference/embed",
+      "cache_file": "restai-cohere-embed.html",
+      "bytes": 1876930,
+      "sha256": "5bdf6a3efd5e4cb27ed6bae4c3e73db405a01d663f552a648a4a4d18ca8cd264",
+      "scope": "Cohere v2 task semantics, float embeddings and billed_units",
+      "title": "Embed API (v2) | Cohere"
+    },
+    {
+      "id": "cohere-rerank",
+      "url": "https://docs.cohere.com/v2/reference/rerank",
+      "cache_file": "restai-cohere-rerank.html",
+      "bytes": 465221,
+      "sha256": "91c432a80df4fc9cd756970bfc250fed9df8a2b7c1b5278e730bcbe735da6f8f",
+      "scope": "Native query/documents/relevance_score, no embedding conversion",
+      "title": "Rerank API (v2) | Cohere"
+    }
+  ],
+  "fixtures": [
+    {
+      "protocol": "anthropic",
+      "path": "src/kernel/tests/fixtures/protocols/anthropic.json",
+      "sha256": "2263fc505ca9a2107694cdf71532b27eedbff7600a07761469bc51195fbf9ed6",
+      "source_ids": [
+        "anthropic-messages",
+        "anthropic-stream"
+      ]
+    },
+    {
+      "protocol": "gemini-interactions",
+      "path": "src/kernel/tests/fixtures/protocols/gemini-interactions.json",
+      "sha256": "cb2dbcd27e5046851514f5044e524311b275445e5601eb91f12708a4750971ff",
+      "source_ids": [
+        "interactions"
+      ]
+    },
+    {
+      "protocol": "gemini",
+      "path": "src/kernel/tests/fixtures/protocols/gemini.json",
+      "sha256": "723809c0de1b59e0cd9287ca58f3d1fc3cf20e923aa198656c8aa494b814295b",
+      "source_ids": [
+        "gemini",
+        "google-discovery"
+      ]
+    },
+    {
+      "protocol": "openai-responses",
+      "path": "src/kernel/tests/fixtures/protocols/openai-responses.json",
+      "sha256": "da254520010504b859b3a0917dcab28c6945eb9a5e78994256d4bdfdab01f5ee",
+      "source_ids": [
+        "responses-create",
+        "openai-responses"
+      ]
+    },
+    {
+      "protocol": "openai",
+      "path": "src/kernel/tests/fixtures/protocols/openai.json",
+      "sha256": "9b0a48deef67cafc40168ca7c48a1e95afb01a8a966c2c7c37661735bfcedeed",
+      "source_ids": [
+        "openai-chat"
+      ]
+    }
+  ],
+  "unavailable_sources": [
+    {
+      "url": "https://platform.openai.com/docs/api-reference/chat/create",
+      "status": 403,
+      "note": "Cloudflare challenge; used developers.openai.com official replacement."
+    }
+  ]
+}

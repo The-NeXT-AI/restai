@@ -1,0 +1,688 @@
+use super::super::{Completion, Content, Delta, StopReason, StreamDecoder, StreamEncoder, Usage};
+use crate::{Error, Result, billing::BillingRecord, json::Ref, sse::Event};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+fn invalid(s: &str) -> Error {
+    Error::Protocol(s.into())
+}
+fn string<'a>(v: Ref<'a>, k: &str) -> Result<&'a str> {
+    v.at(k)
+        .as_str()
+        .ok_or_else(|| invalid("Responses missing/string field"))
+}
+fn index(v: Ref<'_>, k: &str) -> Result<usize> {
+    let n = v
+        .at(k)
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| invalid("Responses missing/invalid index"))?;
+    if n >= 128 {
+        return Err(Error::Limit("Responses item/part count"));
+    }
+    Ok(n)
+}
+struct TrackedPart {
+    value: Content,
+    text_done: bool,
+    part_done: bool,
+}
+struct TrackedItem {
+    id: String,
+    call: Option<(String, String)>,
+    args: String,
+    args_done: bool,
+    parts: Vec<TrackedPart>,
+    done: bool,
+}
+impl TrackedItem {
+    fn content(&self) -> Result<Vec<Content>> {
+        if let Some((id, name)) = &self.call {
+            let arguments: Value = crate::json::from_str(&self.args)?;
+            if !arguments.is_object() {
+                return Err(invalid("Responses arguments must be object"));
+            }
+            Ok(vec![Content::ToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                arguments,
+            }])
+        } else {
+            Ok(self.parts.iter().map(|p| p.value.clone()).collect())
+        }
+    }
+    fn matches(&self, v: Ref<'_>) -> Result<bool> {
+        if string(v, "id")? != self.id {
+            return Ok(false);
+        }
+        if let Some((id, name)) = &self.call {
+            Ok(v.at("type") == "function_call"
+                && string(v, "call_id")? == id
+                && string(v, "name")? == name
+                && string(v, "arguments")? == self.args)
+        } else {
+            if v.at("type") != "message" || v.at("role") != "assistant" {
+                return Ok(false);
+            }
+            let parts = v
+                .at("content")
+                .as_array()
+                .ok_or_else(|| invalid("Responses message parts"))?;
+            if parts.len() != self.parts.len() {
+                return Ok(false);
+            }
+            for (raw, stored) in parts.iter().zip(&self.parts) {
+                if super::super::media::decode_openai(raw)? != stored.value {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+pub(super) struct Decoder {
+    max: usize,
+    identity: Option<(String, String)>,
+    progress: bool,
+    ended: bool,
+    items: BTreeMap<usize, TrackedItem>,
+    retained: usize,
+    billing: Option<BillingRecord>,
+    final_usage: bool,
+    content: bool,
+    last_sequence: Option<u64>,
+}
+impl Decoder {
+    pub(super) fn new(max: usize) -> Self {
+        Self {
+            max,
+            identity: None,
+            progress: false,
+            ended: false,
+            items: BTreeMap::new(),
+            retained: 0,
+            billing: None,
+            final_usage: false,
+            content: false,
+            last_sequence: None,
+        }
+    }
+    fn retain(&mut self, n: usize) -> Result<()> {
+        self.retained = self.retained.saturating_add(n);
+        if self.retained > self.max {
+            return Err(Error::Limit("Responses retained output"));
+        }
+        Ok(())
+    }
+    fn item(&mut self, v: Ref<'_>) -> Result<&mut TrackedItem> {
+        let i = index(v, "output_index")?;
+        let item = self
+            .items
+            .get_mut(&i)
+            .ok_or_else(|| invalid("unknown Responses output item"))?;
+        if item.done
+            || v.get("item_id")
+                .is_some_and(|id| id.as_str() != Some(item.id.as_str()))
+        {
+            return Err(invalid("Responses item identity/state mismatch"));
+        }
+        Ok(item)
+    }
+    fn identity(&self, r: Ref<'_>) -> Result<()> {
+        let (id, model) = self
+            .identity
+            .as_ref()
+            .ok_or_else(|| invalid("Responses has not started"))?;
+        if string(r, "id")? != id || string(r, "model")? != model {
+            return Err(invalid("Responses response identity changed"));
+        }
+        Ok(())
+    }
+}
+impl StreamDecoder for Decoder {
+    fn enable_billing(&mut self) -> bool {
+        self.billing = Some(Default::default());
+        true
+    }
+    fn billing(&self) -> Option<&BillingRecord> {
+        self.billing.as_ref()
+    }
+    fn billing_complete(&self) -> bool {
+        self.final_usage
+    }
+    fn enable_content_observation(&mut self) {}
+    fn has_content(&self) -> bool {
+        self.content
+    }
+    fn is_complete(&self) -> bool {
+        self.ended
+    }
+    fn decode(&mut self, event: Event) -> Result<Vec<Delta>> {
+        if self.ended {
+            return Err(invalid("Responses event after terminal"));
+        }
+        if event.data.is_empty() {
+            return Ok(Vec::new());
+        }
+        if event.data.len() > self.max {
+            return Err(Error::Limit("Responses event bytes"));
+        }
+        crate::json::with_slice(&event.data, |v| {
+            let n = v
+                .at("sequence_number")
+                .as_u64()
+                .ok_or_else(|| invalid("Responses sequence missing/invalid"))?;
+            if self.last_sequence.is_some_and(|old| n <= old) {
+                return Err(invalid("regressing Responses sequence"));
+            }
+            self.last_sequence = Some(n);
+            let kind = string(v, "type")?;
+            if event.event.as_deref().is_some_and(|k| k != kind) {
+                return Err(invalid("Responses SSE event/type mismatch"));
+            }
+            if matches!(
+                kind,
+                "response.output_text.delta" | "response.output_text.done"
+            ) && v
+                .get("logprobs")
+                .is_some_and(|p| !p.is_null() && p.as_array().is_none_or(|a| !a.is_empty()))
+            {
+                return Err(Error::Unsupported(
+                    "Responses logprobs require native passthrough".into(),
+                ));
+            }
+            let mut out = Vec::new();
+            if self.identity.is_none() {
+                if kind != "response.created" {
+                    return Err(invalid("Responses stream must start with response.created"));
+                }
+                let r = v.at("response");
+                let id = string(r, "id")?;
+                let model = string(r, "model")?;
+                if r.at("status") != "in_progress" {
+                    return Err(invalid("Responses start status"));
+                }
+                self.retain(id.len().saturating_add(model.len()))?;
+                self.identity = Some((id.into(), model.into()));
+                out.push(Delta::Start {
+                    id: id.into(),
+                    model: model.into(),
+                    usage: Usage::default(),
+                });
+                return Ok(out);
+            }
+            match kind {
+                "response.created" => return Err(invalid("duplicate Responses start")),
+                "response.in_progress" => {
+                    self.identity(v.at("response"))?;
+                    if self.progress
+                        || !self.items.is_empty()
+                        || v.at("response").at("status") != "in_progress"
+                    {
+                        return Err(invalid("invalid Responses progress event"));
+                    }
+                    self.progress = true;
+                }
+                "response.output_item.added" => {
+                    let i = index(v, "output_index")?;
+                    if self.items.contains_key(&i) || self.items.len() >= 128 {
+                        return Err(invalid("duplicate/too many Responses items"));
+                    }
+                    let raw = v.at("item");
+                    let id = string(raw, "id")?;
+                    let call = match raw.at("type").as_str() {
+                        Some("message") if raw.at("role") == "assistant" && raw.at("content").as_array().is_some_and(|a| a.is_empty()) => None,
+                        Some("function_call") if raw.at("arguments") == "" => Some((string(raw,"call_id")?.to_owned(),string(raw,"name")?.to_owned())),
+                        _ => return Err(Error::Unsupported("Responses provider/reasoning/nonempty initial item requires native passthrough".into())),
+                    };
+                    self.retain(
+                        id.len() + call.as_ref().map_or(0, |(id, name)| id.len() + name.len()),
+                    )?;
+                    if let Some((id, name)) = &call {
+                        out.push(Delta::ToolStart {
+                            index: i,
+                            id: id.clone(),
+                            name: name.clone(),
+                        });
+                    }
+                    self.items.insert(
+                        i,
+                        TrackedItem {
+                            id: id.into(),
+                            call,
+                            args: String::new(),
+                            args_done: false,
+                            parts: Vec::new(),
+                            done: false,
+                        },
+                    );
+                }
+                "response.content_part.added" => {
+                    let p = index(v, "content_index")?;
+                    let content = super::super::media::decode_openai(v.at("part"))?;
+                    if !matches!(&content, Content::Text(t) | Content::Refusal(t) if t.is_empty()) {
+                        return Err(Error::Unsupported(
+                            "Responses initial content must be empty text/refusal".into(),
+                        ));
+                    }
+                    let item = self.item(v)?;
+                    if item.call.is_some() || p != item.parts.len() {
+                        return Err(invalid("invalid Responses content index"));
+                    }
+                    item.parts.push(TrackedPart {
+                        value: content,
+                        text_done: false,
+                        part_done: false,
+                    });
+                }
+                "response.output_text.delta" | "response.refusal.delta" => {
+                    let text = string(v, "delta")?;
+                    self.retain(text.len())?;
+                    self.content |= !text.is_empty();
+                    let p = index(v, "content_index")?;
+                    let part = self
+                        .item(v)?
+                        .parts
+                        .get_mut(p)
+                        .ok_or_else(|| invalid("unknown Responses content part"))?;
+                    if part.text_done || part.part_done {
+                        return Err(invalid("Responses content after done"));
+                    }
+                    match &mut part.value {
+                        Content::Text(all) if kind == "response.output_text.delta" => {
+                            all.push_str(text);
+                            out.push(Delta::Text(text.into()));
+                        }
+                        Content::Refusal(all) if kind == "response.refusal.delta" => {
+                            all.push_str(text);
+                            out.push(Delta::Refusal(text.into()));
+                        }
+                        _ => return Err(invalid("Responses content type changed")),
+                    }
+                }
+                "response.output_text.done" | "response.refusal.done" => {
+                    let p = index(v, "content_index")?;
+                    let part = self
+                        .item(v)?
+                        .parts
+                        .get_mut(p)
+                        .ok_or_else(|| invalid("unknown Responses done part"))?;
+                    let matches = match &part.value {
+                        Content::Text(text) if kind == "response.output_text.done" => {
+                            string(v, "text")? == text
+                        }
+                        Content::Refusal(text) if kind == "response.refusal.done" => {
+                            string(v, "refusal")? == text
+                        }
+                        _ => false,
+                    };
+                    if part.text_done || !matches {
+                        return Err(invalid("Responses done content mismatch"));
+                    }
+                    part.text_done = true;
+                }
+                "response.content_part.done" => {
+                    let p = index(v, "content_index")?;
+                    let content = super::super::media::decode_openai(v.at("part"))?;
+                    let part = self
+                        .item(v)?
+                        .parts
+                        .get_mut(p)
+                        .ok_or_else(|| invalid("unknown Responses done part"))?;
+                    if !part.text_done || part.part_done || part.value != content {
+                        return Err(invalid("Responses content_part.done mismatch"));
+                    }
+                    part.part_done = true;
+                }
+                "response.function_call_arguments.delta" => {
+                    let text = string(v, "delta")?;
+                    self.retain(text.len())?;
+                    self.content |= !text.is_empty();
+                    let item = self.item(v)?;
+                    if item.call.is_none() || item.args_done {
+                        return Err(invalid("Responses arguments outside active call"));
+                    }
+                    item.args.push_str(text);
+                    out.push(Delta::ToolArguments {
+                        index: index(v, "output_index")?,
+                        json: text.into(),
+                    });
+                }
+                "response.function_call_arguments.done" => {
+                    let item = self.item(v)?;
+                    if item.call.is_none() || item.args_done || string(v, "arguments")? != item.args
+                    {
+                        return Err(invalid("Responses arguments.done mismatch"));
+                    }
+                    item.content()?;
+                    item.args_done = true;
+                }
+                "response.output_item.done" => {
+                    let item = self.item(v)?;
+                    if (item.call.is_some() && !item.args_done)
+                        || item.parts.iter().any(|p| !p.part_done)
+                        || !item.matches(v.at("item"))?
+                    {
+                        return Err(invalid("Responses output_item.done mismatch"));
+                    }
+                    item.done = true;
+                }
+                "response.completed" | "response.incomplete" => {
+                    let r = v.at("response");
+                    self.identity(r)?;
+                    if r.at("status").as_str() != kind.strip_prefix("response.") {
+                        return Err(invalid("Responses terminal status mismatch"));
+                    }
+                    let raw = r
+                        .at("output")
+                        .as_array()
+                        .ok_or_else(|| invalid("Responses terminal output"))?;
+                    if raw.len() != self.items.len() || self.items.values().any(|i| !i.done) {
+                        return Err(invalid("Responses terminal missing output lifecycle"));
+                    }
+                    let mut expected = Vec::new();
+                    for (raw, item) in raw.iter().zip(self.items.values()) {
+                        if !item.matches(raw)? {
+                            return Err(invalid("Responses terminal item mismatch"));
+                        }
+                        expected.extend(item.content()?);
+                    }
+                    let c = super::response::decode(r)?;
+                    if c.content != expected {
+                        return Err(invalid("Responses terminal differs from deltas"));
+                    }
+                    if let Some(b) = &mut self.billing {
+                        super::response::usage(b, r)?;
+                        self.final_usage = b.input_tokens.is_some() && b.output_tokens.is_some();
+                    }
+                    out.extend([Delta::Usage(c.usage), Delta::Finish(c.reason), Delta::End]);
+                    self.ended = true;
+                }
+                "error" | "response.failed" => return Err(invalid("Responses upstream failed")),
+                _ => {
+                    return Err(Error::Unsupported(format!(
+                        "Responses stream event {kind} requires native passthrough"
+                    )));
+                }
+            }
+            Ok(out)
+        })
+    }
+    fn finish(&mut self) -> Result<Vec<Delta>> {
+        if !self.ended {
+            return Err(invalid("truncated Responses stream"));
+        }
+        Ok(Vec::new())
+    }
+}
+
+struct Item {
+    output_index: usize,
+    part: Content,
+    args: String,
+}
+pub(super) struct Encoder {
+    model: String,
+    id: String,
+    created: u64,
+    max: usize,
+    retained: usize,
+    sequence: u64,
+    started: bool,
+    ended: bool,
+    reason: Option<StopReason>,
+    usage: Usage,
+    items: Vec<Item>,
+    tools: BTreeMap<usize, usize>,
+    text: Option<usize>,
+    refusal: Option<usize>,
+}
+impl Encoder {
+    pub(super) fn new(model: &str, max: usize) -> Self {
+        Self {
+            model: model.into(),
+            id: String::new(),
+            created: crate::clock::now(),
+            max,
+            retained: model.len(),
+            sequence: 0,
+            started: false,
+            ended: false,
+            reason: None,
+            usage: Usage::default(),
+            items: Vec::new(),
+            tools: BTreeMap::new(),
+            text: None,
+            refusal: None,
+        }
+    }
+    fn retain(&mut self, n: usize) -> Result<()> {
+        self.retained = self.retained.saturating_add(n);
+        if self.retained > self.max {
+            return Err(Error::Limit("Responses retained output"));
+        }
+        Ok(())
+    }
+    fn event(&mut self, kind: &str, mut v: Value) -> Result<Event> {
+        v["type"] = json!(kind);
+        v["sequence_number"] = json!(self.sequence);
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(Error::Limit("Responses sequence"))?;
+        Event::json(Some(kind), &v)
+    }
+    fn response(&self, status: &str, output: Vec<Value>) -> Value {
+        json!({"id":self.id,"object":"response","created_at":self.created,"status":status,"error":null,"incomplete_details":null,"model":self.model,"output":output,"usage":null})
+    }
+    fn item_value(&self, index: usize, done: bool) -> Result<Value> {
+        let item = &self.items[index];
+        match &item.part {
+            Content::Refusal(text) => Ok(
+                json!({"type":"message","id":format!("msg_{}_{}",self.id,index),"status":if done{"completed"}else{"in_progress"},"role":"assistant","content":if done{vec![json!({"type":"refusal","refusal":text})]}else{vec![]}}),
+            ),
+            Content::Text(text) => Ok(
+                json!({"type":"message","id":format!("msg_{}_{}",self.id,index),"status":if done{"completed"}else{"in_progress"},"role":"assistant","content":if done{vec![json!({"type":"output_text","text":text,"annotations":[]})]}else{vec![]}}),
+            ),
+            Content::ToolCall { id, name, .. } => Ok(
+                json!({"type":"function_call","id":format!("fc_{}_{}",self.id,index),"status":if done{"completed"}else{"in_progress"},"call_id":id,"name":name,"arguments":if done{item.args.as_str()}else{""}}),
+            ),
+            _ => Err(Error::Unsupported("Responses stream content".into())),
+        }
+    }
+}
+impl StreamEncoder for Encoder {
+    fn encode(&mut self, delta: Delta) -> Result<Vec<Event>> {
+        if self.ended {
+            return Err(invalid("Responses encode after terminal"));
+        }
+        let mut out = Vec::new();
+        match delta {
+            Delta::Start { id, model, usage } => {
+                if self.started {
+                    return Err(invalid("duplicate Responses start"));
+                }
+                self.retain(id.len())?;
+                self.id = id;
+                if self.model.is_empty() {
+                    self.retain(model.len())?;
+                    self.model = model;
+                }
+                self.usage = usage;
+                self.started = true;
+                out.push(self.event(
+                    "response.created",
+                    json!({"response":self.response("in_progress",vec![])}),
+                )?);
+                out.push(self.event(
+                    "response.in_progress",
+                    json!({"response":self.response("in_progress",vec![])}),
+                )?);
+            }
+            Delta::Heartbeat => out.push(Event {
+                comments: vec![" restai heartbeat".into()],
+                ..Default::default()
+            }),
+            delta @ (Delta::Text(_) | Delta::Refusal(_)) => {
+                let (text, refusal) = match delta {
+                    Delta::Text(t) => (t, false),
+                    Delta::Refusal(t) => (t, true),
+                    _ => unreachable!(),
+                };
+                let kind = if refusal { "refusal" } else { "output_text" };
+                if !self.started || self.reason.is_some() {
+                    return Err(invalid("Responses text outside active stream"));
+                }
+                self.retain(text.len())?;
+                let index = if let Some(index) = if refusal { self.refusal } else { self.text } {
+                    index
+                } else {
+                    if self.items.len() >= 128 {
+                        return Err(Error::Limit("Responses output items"));
+                    }
+                    let index = self.items.len();
+                    self.items.push(Item {
+                        output_index: index,
+                        part: if refusal {
+                            Content::Refusal(String::new())
+                        } else {
+                            Content::Text(String::new())
+                        },
+                        args: String::new(),
+                    });
+                    if refusal {
+                        self.refusal = Some(index);
+                        self.text = None;
+                    } else {
+                        self.text = Some(index);
+                        self.refusal = None;
+                    }
+                    out.push(self.event(
+                        "response.output_item.added",
+                        json!({"output_index":index,"item":self.item_value(index,false)?}),
+                    )?);
+                    out.push(self.event("response.content_part.added",json!({"item_id":format!("msg_{}_{}",self.id,index),"output_index":index,"content_index":0,"part":if refusal { json!({"type":"refusal","refusal":""}) } else { json!({"type":"output_text","text":"","annotations":[]}) }}))?);
+                    index
+                };
+                let all = match &mut self.items[index].part {
+                    Content::Text(t) | Content::Refusal(t) => t,
+                    _ => unreachable!(),
+                };
+                all.push_str(&text);
+                out.push(self.event(&format!("response.{kind}.delta"),json!({"item_id":format!("msg_{}_{}",self.id,index),"output_index":index,"content_index":0,"delta":text}))?);
+            }
+            Delta::ToolStart { index, id, name } => {
+                if !self.started
+                    || self.reason.is_some()
+                    || self.tools.contains_key(&index)
+                    || self.items.len() >= 128
+                {
+                    return Err(invalid("Responses invalid tool start"));
+                }
+                self.retain(id.len() + name.len())?;
+                let i = self.items.len();
+                self.text = None;
+                self.refusal = None;
+                self.tools.insert(index, i);
+                self.items.push(Item {
+                    output_index: i,
+                    part: Content::ToolCall {
+                        id,
+                        name,
+                        arguments: json!({}),
+                    },
+                    args: String::new(),
+                });
+                out.push(self.event(
+                    "response.output_item.added",
+                    json!({"output_index":i,"item":self.item_value(i,false)?}),
+                )?);
+            }
+            Delta::ToolArguments { index, json: args } => {
+                if self.reason.is_some() {
+                    return Err(invalid("Responses tool args after finish"));
+                }
+                self.retain(args.len())?;
+                let i = *self
+                    .tools
+                    .get(&index)
+                    .ok_or_else(|| invalid("unknown Responses tool index"))?;
+                self.items[i].args.push_str(&args);
+                out.push(self.event(
+                    "response.function_call_arguments.delta",
+                    json!({"item_id":format!("fc_{}_{}",self.id,i),"output_index":i,"delta":args}),
+                )?);
+            }
+            Delta::Usage(usage) => self.usage = usage,
+            Delta::Finish(reason) => {
+                if !self.started || self.reason.replace(reason).is_some() {
+                    return Err(invalid("invalid Responses finish"));
+                }
+            }
+            Delta::End => {
+                let reason = self
+                    .reason
+                    .ok_or_else(|| invalid("Responses end without finish"))?;
+                let mut output = Vec::new();
+                let mut canonical = Vec::new();
+                for index in 0..self.items.len() {
+                    let i = self.items[index].output_index;
+                    match self.items[index].part.clone() {
+                        content @ (Content::Text(_) | Content::Refusal(_)) => {
+                            let (text, refusal) = match &content {
+                                Content::Text(t) => (t.clone(), false),
+                                Content::Refusal(t) => (t.clone(), true),
+                                _ => unreachable!(),
+                            };
+                            let kind = if refusal { "refusal" } else { "output_text" };
+                            let mut done = json!({"item_id":format!("msg_{}_{}",self.id,i),"output_index":i,"content_index":0});
+                            done[if refusal { "refusal" } else { "text" }] = json!(text);
+                            out.push(self.event(&format!("response.{kind}.done"), done)?);
+                            out.push(self.event("response.content_part.done",json!({"item_id":format!("msg_{}_{}",self.id,i),"output_index":i,"content_index":0,"part":if refusal {json!({"type":"refusal","refusal":text})} else {json!({"type":"output_text","text":text,"annotations":[]})}}))?);
+                            canonical.push(content);
+                        }
+                        Content::ToolCall { id, name, .. } => {
+                            if self.items[index].args.is_empty() {
+                                self.items[index].args = "{}".into();
+                                out.push(self.event("response.function_call_arguments.delta", json!({"item_id":format!("fc_{}_{}",self.id,i),"output_index":i,"delta":"{}"}))?);
+                            }
+                            let arguments: Value = crate::json::from_str(&self.items[index].args)?;
+                            if !arguments.is_object() {
+                                return Err(invalid("Responses tool args must be object"));
+                            }
+                            canonical.push(Content::ToolCall {
+                                id,
+                                name,
+                                arguments,
+                            });
+                            out.push(self.event("response.function_call_arguments.done",json!({"item_id":format!("fc_{}_{}",self.id,i),"output_index":i,"arguments":self.items[index].args}))?);
+                        }
+                        _ => unreachable!(),
+                    };
+                    let item = self.item_value(index, true)?;
+                    out.push(self.event(
+                        "response.output_item.done",
+                        json!({"output_index":i,"item":item}),
+                    )?);
+                    output.push(self.item_value(index, true)?);
+                }
+                let mut response = super::response::encode(&Completion {
+                    id: self.id.clone(),
+                    model: self.model.clone(),
+                    content: canonical,
+                    reason,
+                    usage: self.usage,
+                })?;
+                response["created_at"] = json!(self.created);
+                response["output"] = json!(output);
+                let kind = if reason == StopReason::Length || reason == StopReason::ContentFilter {
+                    "response.incomplete"
+                } else {
+                    "response.completed"
+                };
+                out.push(self.event(kind, json!({"response":response}))?);
+                self.ended = true;
+            }
+        }
+        Ok(out)
+    }
+}

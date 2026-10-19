@@ -1,0 +1,9 @@
+# Fully offline demo. First: cargo run --example mock_upstream
+listen = "127.0.0.1:8080"
+workers = 2
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "anthropic"
+upstream_url = "http://127.0.0.1:9090/v1/messages"
+upstream_model = "mock-model"

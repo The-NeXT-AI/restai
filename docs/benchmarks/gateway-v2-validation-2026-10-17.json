@@ -1,0 +1,501 @@
+{
+  "generated_at": "2026-10-17T22:56:36.073633+08:00",
+  "scope": "local macOS arm64; loopback synthetic fixtures; no paid model calls",
+  "final_status": "all required checks passed after test-only cfg correction",
+  "commands": [
+    {
+      "name": "fmt",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.468,
+      "log": "delivery/fmt.txt",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "status": "passed"
+    },
+    {
+      "name": "python",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts",
+        "-p",
+        "test_*.py"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.15,
+      "log": "delivery/python.txt",
+      "log_sha256": "a978ae24016a3e441fd35a3247cfc6e2a94821db431a61339e3ffc55feb5a7a0",
+      "status": "passed"
+    },
+    {
+      "name": "boundaries",
+      "command": [
+        "python3",
+        "-B",
+        "scripts/check_shared_boundaries.py"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.299,
+      "log": "delivery/boundaries.txt",
+      "log_sha256": "afacf80892aaa6c2199cc398e31b9bb7f8b70f237583ddd15e918925fdc7d29d",
+      "status": "passed"
+    },
+    {
+      "name": "shared-shell",
+      "command": [
+        "bash",
+        "-n",
+        "scripts/check_shared.sh"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.005,
+      "log": "delivery/shared-shell.txt",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "status": "passed"
+    },
+    {
+      "name": "go-harness",
+      "command": [
+        "go",
+        "test",
+        "scripts/gateway_bench.go",
+        "scripts/gateway_bench_test.go"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 2.407,
+      "log": "delivery/go-harness.txt",
+      "log_sha256": "6445cbeb5aad26fbd1fb9ffb4ae4e207ae1cb3da33327a91f06cc81076089224",
+      "status": "passed"
+    },
+    {
+      "name": "no-default-workspace-tests",
+      "command": [
+        "cargo",
+        "test",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--no-default-features",
+        "--all-targets",
+        "--target-dir",
+        "target/gateway-v2-verified",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 27.581,
+      "log": "delivery/no-default-workspace-tests.txt",
+      "log_sha256": "e2932a5644787b19cf2634d52acc937913d07465dcd54c637a509dd1f0985840",
+      "status": "passed"
+    },
+    {
+      "name": "no-default-clippy-initial",
+      "command": [
+        "cargo",
+        "clippy",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--no-default-features",
+        "--all-targets",
+        "--target-dir",
+        "target/gateway-v2-verified",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 101,
+      "elapsed_s": 6.997,
+      "resolved_by": "no-default-clippy",
+      "log": "delivery/no-default-clippy-initial.txt",
+      "log_sha256": "37a1f71beb8dfd6411facdf8c9905b048731a5c002934bdfa99b4ba920ae78f9",
+      "status": "initial failure; corrected test-only cfg; successful rerun recorded"
+    },
+    {
+      "name": "fmt-final",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.39,
+      "log": "delivery/fmt-final.txt",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "status": "passed"
+    },
+    {
+      "name": "no-default-clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--no-default-features",
+        "--all-targets",
+        "--target-dir",
+        "target/gateway-v2-verified",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 2.441,
+      "log": "delivery/no-default-clippy.txt",
+      "log_sha256": "f68748fea88fc614664f76a31efb71b0550546fc91ba79a085bfe88dd3f9a6db",
+      "status": "passed"
+    },
+    {
+      "name": "no-default-workspace-tests-final",
+      "command": [
+        "cargo",
+        "test",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--no-default-features",
+        "--all-targets",
+        "--target-dir",
+        "target/gateway-v2-verified",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 11.898,
+      "log": "delivery/no-default-workspace-tests-final.txt",
+      "log_sha256": "8c72ad2c6d9f309eb7868bd5ff4ace30e0cace2732558f6440dd0f84dd5e5f69",
+      "status": "passed"
+    },
+    {
+      "name": "protocol-openai-clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--offline",
+        "--locked",
+        "-p",
+        "restai",
+        "-p",
+        "restai-embed",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features",
+        "--features",
+        "protocol-openai",
+        "--all-targets",
+        "--target-dir",
+        "target/gateway-v2-verified",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 3.866,
+      "log": "delivery/protocol-openai-clippy.txt",
+      "log_sha256": "d4bdd72badebe898281023126320d0f8105b57413820e3030c50d16b2017cdb4",
+      "status": "passed"
+    },
+    {
+      "name": "protocol-anthropic-clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--offline",
+        "--locked",
+        "-p",
+        "restai",
+        "-p",
+        "restai-embed",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features",
+        "--features",
+        "protocol-anthropic",
+        "--all-targets",
+        "--target-dir",
+        "target/gateway-v2-verified",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 3.747,
+      "log": "delivery/protocol-anthropic-clippy.txt",
+      "log_sha256": "91212b7106834ca45319e640788505374ddab8e984bf1ec950a5a62ef135331b",
+      "status": "passed"
+    },
+    {
+      "name": "protocol-gemini-clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--offline",
+        "--locked",
+        "-p",
+        "restai",
+        "-p",
+        "restai-embed",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features",
+        "--features",
+        "protocol-gemini",
+        "--all-targets",
+        "--target-dir",
+        "target/gateway-v2-verified",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 3.754,
+      "log": "delivery/protocol-gemini-clippy.txt",
+      "log_sha256": "d508c2751048a92bafd67612d120857a74db109fe1c820674846c093ec47cc5d",
+      "status": "passed"
+    },
+    {
+      "name": "javascript-clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--offline",
+        "--locked",
+        "-p",
+        "restai",
+        "-p",
+        "restai-embed",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features",
+        "--features",
+        "javascript",
+        "--all-targets",
+        "--target-dir",
+        "target/gateway-v2-verified",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 6.232,
+      "log": "delivery/javascript-clippy.txt",
+      "log_sha256": "56a36a6f48e8d502838f9c8123f243e99e126119c3b60246727b21af2270f0c5",
+      "status": "passed"
+    },
+    {
+      "name": "wasm-all",
+      "command": [
+        "cargo",
+        "check",
+        "--offline",
+        "--locked",
+        "-p",
+        "restai-kernel",
+        "-p",
+        "restai-client-embed",
+        "--all-features",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--target-dir",
+        "target/gateway-v2-verified"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 8.625,
+      "log": "delivery/wasm-all.txt",
+      "log_sha256": "23dd409c7568b0ec8e503b5e8d64a82281684c40af961d5b20a3a18269e37c1d",
+      "status": "passed"
+    },
+    {
+      "name": "wasm-core",
+      "command": [
+        "cargo",
+        "check",
+        "--offline",
+        "--locked",
+        "-p",
+        "restai-kernel",
+        "-p",
+        "restai-client-embed",
+        "--no-default-features",
+        "--features",
+        "wasm",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--target-dir",
+        "target/gateway-v2-verified"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.853,
+      "log": "delivery/wasm-core.txt",
+      "log_sha256": "151c039825275d4858c7640036b75aa64073d0e05aaab3c09336270d6047615a",
+      "status": "passed"
+    },
+    {
+      "name": "workspace-tests-final",
+      "command": [
+        "cargo",
+        "test",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--all-features",
+        "--all-targets",
+        "--target-dir",
+        "target/gateway-v2-verified",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 29.423,
+      "log": "delivery/workspace-tests-final.txt",
+      "log_sha256": "87779456e1c1f6dd5ff962757e105ed3ed4c229ecbf76e75d68f4cb52a5e532c",
+      "status": "passed"
+    },
+    {
+      "name": "workspace-clippy-final",
+      "command": [
+        "cargo",
+        "clippy",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--all-features",
+        "--all-targets",
+        "--target-dir",
+        "target/gateway-v2-verified",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 2.767,
+      "log": "delivery/workspace-clippy-final.txt",
+      "log_sha256": "19aacc81ef5dc9b1618bedbb685d8dc9842379c26436d3a0b7c44a094f1fa80b",
+      "status": "passed"
+    },
+    {
+      "name": "release-build",
+      "command": [
+        "cargo",
+        "build",
+        "--offline",
+        "--locked",
+        "--release",
+        "--bins",
+        "--examples",
+        "--target-dir",
+        "target/gateway-v2-verified"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 61.349,
+      "log": "delivery/release-build.txt",
+      "log_sha256": "76c645a7bbb0cec5b779bfac1c17691fca92a0c1f04388eed26b729adf94e21d",
+      "status": "passed"
+    },
+    {
+      "name": "gateway-example",
+      "command": [
+        "target/gateway-v2-verified/release/restai",
+        "--config",
+        "src/core/examples/gateway.toml",
+        "--check"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 1.496,
+      "log": "delivery/gateway-example.txt",
+      "log_sha256": "e3cde4c47ce6b37cf84174fb5cfc90baaf727116a83340242b3b198348f0650b",
+      "status": "passed"
+    },
+    {
+      "name": "entry-smoke",
+      "command": [
+        "python3",
+        "-B",
+        "scripts/smoke.py"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 6.574,
+      "log": "delivery/entry-smoke.txt",
+      "log_sha256": "fa07dbcd5ddc3c19cf88e502a8fef1f1c8aba10aa08cc578e86bbe4a711101a9",
+      "status": "passed"
+    },
+    {
+      "name": "features-smoke",
+      "command": [
+        "python3",
+        "-B",
+        "scripts/gateway_features_smoke.py",
+        "--gateway",
+        "target/gateway-v2-verified/release/restai"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.641,
+      "log": "delivery/features-smoke.txt",
+      "log_sha256": "7dd724e80f88f89011648d5288a94516f86e8aafae8adc4f1fe200f549270b73",
+      "status": "passed"
+    },
+    {
+      "name": "access-smoke",
+      "command": [
+        "python3",
+        "-B",
+        "scripts/access_smoke.py",
+        "--gateway",
+        "target/gateway-v2-verified/release/restai"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.67,
+      "log": "delivery/access-smoke.txt",
+      "log_sha256": "92f5f7b991cae7612827e6991e0dc8721e41588a6478e07c40e177ce74a8ce07",
+      "status": "passed"
+    }
+  ],
+  "test_totals": {
+    "all_features_workspace": {
+      "passed": 364,
+      "failed": 0,
+      "ignored": 4
+    },
+    "no_default_workspace": {
+      "passed": 140,
+      "failed": 0,
+      "ignored": 3
+    },
+    "kernel_release": {
+      "passed": 52,
+      "failed": 0,
+      "ignored": 0
+    },
+    "python": {
+      "passed": 47,
+      "failed": 0
+    },
+    "go_fixture_test": "passed"
+  },
+  "ignored": "All-feature ignored: 3 manual release microbenchmarks explicitly executed; 1 subprocess helper invoked by parent recovery test. No-default has 2 manual benchmarks and 1 subprocess helper.",
+  "same_release_binary_after_test_cfg_fix": true,
+  "historical_exclusions": [
+    "incomplete target/gateway-v2-benchmark.json preflight",
+    "target/gateway-v2-routing-micro.log stale shared target metadata failure"
+  ],
+  "not_claimed": [
+    "remote CI",
+    "Linux/Windows real-machine validation",
+    "MSRV 1.88",
+    "long-duration RSS soak",
+    "real provider or new-feature TLS/H2 performance"
+  ]
+}

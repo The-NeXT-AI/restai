@@ -1,0 +1,73 @@
+use super::super::{Completion, Content, StopReason, Usage};
+use crate::json::Ref;
+use crate::{Error, Result};
+use serde_json::{Value, json};
+
+pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
+    let mut c = Completion {
+        id: v.at("id").as_str().unwrap_or("restai").into(),
+        model: v.at("model").as_str().unwrap_or_default().into(),
+        content: Vec::new(),
+        reason: StopReason::Stop,
+        usage: Usage::default(),
+    };
+    c.id = string(v, "id")?;
+    c.model = string(v, "model")?;
+    c.content = super::request::anthropic_content(v.at("content"))?;
+    c.reason = parse_reason(&string(v, "stop_reason")?)?;
+    c.usage = usage(v.at("usage"));
+
+    super::super::response_support::validate(c)
+}
+
+fn string(v: Ref<'_>, field: &str) -> Result<String> {
+    v.at(field)
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| Error::Protocol(format!("missing/string field {field}")))
+}
+
+pub(super) fn encode(c: &Completion) -> Result<Value> {
+    if c.content
+        .iter()
+        .any(|part| matches!(part, Content::ToolResult { .. }))
+    {
+        return Err(Error::Protocol("tool result in completion".into()));
+    }
+    let reason = wire_reason(c.reason)?;
+    Ok({
+        json!({"id":c.id,"type":"message","role":"assistant","model":c.model,"content":super::request::anthropic_blocks(&c.content)?,"stop_reason":reason,"stop_sequence":null,"usage":{"input_tokens":c.usage.input,"output_tokens":c.usage.output}})
+    })
+}
+
+pub(crate) fn parse_reason(s: &str) -> Result<StopReason> {
+    match s {
+        "end_turn" => Ok(StopReason::Stop),
+        "stop_sequence" => Ok(StopReason::Stop),
+        "max_tokens" => Ok(StopReason::Length),
+        "tool_use" => Ok(StopReason::ToolCalls),
+        _ => Err(Error::Unsupported(format!("finish reason {s}"))),
+    }
+}
+pub(crate) fn wire_reason(reason: StopReason) -> Result<&'static str> {
+    match reason {
+        StopReason::Stop => Ok("end_turn"),
+        StopReason::Length => Ok("max_tokens"),
+        StopReason::ToolCalls => Ok("tool_use"),
+        StopReason::ContentFilter => Err(Error::Unsupported(
+            "Anthropic has no lossless content_filter finish reason".into(),
+        )),
+    }
+}
+
+pub(super) fn usage(v: Ref<'_>) -> Usage {
+    Usage {
+        input: v
+            .at("input_tokens")
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(v.at("cache_creation_input_tokens").as_u64().unwrap_or(0))
+            .saturating_add(v.at("cache_read_input_tokens").as_u64().unwrap_or(0)),
+        output: v.at("output_tokens").as_u64().unwrap_or(0),
+    }
+}

@@ -1,0 +1,13 @@
+/target
+.env
+*.log
+.DS_Store
+__pycache__/
+*.control.json
+
+# Local example accounting data and exclusive ownership marker.
+src/core/examples/access-ledger.jsonl
+src/core/examples/access-ledger.accounting.lock
+
+# Local optional telemetry output.
+src/core/examples/gateway-reports.jsonl

@@ -1,0 +1,531 @@
+use super::super::stream_support::{Output, array, protocol, string};
+use super::super::{Delta, StopReason, StreamDecoder, StreamEncoder, Usage};
+use crate::json::Ref;
+use crate::{Error, Result, sse::Event};
+use bytes::Bytes;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::Write;
+
+pub struct Decoder {
+    content_seen: bool,
+    observe_content: bool,
+    billing: Option<crate::billing::BillingRecord>,
+    billing_final: bool,
+    started: bool,
+    ended: bool,
+    finished: bool,
+    usage: Usage,
+    tools: BTreeMap<usize, bool>,
+    max: usize,
+    retained: usize,
+}
+impl Decoder {
+    pub fn new(max: usize) -> Self {
+        Self {
+            content_seen: false,
+            observe_content: false,
+            billing: None,
+            billing_final: false,
+            started: false,
+            ended: false,
+            finished: false,
+            usage: Usage::default(),
+            tools: BTreeMap::new(),
+            max,
+            retained: 0,
+        }
+    }
+    fn start(&mut self, v: Ref<'_>, out: &mut Output<'_>) {
+        if !self.started {
+            self.started = true;
+            out.push(Delta::Start {
+                id: v
+                    .at("id")
+                    .as_str()
+                    .or(v.at("responseId").as_str())
+                    .unwrap_or("restai")
+                    .into(),
+                model: v
+                    .at("model")
+                    .as_str()
+                    .or(v.at("modelVersion").as_str())
+                    .unwrap_or_default()
+                    .into(),
+                usage: self.usage,
+            });
+        }
+    }
+    fn tool(&mut self, index: usize, id: String, name: String, out: &mut Output<'_>) -> Result<()> {
+        if id.is_empty() || name.is_empty() || id.len() > 512 || name.len() > 256 {
+            return Err(Error::Limit("tool metadata"));
+        }
+        if self.tools.contains_key(&index) {
+            return Err(protocol("duplicate tool start"));
+        }
+        self.retained = self.retained.saturating_add(id.len() + name.len());
+        if self.tools.len() >= 128 || self.retained > self.max {
+            return Err(Error::Limit("stream tool state"));
+        }
+        self.tools.insert(index, true);
+        out.push(Delta::ToolStart { index, id, name });
+        Ok(())
+    }
+}
+impl Decoder {
+    fn decode_ref(
+        &mut self,
+        v: Ref<'_>,
+        _event_kind: Option<&str>,
+        out: &mut Output<'_>,
+    ) -> Result<()> {
+        if self.observe_content && !self.content_seen {
+            self.content_seen = v.at("choices").as_array().is_some_and(|a| {
+                a.iter().any(|c| {
+                    c.at("delta")
+                        .at("content")
+                        .as_str()
+                        .is_some_and(|t| !t.is_empty())
+                        || c.at("delta")
+                            .at("tool_calls")
+                            .as_array()
+                            .is_some_and(|a| !a.is_empty())
+                })
+            });
+        }
+        if let Some(billing) = &mut self.billing {
+            billing.observe_ref("openai", v)?;
+        }
+        if v.get("error").is_some() || v.at("type") == "error" {
+            return Err(protocol("upstream emitted an error event"));
+        }
+        for field in ["id", "responseId", "model", "modelVersion"] {
+            if v.at(field).as_str().is_some_and(|s| s.len() > 512) {
+                return Err(Error::Limit("upstream stream metadata"));
+            }
+        }
+        self.start(v, out);
+        let choices = array(v, "choices").map_err(|e| protocol(e.to_string()))?;
+        if choices.len() > 1 {
+            return Err(protocol("multiple streaming choices"));
+        }
+        for choice in choices {
+            if choice.at("index").as_u64().unwrap_or(0) != 0 {
+                return Err(protocol("only choice index 0 is supported"));
+            }
+            let d = choice.at("delta");
+            if let Some(fields) = d.as_object() {
+                for key in fields.keys() {
+                    if !["role", "content", "tool_calls", "refusal"].contains(&key) {
+                        return Err(protocol(format!("unsupported OpenAI delta field {key}")));
+                    }
+                }
+            }
+            if d.get("content")
+                .is_some_and(|v| !v.is_null() && !v.is_string())
+            {
+                return Err(protocol("non-text OpenAI delta"));
+            }
+            if let Some(refusal) = d.get("refusal").filter(|r| !r.is_null()) {
+                if self.finished {
+                    return Err(protocol("refusal after finish_reason"));
+                }
+                let refusal = refusal
+                    .as_str()
+                    .ok_or_else(|| protocol("refusal must be string"))?;
+                self.content_seen |= !refusal.is_empty();
+                out.push(Delta::Refusal(refusal.into()));
+            }
+            if let Some(text) = d.at("content").as_str() {
+                if self.finished {
+                    return Err(protocol("content after finish_reason"));
+                }
+                if !text.is_empty() {
+                    out.text(text);
+                }
+            }
+            if let Some(calls) = d.at("tool_calls").as_array() {
+                if self.finished {
+                    return Err(protocol("tool delta after finish_reason"));
+                }
+                for call in calls {
+                    let index = call
+                        .at("index")
+                        .as_u64()
+                        .ok_or_else(|| protocol("tool delta missing index"))?
+                        as usize;
+                    if !self.tools.contains_key(&index) {
+                        self.tool(
+                            index,
+                            string(call, "id").map_err(|e| protocol(e.to_string()))?,
+                            string(call.at("function"), "name")
+                                .map_err(|e| protocol(e.to_string()))?,
+                            out,
+                        )?;
+                    } else if call.get("id").is_some_and(|v| !v.is_null())
+                        || call
+                            .at("function")
+                            .get("name")
+                            .is_some_and(|v| !v.is_null())
+                    {
+                        return Err(protocol("repeated tool metadata"));
+                    }
+                    if let Some(args) = call
+                        .at("function")
+                        .at("arguments")
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.arguments(index, args);
+                    }
+                }
+            }
+            if let Some(reason) = choice.at("finish_reason").as_str() {
+                if self.finished {
+                    return Err(protocol("duplicate finish_reason"));
+                }
+                self.finished = true;
+                out.push(Delta::Finish(super::response::parse_reason(reason)?));
+            }
+        }
+        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+            self.usage = Usage {
+                input: u.at("prompt_tokens").as_u64().unwrap_or(0),
+                output: u.at("completion_tokens").as_u64().unwrap_or(0),
+            };
+            out.push(Delta::Usage(self.usage));
+        }
+
+        if self.billing.is_some()
+            && self.finished
+            && (v.at("usage").at("prompt_tokens").as_u64().is_some()
+                && v.at("usage").at("completion_tokens").as_u64().is_some())
+        {
+            self.billing_final = true;
+        }
+        Ok(())
+    }
+}
+impl Decoder {
+    fn decode_into(&mut self, event: Event, out: &mut Output<'_>) -> Result<()> {
+        if event.data.is_empty() {
+            out.push(Delta::Heartbeat);
+            return Ok(());
+        }
+        if self.ended {
+            return Err(protocol("data after terminal event"));
+        }
+        if event.data == "[DONE]" {
+            if !self.finished {
+                return Err(protocol("[DONE] without finish_reason"));
+            }
+            self.ended = true;
+            out.push(Delta::End);
+            return Ok(());
+        }
+        crate::json::with_bytes(event.data, |v| {
+            self.decode_ref(v, event.event.as_deref(), out)
+        })
+        .map_err(|e| match e {
+            Error::Json(_) => protocol(format!("invalid stream JSON: {e}")),
+            other => other,
+        })
+    }
+}
+impl StreamDecoder for Decoder {
+    fn enable_content_observation(&mut self) {
+        self.observe_content = true;
+    }
+    fn has_content(&self) -> bool {
+        self.content_seen
+    }
+    fn billing_complete(&self) -> bool {
+        self.ended && self.billing_final
+    }
+    fn enable_billing(&mut self) -> bool {
+        self.billing = Some(Default::default());
+        true
+    }
+    fn billing(&self) -> Option<&crate::billing::BillingRecord> {
+        self.billing.as_ref()
+    }
+
+    fn decode(&mut self, event: Event) -> Result<Vec<Delta>> {
+        let mut out = Output::Deltas(Vec::with_capacity(1));
+        self.decode_into(event, &mut out)?;
+        if let Output::Deltas(out) = out {
+            Ok(out)
+        } else {
+            unreachable!()
+        }
+    }
+    fn transcode(&mut self, event: Event, encoder: &mut dyn StreamEncoder) -> Result<Vec<Event>> {
+        let mut events = Vec::with_capacity(1);
+        self.transcode_into(event, encoder, &mut events)?;
+        Ok(events)
+    }
+    fn transcode_into(
+        &mut self,
+        event: Event,
+        encoder: &mut dyn StreamEncoder,
+        events: &mut Vec<Event>,
+    ) -> Result<()> {
+        let mut out = Output::Events {
+            encoder,
+            events,
+            error: None,
+        };
+        self.decode_into(event, &mut out)?;
+        if let Output::Events {
+            error: Some(error), ..
+        } = out
+        {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+    fn is_complete(&self) -> bool {
+        self.ended
+    }
+    fn finish(&mut self) -> Result<Vec<Delta>> {
+        if !self.ended {
+            return Err(protocol("upstream stream ended before terminal marker"));
+        }
+        Ok(Vec::new())
+    }
+}
+struct ToolState {
+    args_seen: bool,
+}
+pub struct Encoder {
+    id: String,
+    model: String,
+    usage: Usage,
+    include_usage: bool,
+    started: bool,
+    ended: bool,
+    reason: Option<StopReason>,
+    tools: BTreeMap<usize, ToolState>,
+    max: usize,
+    retained: usize,
+    created: u64,
+    chat_prefix: Bytes,
+}
+impl Encoder {
+    pub fn new(model: &str, include_usage: bool, max: usize) -> Self {
+        Self {
+            id: "restai".into(),
+            model: model.into(),
+            usage: Usage::default(),
+            include_usage,
+            started: false,
+            ended: false,
+            reason: None,
+            tools: BTreeMap::new(),
+            max,
+            retained: 0,
+            created: super::super::now(),
+            chat_prefix: Bytes::new(),
+        }
+    }
+    fn cache_chat_prefix(&mut self) -> Result<()> {
+        let mut prefix = Vec::with_capacity(self.id.len() + self.model.len() + 128);
+        prefix.extend_from_slice(br#"{"id":"#);
+        simd_json::to_writer(&mut prefix, &self.id)?;
+        prefix.extend_from_slice(br#", "object":"chat.completion.chunk","created":"#);
+        simd_json::to_writer(&mut prefix, &self.created)?;
+        prefix.extend_from_slice(br#", "model":"#);
+        simd_json::to_writer(&mut prefix, &self.model)?;
+        prefix.extend_from_slice(br#", "choices":[{"index":0,"delta":"#);
+        self.chat_prefix = Bytes::from(prefix);
+        Ok(())
+    }
+    fn chat_text(&self, text: &str) -> Result<Event> {
+        let mut data = Vec::with_capacity(self.chat_prefix.len() + text.len() + 48);
+        data.extend_from_slice(&self.chat_prefix);
+        data.extend_from_slice(br#"{"content":"#);
+        simd_json::to_writer(&mut data, text)?;
+        data.extend_from_slice(br#"},"finish_reason":null}]}"#);
+        Ok(Event::data(Bytes::from(data)))
+    }
+    fn chat_arguments(&self, index: usize, args: &str) -> Result<Event> {
+        let mut data = Vec::with_capacity(self.chat_prefix.len() + args.len() + 104);
+        data.extend_from_slice(&self.chat_prefix);
+        data.extend_from_slice(br#"{"tool_calls":[{"index":"#);
+        write!(&mut data, "{index}")?;
+        data.extend_from_slice(br#", "function":{"arguments":"#);
+        simd_json::to_writer(&mut data, args)?;
+        data.extend_from_slice(br#"}}]},"finish_reason":null}]}"#);
+        Ok(Event::data(Bytes::from(data)))
+    }
+    fn chat<D: Serialize>(&self, delta: D, finish: Value) -> Result<Event> {
+        Event::serialized(
+            None,
+            &ChatChunk {
+                id: &self.id,
+                object: "chat.completion.chunk",
+                created: self.created,
+                model: &self.model,
+                choices: [ChatChoice {
+                    index: 0,
+                    delta,
+                    finish_reason: finish,
+                }],
+            },
+        )
+    }
+
+    fn retain(&mut self, n: usize) -> Result<()> {
+        self.retained = self.retained.saturating_add(n);
+        if self.retained > self.max {
+            return Err(Error::Limit("protocol encoder state"));
+        }
+        Ok(())
+    }
+}
+impl StreamEncoder for Encoder {
+    fn encode_text_into(&mut self, t: &str, out: &mut Vec<Event>) -> Result<()> {
+        if self.ended {
+            return Err(protocol("encode after End"));
+        }
+        if !self.started || self.reason.is_some() {
+            return Err(protocol("Text outside active stream"));
+        }
+        out.push(self.chat_text(t)?);
+
+        Ok(())
+    }
+    fn encode_arguments_into(
+        &mut self,
+        index: usize,
+        args: &str,
+        out: &mut Vec<Event>,
+    ) -> Result<()> {
+        if self.ended {
+            return Err(protocol("encode after End"));
+        }
+        if self.reason.is_some() {
+            return Err(protocol("tool args after finish"));
+        }
+        if !self.tools.contains_key(&index) {
+            return Err(protocol("arguments for unknown tool"));
+        }
+        if !args.is_empty() {
+            self.tools.get_mut(&index).expect("known tool").args_seen = true;
+        }
+        // Accumulate only when the target requires a complete object.
+
+        out.push(self.chat_arguments(index, args)?);
+
+        Ok(())
+    }
+
+    fn encode_text(&mut self, t: &str) -> Result<Vec<Event>> {
+        let mut out = Vec::with_capacity(1);
+        self.encode_text_into(t, &mut out)?;
+        Ok(out)
+    }
+    fn encode_arguments(&mut self, index: usize, args: &str) -> Result<Vec<Event>> {
+        let mut out = Vec::with_capacity(1);
+        self.encode_arguments_into(index, args, &mut out)?;
+        Ok(out)
+    }
+    fn encode(&mut self, delta: Delta) -> Result<Vec<Event>> {
+        if self.ended {
+            return Err(protocol("encode after End"));
+        }
+        let mut out = Vec::new();
+        match delta {
+            Delta::Start { id, model, usage } => {
+                if self.started {
+                    return Err(protocol("duplicate Start"));
+                }
+                if id.len() > 512 || model.len() > 512 {
+                    return Err(Error::Limit("stream metadata"));
+                }
+                self.started = true;
+                self.id = id;
+                if self.model.is_empty() {
+                    self.model = model;
+                }
+                self.usage = usage;
+                self.cache_chat_prefix()?;
+
+                out.push(self.chat(json!({"role":"assistant","content":""}), Value::Null)?);
+            }
+            Delta::Heartbeat => {
+                out.push(Event {
+                    comments: vec![" restai heartbeat".into()],
+                    ..Event::default()
+                });
+            }
+            Delta::Text(t) => return self.encode_text(&t),
+            Delta::Refusal(t) => {
+                if !self.started || self.reason.is_some() {
+                    return Err(protocol("refusal outside active stream"));
+                }
+                out.push(self.chat(json!({"refusal":t}), Value::Null)?);
+            }
+            Delta::ToolStart { index, id, name } => {
+                if !self.started
+                    || self.reason.is_some()
+                    || self.tools.contains_key(&index)
+                    || self.tools.len() >= 128
+                {
+                    return Err(protocol("invalid ToolStart"));
+                }
+                self.retain(id.len() + name.len())?;
+                out.push(self.chat(json!({"tool_calls":[{"index":index,"id":id,"type":"function","function":{"name":name,"arguments":""}}]}),Value::Null)?);
+
+                self.tools.insert(index, ToolState { args_seen: false });
+            }
+            Delta::ToolArguments { index, json: args } => {
+                return self.encode_arguments(index, &args);
+            }
+            Delta::Usage(u) => self.usage = u,
+            Delta::Finish(reason) => {
+                if !self.started || self.reason.is_some() {
+                    return Err(protocol("invalid Finish"));
+                }
+                for (index, tool) in &self.tools {
+                    if !tool.args_seen {
+                        out.push(self.chat(
+                            json!({"tool_calls":[{"index":index,"function":{"arguments":"{}"}}]}),
+                            Value::Null,
+                        )?);
+                    }
+                }
+
+                self.reason = Some(reason);
+                out.push(self.chat(json!({}), json!(super::response::wire_reason(reason)?))?);
+            }
+            Delta::End => {
+                self.reason.ok_or_else(|| protocol("End without Finish"))?;
+                if self.include_usage {
+                    out.push(Event::json(None,&json!({"id":self.id,"object":"chat.completion.chunk","created":self.created,"model":self.model,"choices":[],"usage":{"prompt_tokens":self.usage.input,"completion_tokens":self.usage.output,"total_tokens":self.usage.total()}}))?);
+                }
+                out.push(Event::data("[DONE]"));
+
+                self.ended = true;
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Serialize)]
+struct ChatChunk<'a, D> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [ChatChoice<D>; 1],
+}
+#[derive(Serialize)]
+struct ChatChoice<D> {
+    index: usize,
+    delta: D,
+    finish_reason: Value,
+}

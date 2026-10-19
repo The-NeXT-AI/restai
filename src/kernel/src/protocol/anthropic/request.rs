@@ -1,0 +1,199 @@
+use super::super::request_support::*;
+use super::super::{Content, GenerateRequest, Message};
+use crate::json::Ref;
+use crate::{Error, Result};
+use serde_json::{Value, json};
+
+pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
+    let mut r = base(v);
+    allowed(
+        v,
+        &[
+            "model",
+            "messages",
+            "system",
+            "max_tokens",
+            "stream",
+            "temperature",
+            "top_p",
+            "stop_sequences",
+            "tools",
+            "tool_choice",
+        ],
+    )?;
+    r.model = string(v, "model")?;
+    r.max_tokens = opt_u64(v, "max_tokens")?;
+    if r.max_tokens.is_none() {
+        return Err(Error::Invalid("Anthropic max_tokens is required".into()));
+    }
+    r.temperature = opt_f64(v, "temperature")?;
+    r.top_p = opt_f64(v, "top_p")?;
+    if let Some(s) = v.get("system") {
+        r.messages.push(Message {
+            role: "system".into(),
+            content: texts(s)?,
+        });
+    }
+    for m in array(v, "messages")? {
+        allowed(m, &["role", "content"])?;
+        let role = string(m, "role")?;
+        if !["user", "assistant"].contains(&role.as_str()) {
+            return Err(unsupported(format!("Anthropic role {role}")));
+        }
+        let content = anthropic_content(m.at("content"))?;
+        r.messages.push(Message { role, content });
+    }
+    if let Some(stop) = v.get("stop_sequences") {
+        r.stop = crate::json::string_vec(stop)?;
+    }
+    if let Some(tools) = v.get("tools") {
+        for t in tools
+            .as_array()
+            .ok_or_else(|| Error::Invalid("tools must be array".into()))?
+        {
+            allowed(t, &["name", "description", "input_schema"])?;
+            r.tools.push(tool(t, "input_schema")?);
+        }
+    }
+    if let Some(t) = v.get("tool_choice") {
+        allowed(t, &["type", "name"])?;
+        r.tool_choice = Some(match t.at("type").as_str() {
+            Some("auto") => json!("auto"),
+            Some("any") => json!("required"),
+            Some("none") => json!("none"),
+            Some("tool") => {
+                json!({"type":"function","function":{"name":string(t,"name")?}})
+            }
+            _ => return Err(unsupported("tool_choice")),
+        });
+    }
+
+    validate(r, v)
+}
+
+pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
+    if v.is_string() {
+        return texts(v);
+    }
+    v.as_array()
+        .ok_or_else(|| Error::Invalid("content must be array".into()))?
+        .iter()
+        .map(|p| match p.at("type").as_str() {
+            Some("text") => {
+                allowed(p, &["type", "text"])?;
+                Ok(Content::Text(string(p, "text")?))
+            }
+            Some("image" | "document") => super::super::media::decode_anthropic(p),
+            Some("tool_use") => {
+                allowed(p, &["type", "id", "name", "input"])?;
+                Ok(Content::ToolCall {
+                    id: string(p, "id")?,
+                    name: string(p, "name")?,
+                    arguments: p.at("input").to_owned(),
+                })
+            }
+            Some("tool_result") => {
+                allowed(p, &["type", "tool_use_id", "content"])?;
+                Ok(Content::ToolResult {
+                    id: string(p, "tool_use_id")?,
+                    name: None,
+                    result: if p.at("content").is_array() {
+                        json!(
+                            texts(p.at("content"))?
+                                .into_iter()
+                                .filter_map(|c| if let Content::Text(t) = c {
+                                    Some(t)
+                                } else {
+                                    None
+                                })
+                                .collect::<String>()
+                        )
+                    } else if p.at("content").is_string() {
+                        p.at("content").to_owned()
+                    } else {
+                        return Err(Error::Invalid("tool_result content must be text".into()));
+                    },
+                })
+            }
+            _ => Err(unsupported(
+                "Anthropic content block (images/thinking require a custom adapter)",
+            )),
+        })
+        .collect()
+}
+pub(super) fn anthropic_blocks(content: &[Content]) -> Result<Vec<Value>> {
+    content
+        .iter()
+        .map(|c| Ok(match c {
+            Content::Text(t) => json!({"type":"text","text":t}),
+            Content::Media(m)=>super::super::media::encode_anthropic(m)?,
+            Content::Refusal(_)=>return Err(Error::Unsupported("Anthropic has no lossless refusal block".into())),
+            Content::ToolCall {
+                id,
+                name,
+                arguments,
+            } => json!({"type":"tool_use","id":id,"name":name,"input":arguments}),
+            Content::ToolResult { id, result, .. } => {
+                json!({"type":"tool_result","tool_use_id":id,"content":if result.is_string(){result.clone()}else{json!(crate::json::to_string(result).expect("serializable tool result"))}})
+            }
+        }))
+        .collect()
+}
+
+pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
+    let mut v;
+    let max = r
+        .max_tokens
+        .ok_or_else(|| Error::Invalid("max_tokens is required when targeting Anthropic".into()))?;
+    let mut systems = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
+    for m in &r.messages {
+        if m.role == "system" {
+            for c in &m.content {
+                if let Content::Text(t) = c {
+                    systems.push(json!({"type":"text","text":t}));
+                } else {
+                    return Err(unsupported("non-text system content"));
+                }
+            }
+        } else {
+            let role = if m.role == "tool" { "user" } else { &m.role };
+            let content = anthropic_blocks(&m.content)?;
+            if let Some(last) = messages.last_mut().filter(|last| last["role"] == role) {
+                last["content"]
+                    .as_array_mut()
+                    .expect("array")
+                    .extend(content);
+            } else {
+                messages.push(json!({"role":role,"content":content}));
+            }
+        }
+    }
+    v = json!({"model":r.model,"messages":messages,"max_tokens":max,"stream":r.stream});
+    if !systems.is_empty() {
+        v["system"] = json!(systems);
+    }
+    if let Some(n) = r.temperature {
+        v["temperature"] = json!(n);
+    }
+    if let Some(n) = r.top_p {
+        v["top_p"] = json!(n);
+    }
+    if !r.stop.is_empty() {
+        v["stop_sequences"] = json!(r.stop);
+    }
+    if !r.tools.is_empty() {
+        v["tools"] = json!(r.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters})).collect::<Vec<_>>());
+    }
+    if let Some(t) = &r.tool_choice {
+        validate_choice(t)?;
+        v["tool_choice"] = match t.as_str() {
+            Some("auto") => json!({"type":"auto"}),
+            Some("required") => json!({"type":"any"}),
+            Some("none") => json!({"type":"none"}),
+            _ => json!({"type":"tool","name":t["function"]["name"]}),
+        };
+    }
+
+    Ok(v)
+}

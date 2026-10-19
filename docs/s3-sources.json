@@ -1,0 +1,42 @@
+{
+  "review_date": "2026-10-18",
+  "sources": [
+    {
+      "file": "query-signing.html",
+      "url": "https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html",
+      "sha256": "047071389550f61988fa1efce9dcab1dc4b9b2dcaa66051eaed4ea72c3d5537a",
+      "bytes": 2343,
+      "status": "fetched_redirect_stub",
+      "note": "HTTP 200 body is AWS navigation/refresh stub, not signing documentation. Not used as implementation evidence."
+    },
+    {
+      "file": "multipart.html",
+      "url": "https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html",
+      "sha256": "69c3cbba7a976efc7d37f933d113a2f48eff409ff27800614db1c4b08aee95b4",
+      "bytes": 53219,
+      "status": "fetched"
+    },
+    {
+      "file": "complete-multipart.html",
+      "url": "https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html",
+      "sha256": "1f308a018c0679f7aac9f444888c409721ba63965d902aef8fd498957cc7a9f1",
+      "bytes": 80875,
+      "status": "fetched"
+    },
+    {
+      "file": "conditional.html",
+      "url": "https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html",
+      "sha256": "8333d943dbbd7455a65791449d7e83816e62a3c4a9d006292ca59aa7602f394e",
+      "bytes": 36281,
+      "status": "fetched"
+    },
+    {
+      "file": "apache-object-store-signing-vector.rs",
+      "origin": "locally cached Apache object_store 0.13.2 source, src/aws/credential.rs (Apache-2.0/MIT)",
+      "url": "https://github.com/apache/arrow-rs-object-store",
+      "sha256": "1e252284dff52004c8bcc2df1ac51782b2638f96aa39d8cfe3899a229f8383e3",
+      "status": "read_cached_primary_implementation",
+      "note": "Published AWS example vector is attributed in signed_get_url test; legacy AWS query documentation currently returns navigation stub."
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+[package]
+name = "restai-embed"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "In-process, host-owned HTTP embedding for restai"
+license = "Apache-2.0"
+readme = "README.md"
+
+[features]
+default = []
+protocols = ["protocol-openai", "protocol-anthropic", "protocol-gemini"]
+protocol-openai = ["restai-gateway-runtime/protocol-openai"]
+protocol-anthropic = ["restai-gateway-runtime/protocol-anthropic"]
+protocol-gemini = ["restai-gateway-runtime/protocol-gemini"]
+javascript = ["restai-gateway-runtime/javascript"]
+tower = ["restai-gateway-runtime/tower"]
+axum = ["tower", "dep:axum"]
+
+[dependencies]
+restai-gateway-runtime = { path = "../gateway_runtime", default-features = false }
+http = "1.4"
+axum = { version = "0.8.9", default-features = false, optional = true }
+
+[dev-dependencies]
+bytes = "1.12"
+futures-util = "0.3.32"
+async-stream = "0.3.6"
+http-body = "1.0.1"
+http-body-util = "0.1.3"
+serde_json = "1.0"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "stream", "http2"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+hyper = { version = "1.8", features = ["server", "http1"] }
+hyper-util = { version = "0.1.20", features = ["tokio"] }
+tokio = { version = "1.52", features = ["rt-multi-thread", "io-util"] }
+tower = { version = "0.5", features = ["util"] }
+
+[[example]]
+name = "host"
+required-features = ["protocol-openai", "axum"]

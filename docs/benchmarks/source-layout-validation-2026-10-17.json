@@ -1,0 +1,651 @@
+{
+  "same_bytes_leaf_files": [
+    {
+      "before": "src/gateway_runtime/src/config.rs.orig",
+      "after": "src/gateway_runtime/src/config.rs.orig",
+      "sha256": "373861acb926b7b8010bfbc1bd8899d561f75c2873369817b93a816fa71f5626"
+    },
+    {
+      "before": "src/gateway_runtime/src/javascript/scripts/runtime/host.js",
+      "after": "src/gateway_runtime/src/extensions/javascript/scripts/runtime/host.js",
+      "sha256": "c5d10ba97d0ad2f7674190d42ed97a8b4fe9d6322fe69f77b2bc0659074eda67"
+    },
+    {
+      "before": "src/gateway_runtime/src/javascript/scripts/runtime/state.js",
+      "after": "src/gateway_runtime/src/extensions/javascript/scripts/runtime/state.js",
+      "sha256": "b89a37999cf77caab76442c6e1a547455a28b172a854f540d9c2eff9a80d1f35"
+    },
+    {
+      "before": "src/gateway_runtime/src/javascript/scripts/stdlib/core.js",
+      "after": "src/gateway_runtime/src/extensions/javascript/scripts/stdlib/core.js",
+      "sha256": "615e35f95e5f67a2bccecf417f1ee1cbcfeeb2c038f841f7cd63451ea188ad28"
+    },
+    {
+      "before": "src/gateway_runtime/src/javascript/scripts/stdlib/xml.js",
+      "after": "src/gateway_runtime/src/extensions/javascript/scripts/stdlib/xml.js",
+      "sha256": "757a9bbdccd84b73effd4371dcfa2fd331b2a6427695a35e415b69b733356917"
+    },
+    {
+      "before": "src/gateway_runtime/src/javascript/scripts/stdlib/querystring.js",
+      "after": "src/gateway_runtime/src/extensions/javascript/scripts/stdlib/querystring.js",
+      "sha256": "994201b2c78939fb63d0695e4d2c680095195eacf1a2af7d7bcf7a38021dcef1"
+    },
+    {
+      "before": "src/gateway_runtime/src/javascript/scripts/stdlib/crypto.js",
+      "after": "src/gateway_runtime/src/extensions/javascript/scripts/stdlib/crypto.js",
+      "sha256": "97473d9bc6c2d4428cfcf65f0b1d02b737ec2dce81beb182e18508205295bdbf"
+    },
+    {
+      "before": "src/gateway_runtime/src/javascript/scripts/stdlib/zlib.js",
+      "after": "src/gateway_runtime/src/extensions/javascript/scripts/stdlib/zlib.js",
+      "sha256": "47ee5dd1d06bd3d705bd59095c071bf2df2bdf605e14e840a53f4cef0b0a655a"
+    },
+    {
+      "before": "src/gateway_runtime/src/javascript/scripts/stdlib/process.js",
+      "after": "src/gateway_runtime/src/extensions/javascript/scripts/stdlib/process.js",
+      "sha256": "4a75e57b3bd29e057732df2d8306faab8ed52c51a77001e00174813d7a392078"
+    },
+    {
+      "before": "src/gateway_runtime/src/javascript/scripts/stdlib/fs.js",
+      "after": "src/gateway_runtime/src/extensions/javascript/scripts/stdlib/fs.js",
+      "sha256": "68055f6517d38942ec9f8d0e724b948c4831ca8657ecc5024178f118ed07e422"
+    },
+    {
+      "before": "src/kernel/src/ledger.rs",
+      "after": "src/kernel/src/billing/ledger.rs",
+      "sha256": "a049f31cb3023210be8774f0b16ab5e5dd23662f789671d2a4c432a5bcc7552e"
+    },
+    {
+      "before": "src/kernel/src/events.rs",
+      "after": "src/kernel/src/codec/events.rs",
+      "sha256": "bcca89366526cb19e9db68ceb45d51d4af2a359faa7850ae1058857ea3e192fb"
+    },
+    {
+      "before": "src/kernel/src/clock.rs",
+      "after": "src/kernel/src/support/clock.rs",
+      "sha256": "864a3d158fbca6131f8d7635f422796950ba17f0acaa64f8b285a2721cbd80aa"
+    },
+    {
+      "before": "src/kernel/src/billing.rs",
+      "after": "src/kernel/src/billing/usage.rs",
+      "sha256": "82f9a9e21218b82844c5639f44fd07f16b346d7a1d01766ed83cac787c6932d8"
+    },
+    {
+      "before": "src/kernel/src/error.rs",
+      "after": "src/kernel/src/support/error.rs",
+      "sha256": "5b8204477932b4ca8e63197f57d47d42cec7c967f60528506aa8e9490214b135"
+    },
+    {
+      "before": "src/kernel/src/pricing.rs",
+      "after": "src/kernel/src/billing/pricing.rs",
+      "sha256": "653db3452d0f11ecd3b1843903a28c32f0750aca5ea93d4e6bc31b2977b3d9e4"
+    },
+    {
+      "before": "src/kernel/src/codec/sse.rs",
+      "after": "src/kernel/src/codec/sse.rs",
+      "sha256": "1b2c32c68f177ac132125ed316e8a54ec4f9490353f1c66d2a883ee5e8632f4b"
+    },
+    {
+      "before": "src/kernel/src/codec/buffer.rs",
+      "after": "src/kernel/src/codec/buffer.rs",
+      "sha256": "c15e3cf7e983fbf50c6b208a711e57404e64bfa4c32a80a2153a646abfa35296"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/metering.rs",
+      "after": "src/kernel/src/protocol/metering.rs",
+      "sha256": "483b08a90f0aae19dc9f97f6673de6f7be4f14626dccb2252b4e45cd32790df5"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/request_support.rs",
+      "after": "src/kernel/src/protocol/request_support.rs",
+      "sha256": "35c50badb648fd0ad5822066bb7364362abc2962496c2ceea01cd49afdf3ab7f"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/stream_support.rs",
+      "after": "src/kernel/src/protocol/stream_support.rs",
+      "sha256": "297d98f54c8166f015f652e79fa39295698f31fae026c7df84cbd721b9987773"
+    },
+    {
+      "before": "src/kernel/src/codec/json/raw.rs",
+      "after": "src/kernel/src/codec/json/raw.rs",
+      "sha256": "d82adfe5a7aa87cb14e855907d7e324dee4857cc877e336c0916c03a7e6000d5"
+    },
+    {
+      "before": "src/kernel/src/codec/json/mod.rs",
+      "after": "src/kernel/src/codec/json/mod.rs",
+      "sha256": "8e8f57deb56dcb29663135fa6e107b2dc2b34e5db6e72701e60eb88100070fe0"
+    },
+    {
+      "before": "src/kernel/src/codec/json/view.rs",
+      "after": "src/kernel/src/codec/json/view.rs",
+      "sha256": "33e54a8dd788403208bcbef087d9b82880cb7cff597ac6521c6f3a307b1b97b8"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/gemini/response.rs",
+      "after": "src/kernel/src/protocol/gemini/response.rs",
+      "sha256": "14ca508e1e0d75096760555dc000d755c2f3aa672d8eb4805e7e49527dbfbe48"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/gemini/request.rs",
+      "after": "src/kernel/src/protocol/gemini/request.rs",
+      "sha256": "95fdeb95e9f59e42176a3618a2c01b0db3456fa87228e11fbe0919ccfb2ece5e"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/gemini/stream.rs",
+      "after": "src/kernel/src/protocol/gemini/stream.rs",
+      "sha256": "3034f4264ae5da90f8e2f7cd7124134b2e2d63e5e1cb4f7f6b2bc9970c266326"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/gemini/billing.rs",
+      "after": "src/kernel/src/protocol/gemini/billing.rs",
+      "sha256": "40b9bdae7bd09077d0dec179dac60b075ac792882f47eee1c25286ec700b0cf8"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/gemini/mod.rs",
+      "after": "src/kernel/src/protocol/gemini/mod.rs",
+      "sha256": "fa99d8dbcb489b7895f95cb049260c527300bd3b8076fc568ad776758ff75d9d"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/anthropic/response.rs",
+      "after": "src/kernel/src/protocol/anthropic/response.rs",
+      "sha256": "39dc2297b370c214a899a3d4c518cfc50716c7b70e586edd853035ebffa21e1f"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/anthropic/request.rs",
+      "after": "src/kernel/src/protocol/anthropic/request.rs",
+      "sha256": "8bf78435796a244124289827e298600f3ca93e0b0616dc669776e79050e4b362"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/anthropic/stream.rs",
+      "after": "src/kernel/src/protocol/anthropic/stream.rs",
+      "sha256": "bae17fa22fcd46ff1e04a7b5df49564adc96218f70c33cece274461605ca2d7d"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/anthropic/billing.rs",
+      "after": "src/kernel/src/protocol/anthropic/billing.rs",
+      "sha256": "8089647108419fdd1c95bd464f1df399fb3d4eb8c5fd52fcc7769c23c6b81dcc"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/anthropic/mod.rs",
+      "after": "src/kernel/src/protocol/anthropic/mod.rs",
+      "sha256": "2de114462628b578497087d136d62b5c545bdefd0f3a5f441669a2272e30cf54"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/openai/response.rs",
+      "after": "src/kernel/src/protocol/openai/response.rs",
+      "sha256": "8c0e979a0ce82c32b5336901b8df30cce83c70db337b6d480310ce94e751c571"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/openai/request.rs",
+      "after": "src/kernel/src/protocol/openai/request.rs",
+      "sha256": "b05a63a32b8295ee749547bb57fcd7db8fceccea023b11023f3d9207e9d0de81"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/openai/stream.rs",
+      "after": "src/kernel/src/protocol/openai/stream.rs",
+      "sha256": "08a7b9d3842980e6ce45b928478fd1fcb3cd26a5ac0c76c16cc98a84ca4dcd81"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/openai/billing.rs",
+      "after": "src/kernel/src/protocol/openai/billing.rs",
+      "sha256": "87d443c36313067201b64c16a3d05eb17078b92b2293296c726873b0830f0386"
+    },
+    {
+      "before": "src/kernel/src/codec/protocol/openai/mod.rs",
+      "after": "src/kernel/src/protocol/openai/mod.rs",
+      "sha256": "66ecf5bde7e184724d41fe4e2cb6ae1f3c41e0a44452a058f127ee9a24d1fb5b"
+    }
+  ],
+  "same_bytes_leaf_count": 39,
+  "kernel_runtime_manifests_unchanged": true,
+  "preexisting_orig_backup_unchanged": true,
+  "all_features": {
+    "passed": 367,
+    "failed": 0,
+    "ignored": 4
+  },
+  "no_default": {
+    "passed": 142,
+    "failed": 0,
+    "ignored": 3
+  },
+  "kernel_release": {
+    "passed": 53,
+    "failed": 0,
+    "ignored": 0
+  },
+  "python_passed": 52,
+  "validation_commands": [
+    {
+      "name": "fmt",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.378
+    },
+    {
+      "name": "python",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts",
+        "-p",
+        "test_*.py"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.219
+    },
+    {
+      "name": "boundaries",
+      "command": [
+        "python3",
+        "-B",
+        "scripts/check_shared_boundaries.py"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.131
+    },
+    {
+      "name": "clippy-all",
+      "command": [
+        "cargo",
+        "clippy",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--all-features",
+        "--all-targets",
+        "--target-dir",
+        "target/source-layout-verified",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 5.828
+    },
+    {
+      "name": "tests-all",
+      "command": [
+        "cargo",
+        "test",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--all-features",
+        "--all-targets",
+        "--target-dir",
+        "target/source-layout-verified",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 56.794
+    },
+    {
+      "name": "clippy-core",
+      "command": [
+        "cargo",
+        "clippy",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--no-default-features",
+        "--all-targets",
+        "--target-dir",
+        "target/source-layout-verified",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 9.807
+    },
+    {
+      "name": "tests-core",
+      "command": [
+        "cargo",
+        "test",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--no-default-features",
+        "--all-targets",
+        "--target-dir",
+        "target/source-layout-verified",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 27.408
+    },
+    {
+      "name": "protocol-openai-clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--offline",
+        "--locked",
+        "-p",
+        "restai",
+        "-p",
+        "restai-embed",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features",
+        "--features",
+        "protocol-openai",
+        "--all-targets",
+        "--target-dir",
+        "target/source-layout-verified",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 3.963
+    },
+    {
+      "name": "protocol-anthropic-clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--offline",
+        "--locked",
+        "-p",
+        "restai",
+        "-p",
+        "restai-embed",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features",
+        "--features",
+        "protocol-anthropic",
+        "--all-targets",
+        "--target-dir",
+        "target/source-layout-verified",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 3.705
+    },
+    {
+      "name": "protocol-gemini-clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--offline",
+        "--locked",
+        "-p",
+        "restai",
+        "-p",
+        "restai-embed",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features",
+        "--features",
+        "protocol-gemini",
+        "--all-targets",
+        "--target-dir",
+        "target/source-layout-verified",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 3.774
+    },
+    {
+      "name": "protocols-clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--offline",
+        "--locked",
+        "-p",
+        "restai",
+        "-p",
+        "restai-embed",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features",
+        "--features",
+        "protocols",
+        "--all-targets",
+        "--target-dir",
+        "target/source-layout-verified",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 4.668
+    },
+    {
+      "name": "javascript-clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--offline",
+        "--locked",
+        "-p",
+        "restai",
+        "-p",
+        "restai-embed",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features",
+        "--features",
+        "javascript",
+        "--all-targets",
+        "--target-dir",
+        "target/source-layout-verified",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 6.202
+    },
+    {
+      "name": "wasm-all",
+      "command": [
+        "cargo",
+        "check",
+        "--offline",
+        "--locked",
+        "-p",
+        "restai-kernel",
+        "-p",
+        "restai-client-embed",
+        "--all-features",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--target-dir",
+        "target/source-layout-verified"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 8.641
+    },
+    {
+      "name": "wasm-core",
+      "command": [
+        "cargo",
+        "check",
+        "--offline",
+        "--locked",
+        "-p",
+        "restai-kernel",
+        "-p",
+        "restai-client-embed",
+        "--no-default-features",
+        "--features",
+        "wasm",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--target-dir",
+        "target/source-layout-verified"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.849
+    },
+    {
+      "name": "rustdoc",
+      "command": [
+        "cargo",
+        "doc",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--all-features",
+        "--no-deps",
+        "--target-dir",
+        "target/source-layout-verified"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 7.549
+    },
+    {
+      "name": "debug-build",
+      "command": [
+        "cargo",
+        "build",
+        "--offline",
+        "--locked",
+        "--bins",
+        "--examples",
+        "--target-dir",
+        "target/source-layout-verified"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 13.672
+    },
+    {
+      "name": "kernel-release",
+      "command": [
+        "cargo",
+        "test",
+        "--offline",
+        "--locked",
+        "--release",
+        "-p",
+        "restai-kernel",
+        "--test",
+        "json",
+        "--test",
+        "metering",
+        "--test",
+        "protocols",
+        "--test",
+        "public_api",
+        "--target-dir",
+        "target/source-layout-verified"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 20.7
+    },
+    {
+      "name": "release-allocations",
+      "command": [
+        "cargo",
+        "run",
+        "--offline",
+        "--locked",
+        "--release",
+        "--no-default-features",
+        "--features",
+        "protocols",
+        "--example",
+        "json_allocations",
+        "--target-dir",
+        "target/source-layout-verified"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 24.78
+    },
+    {
+      "name": "entry-smoke",
+      "command": [
+        "python3",
+        "-B",
+        "scripts/smoke.py"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 8.66
+    },
+    {
+      "name": "features-smoke",
+      "command": [
+        "python3",
+        "-B",
+        "scripts/gateway_features_smoke.py",
+        "--gateway",
+        "target/source-layout-verified/debug/restai"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.644
+    },
+    {
+      "name": "access-smoke",
+      "command": [
+        "python3",
+        "-B",
+        "scripts/access_smoke.py",
+        "--gateway",
+        "target/source-layout-verified/debug/restai"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.646
+    },
+    {
+      "name": "gateway-config",
+      "command": [
+        "target/source-layout-verified/debug/restai",
+        "--config",
+        "src/core/examples/gateway.toml",
+        "--check"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.015
+    }
+  ],
+  "ignored": "4 all-feature ignored = 3 manual component microbenchmarks not rerun in this source-only task, plus 1 crash helper executed by its parent recovery test. No-default = 2 manual benchmarks plus the same helper.",
+  "performance_scope": "Release allocation invariants rerun; no new HTTP throughput/TLS or long-duration performance claims.",
+  "scope": "role-based source reorganization, local macOS arm64",
+  "log_archive": "source-layout-validation-2026-10-17.tar.gz",
+  "log_sha256": {
+    "access-smoke.txt": "92f5f7b991cae7612827e6991e0dc8721e41588a6478e07c40e177ce74a8ce07",
+    "boundaries.txt": "417ddb609bacfb50826d4c433136dd10d1ded0c32f1f5633b708d5eb6c36d01d",
+    "clippy-all.txt": "ea925a6758301ae82d40402f71ef463048071d2ebd1a53f2894f9b352b2122a8",
+    "clippy-core.txt": "ffa5b7893ccdea917d43d98be8737901afca93c952153aad2fa6baa84d0ba959",
+    "debug-build.txt": "3c1667a5c8fc41b040cb68199a0693e3a30bbc93b2645840f87a1462b3e2080c",
+    "entry-smoke.txt": "fa07dbcd5ddc3c19cf88e502a8fef1f1c8aba10aa08cc578e86bbe4a711101a9",
+    "features-smoke.txt": "7dd724e80f88f89011648d5288a94516f86e8aafae8adc4f1fe200f549270b73",
+    "fmt.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "gateway-config.txt": "e3cde4c47ce6b37cf84174fb5cfc90baaf727116a83340242b3b198348f0650b",
+    "javascript-clippy.txt": "50cf9f6de7fac01828e86c99da7378d92e296f4f3bcecc274c60727821a807b9",
+    "kernel-release.txt": "4512525d22731d2c97c1d54704f6268cd274cf1f99ee24d45517bfa3fe44d1f9",
+    "protocol-anthropic-clippy.txt": "b0b8278c9f185e1ded17192235c16c356bb905e06d4959bd5f396ae44288f495",
+    "protocol-gemini-clippy.txt": "a7aacc5869897cf3c3e2cedb9c654258b0c393e13305ae5219704cce08da6230",
+    "protocol-openai-clippy.txt": "89b4d5aa420db7d448daa522e684ad9fe5fbbe83b747b5b74abbe65756ad9f6c",
+    "protocols-clippy.txt": "cac6138ed2eb2fdff343d39456f55591307191e1b4fe9e93cebf7bc3709de6b5",
+    "python.txt": "2d217665a4deb16e37ebe975e1f5b797d355c4c60f7feb67d3aa36c026268cf9",
+    "release-allocations.txt": "6ca0ab7a86017995fabc0b906462fcd4bde673b8052706673afb6a4f5eb23ec9",
+    "rustdoc.txt": "1fe5d057b776c0e5879107110ffcb3bce2e959276a0f14d61bb3a6541eb80c35",
+    "tests-all.txt": "b4a089e0755ef96095b1c5758849aac3609ff0aefd91414abb3e0fab3e8c699d",
+    "tests-core.txt": "35c39b98f278af4f18d6b6c4fe4bdda16ec616cb24487fe79ea349787fbeca5c",
+    "wasm-all.txt": "f4934876b3886c64ac4f2d67c22ed94d47632cd6ce0ad556189d2ba6755bb7fc",
+    "wasm-core.txt": "151c039825275d4858c7640036b75aa64073d0e05aaab3c09336270d6047615a"
+  }
+}

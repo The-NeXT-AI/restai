@@ -1,0 +1,80 @@
+# Offline demo: cargo run --example mock_upstream (listens on 9090).
+# Secrets are local-only; --check does not require them or create report files.
+listen = "127.0.0.1:8080"
+workers = 2
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "anthropic"
+upstream_url = "http://127.0.0.1:9090/v1/messages"
+upstream_model = "mock-model"
+
+[observability]
+enabled = true
+trace_context = true
+# Paid/TPM requests are metered independently of this analytics switch.
+usage = false
+metrics_path = "/metrics"
+metrics_key_env = "RESTAI_METRICS_KEY"
+report_file = "gateway-reports.jsonl"
+report_capacity = 4096
+report_flush_interval_ms = 20
+
+# Optional common provider-account root, shared by deployments/models/workers.
+[[routing.quotas]]
+id = "mock-account"
+max_inflight = 32
+rate = { requests = 1000, period_ms = 1000, burst_extra = 64 }
+tokens_per_minute = 100000
+
+[[routing.deployments]]
+id = "primary"
+protocol = "anthropic"
+url = "http://127.0.0.1:9090/v1/messages"
+model = "mock-model"
+metering_model = "mock/model"
+quota = "mock-account"
+weight = 1
+max_inflight = 16
+failure_threshold = 3
+cooldown_ms = 1000
+tokens = { tokens_per_minute = 100000, max_input_tokens = 1024, max_output_tokens = 128 }
+
+# Start another mock on 9091 to exercise a real independent backup.
+[[routing.deployments]]
+id = "backup"
+protocol = "anthropic"
+url = "http://127.0.0.1:9091/v1/messages"
+model = "mock-model"
+metering_model = "mock/model"
+quota = "mock-account"
+weight = 1
+max_inflight = 16
+failure_threshold = 3
+cooldown_ms = 1000
+tokens = { tokens_per_minute = 100000, max_input_tokens = 1024, max_output_tokens = 128 }
+
+[[routing.models]]
+path = "/v1/chat/completions"
+model = "local-alias"
+deployments = ["primary", "backup"]
+strategy = "priority"
+
+[access]
+pepper_secret = "RESTAI_ACCESS_PEPPER"
+[[access.tenants]]
+id = 1
+max_reading = 32
+max_inflight = 16
+tokens_per_minute = 100000
+[[access.keys]]
+id = 7
+tenant_id = 1
+secret_ref = "RESTAI_CLIENT_SECRET"
+routes = ["/v1/chat/completions"]
+models = ["mock/model"]
+[[access.token_models]]
+model = "mock/model"
+max_input_tokens = 1024
+max_output_tokens = 128

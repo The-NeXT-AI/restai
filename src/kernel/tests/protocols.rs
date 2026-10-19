@@ -1,0 +1,679 @@
+#![cfg(all(
+    feature = "protocol-openai",
+    feature = "protocol-anthropic",
+    feature = "protocol-gemini"
+))]
+use restai_kernel::{
+    protocol::{
+        BuiltinAdapter, Completion, Content, Delta, ProtocolAdapter, StopReason, Usage,
+        WireProtocol,
+    },
+    sse::Event,
+};
+use serde_json::{Value, json};
+const PROTOCOLS: [WireProtocol; 3] = [
+    WireProtocol::Openai,
+    WireProtocol::Anthropic,
+    WireProtocol::Gemini,
+];
+fn request() -> Value {
+    json!({"model":"test","max_tokens":128,"stream":true,"stream_options":{"include_usage":true},"temperature":0.2,"top_p":0.9,"stop":["END"],"tools":[{"type":"function","function":{"name":"weather","description":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"tool_choice":"auto","messages":[{"role":"system","content":"Be helpful"},{"role":"user","content":"Weather?"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_a","type":"function","function":{"name":"weather","arguments":"{\"city\":\"上海\"}"}}]},{"role":"tool","tool_call_id":"call_a","content":"sunny"}]})
+}
+#[test]
+fn request_conversion_matrix() {
+    let canonical = BuiltinAdapter(WireProtocol::Openai)
+        .decode_request(request())
+        .unwrap();
+    for p in PROTOCOLS {
+        let a = BuiltinAdapter(p);
+        let mut value = a.encode_request(&canonical).unwrap();
+        if p == WireProtocol::Gemini {
+            value["model"] = json!("test");
+            value["stream"] = json!(true);
+        }
+        let r = a.decode_request(value).unwrap();
+        assert_eq!(r.model, "test");
+        assert!(r.stream);
+        assert_eq!(r.max_tokens, Some(128));
+        assert_eq!(r.tools[0].name, "weather");
+        assert_eq!(r.stop, vec!["END"]);
+        assert!(r.messages.iter().flat_map(|m| &m.content).any(
+            |c| matches!(c,Content::ToolCall{arguments,..}if arguments==&json!({"city":"上海"}))
+        ));
+        for target in PROTOCOLS {
+            BuiltinAdapter(target).encode_request(&r).unwrap();
+        }
+    }
+}
+#[test]
+fn response_conversion_matrix() {
+    let c = Completion {
+        id: "msg_1".into(),
+        model: "test".into(),
+        content: vec![
+            Content::Text("你好".into()),
+            Content::ToolCall {
+                id: "call_a".into(),
+                name: "weather".into(),
+                arguments: json!({"city":"上海"}),
+            },
+        ],
+        reason: StopReason::ToolCalls,
+        usage: Usage {
+            input: 12,
+            output: 9,
+        },
+    };
+    for source in PROTOCOLS {
+        let source = BuiltinAdapter(source);
+        let decoded = source
+            .decode_response(source.encode_response(&c).unwrap())
+            .unwrap();
+        assert_eq!(decoded.content, c.content);
+        assert_eq!(decoded.reason, c.reason);
+        assert_eq!(decoded.usage, c.usage);
+        for target in PROTOCOLS {
+            let a = BuiltinAdapter(target);
+            let out = a
+                .decode_response(a.encode_response(&decoded).unwrap())
+                .unwrap();
+            assert_eq!(out.content, c.content);
+            assert_eq!(out.usage, c.usage);
+        }
+    }
+}
+fn deltas() -> Vec<Delta> {
+    vec![
+        Delta::Start {
+            id: "msg_1".into(),
+            model: "test".into(),
+            usage: Usage {
+                input: 12,
+                output: 0,
+            },
+        },
+        Delta::Text("你".into()),
+        Delta::Text("好".into()),
+        Delta::ToolStart {
+            index: 0,
+            id: "call_a".into(),
+            name: "weather".into(),
+        },
+        Delta::ToolArguments {
+            index: 0,
+            json: "{\"city\":".into(),
+        },
+        Delta::ToolArguments {
+            index: 0,
+            json: "\"上海\"}".into(),
+        },
+        Delta::Usage(Usage {
+            input: 12,
+            output: 9,
+        }),
+        Delta::Finish(StopReason::ToolCalls),
+        Delta::End,
+    ]
+}
+fn encode(p: WireProtocol, ds: Vec<Delta>) -> Vec<Event> {
+    let mut e = BuiltinAdapter(p).stream_encoder("test", true, 4096);
+    ds.into_iter().flat_map(|d| e.encode(d).unwrap()).collect()
+}
+fn decode(p: WireProtocol, events: Vec<Event>) -> Vec<Delta> {
+    let mut d = BuiltinAdapter(p).stream_decoder(4096);
+    let mut out = Vec::new();
+    for event in events {
+        out.extend(d.decode(event).unwrap());
+    }
+    out.extend(d.finish().unwrap());
+    out
+}
+#[test]
+fn streaming_conversion_matrix() {
+    for source in PROTOCOLS {
+        for target in PROTOCOLS {
+            let events = encode(source, deltas());
+            let canonical = decode(source, events);
+            let output = encode(target, canonical);
+            let result = decode(target, output);
+            let text: String = result
+                .iter()
+                .filter_map(|d| {
+                    if let Delta::Text(t) = d {
+                        Some(t.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(text, "你好", "{source:?}->{target:?}");
+            let args: String = result
+                .iter()
+                .filter_map(|d| {
+                    if let Delta::ToolArguments { json, .. } = d {
+                        Some(json.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(
+                serde_json::from_str::<Value>(&args).unwrap(),
+                json!({"city":"上海"})
+            );
+            assert!(
+                result
+                    .iter()
+                    .any(|d| matches!(d,Delta::Usage(u)if u.input==12&&u.output==9))
+            );
+            assert!(matches!(result.last(), Some(Delta::End)));
+        }
+    }
+}
+#[test]
+fn parallel_tool_fragments_are_not_mixed() {
+    for target in PROTOCOLS {
+        let events = encode(
+            target,
+            vec![
+                Delta::Start {
+                    id: "m".into(),
+                    model: "t".into(),
+                    usage: Usage::default(),
+                },
+                Delta::ToolStart {
+                    index: 0,
+                    id: "a".into(),
+                    name: "one".into(),
+                },
+                Delta::ToolStart {
+                    index: 1,
+                    id: "b".into(),
+                    name: "two".into(),
+                },
+                Delta::ToolArguments {
+                    index: 1,
+                    json: "{\"y\":".into(),
+                },
+                Delta::ToolArguments {
+                    index: 0,
+                    json: "{\"x\":1}".into(),
+                },
+                Delta::ToolArguments {
+                    index: 1,
+                    json: "2}".into(),
+                },
+                Delta::Finish(StopReason::ToolCalls),
+                Delta::End,
+            ],
+        );
+        let result = decode(target, events);
+        let mut args = std::collections::BTreeMap::<usize, String>::new();
+        for d in result {
+            if let Delta::ToolArguments { index, json } = d {
+                args.entry(index).or_default().push_str(&json);
+            }
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&args[&0]).unwrap(),
+            json!({"x":1})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&args[&1]).unwrap(),
+            json!({"y":2})
+        );
+    }
+}
+#[test]
+fn fails_closed_for_unsupported_request_features() {
+    let a = BuiltinAdapter(WireProtocol::Openai);
+    for (field, value) in [
+        ("n", json!(2)),
+        ("response_format", json!({"type":"json_schema"})),
+        ("parallel_tool_calls", json!(false)),
+        ("logprobs", json!(true)),
+    ] {
+        let mut v = request();
+        v[field] = value;
+        assert!(a.decode_request(v).is_err(), "{field}");
+    }
+    let mut v = request();
+    v["messages"][1]["content"] =
+        json!([{"type":"unsupported_media","image_url":{"url":"https://example.com/image.png"}}]);
+    assert!(a.decode_request(v).is_err());
+    let mut v = request();
+    v["tools"][0]["function"]["strict"] = json!(true);
+    assert!(a.decode_request(v).is_err());
+}
+#[test]
+fn anthropic_target_requires_explicit_token_limit() {
+    let mut v = request();
+    v.as_object_mut().unwrap().remove("max_tokens");
+    let r = BuiltinAdapter(WireProtocol::Openai)
+        .decode_request(v)
+        .unwrap();
+    assert!(
+        BuiltinAdapter(WireProtocol::Anthropic)
+            .encode_request(&r)
+            .is_err()
+    );
+}
+#[test]
+fn rejects_premature_and_duplicate_stream_termination() {
+    for p in PROTOCOLS {
+        assert!(BuiltinAdapter(p).stream_decoder(100).finish().is_err());
+    }
+    let mut d = BuiltinAdapter(WireProtocol::Openai).stream_decoder(100);
+    assert!(d.decode(Event::data("[DONE]")).is_err());
+    let mut d = BuiltinAdapter(WireProtocol::Anthropic).stream_decoder(100);
+    assert!(
+        d.decode(Event::json(Some("message_stop"), &json!({"type":"message_stop"})).unwrap())
+            .is_err()
+    );
+}
+#[test]
+fn tool_state_is_bounded() {
+    let mut e = BuiltinAdapter(WireProtocol::Gemini).stream_encoder("test", true, 8);
+    e.encode(Delta::Start {
+        id: "m".into(),
+        model: "t".into(),
+        usage: Usage::default(),
+    })
+    .unwrap();
+    e.encode(Delta::ToolStart {
+        index: 0,
+        id: "a".into(),
+        name: "b".into(),
+    })
+    .unwrap();
+    assert!(
+        e.encode(Delta::ToolArguments {
+            index: 0,
+            json: "x".repeat(100)
+        })
+        .is_err()
+    );
+}
+#[test]
+fn errors_and_unknown_blocks_are_not_swallowed() {
+    let mut d = BuiltinAdapter(WireProtocol::Anthropic).stream_decoder(1000);
+    assert!(
+        d.decode(
+            Event::json(
+                Some("error"),
+                &json!({"type":"error","error":{"message":"nope"}})
+            )
+            .unwrap()
+        )
+        .is_err()
+    );
+    let mut d = BuiltinAdapter(WireProtocol::Anthropic).stream_decoder(1000);
+    d.decode(
+        Event::json(
+            Some("message_start"),
+            &json!({"type":"message_start","message":{"id":"m","model":"t"}}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        d.decode(
+            Event::json(
+                Some("content_block_start"),
+                &json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking"}})
+            )
+            .unwrap()
+        )
+        .is_err()
+    );
+}
+#[test]
+fn streaming_decoder_state_is_request_local() {
+    let mut first = BuiltinAdapter(WireProtocol::Openai).stream_decoder(4096);
+    let mut second = BuiltinAdapter(WireProtocol::Openai).stream_decoder(4096);
+    let e = Event::json(
+        None,
+        &json!({"id":"a","choices":[{"index":0,"delta":{"content":"x"},"finish_reason":null}]}),
+    )
+    .unwrap();
+    assert!(matches!(
+        first.decode(e.clone()).unwrap()[0],
+        Delta::Start { .. }
+    ));
+    assert!(matches!(second.decode(e).unwrap()[0], Delta::Start { .. }));
+}
+
+#[test]
+fn cached_anthropic_input_is_included_in_token_totals() {
+    let a = BuiltinAdapter(WireProtocol::Anthropic);
+    let c=a.decode_response(json!({"id":"m","model":"t","content":[{"type":"text","text":"x"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":7,"output_tokens":4}})).unwrap();
+    assert_eq!(
+        c.usage,
+        Usage {
+            input: 12,
+            output: 4
+        }
+    );
+    let mut d = a.stream_decoder(4096);
+    let start=d.decode(Event::json(Some("message_start"),&json!({"type":"message_start","message":{"id":"m","model":"t","usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":7,"output_tokens":0}}})).unwrap()).unwrap();
+    assert!(matches!(
+        start[0],
+        Delta::Start {
+            usage: Usage { input: 12, .. },
+            ..
+        }
+    ));
+    let events=d.decode(Event::json(Some("message_delta"),&json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}})).unwrap()).unwrap();
+    assert!(matches!(
+        events[0],
+        Delta::Usage(Usage {
+            input: 12,
+            output: 4
+        })
+    ));
+}
+#[test]
+fn gemini_optional_tool_ids_are_correlated_across_parts() {
+    let r=BuiltinAdapter(WireProtocol::Gemini).decode_request(json!({"model":"t","contents":[{"role":"model","parts":[{"text":"tools"},{"functionCall":{"name":"f","args":{"x":1}}},{"functionCall":{"name":"f","args":{"x":2}}}]},{"role":"user","parts":[{"functionResponse":{"name":"f","response":{"answer":1}}},{"functionResponse":{"name":"f","response":{"answer":2}}}]}]})).unwrap();
+    let out = BuiltinAdapter(WireProtocol::Openai)
+        .encode_request(&r)
+        .unwrap();
+    assert_eq!(
+        out["messages"][0]["tool_calls"][0]["id"],
+        out["messages"][1]["tool_call_id"]
+    );
+    assert_eq!(
+        out["messages"][0]["tool_calls"][1]["id"],
+        out["messages"][2]["tool_call_id"]
+    );
+    assert_ne!(
+        out["messages"][1]["tool_call_id"],
+        out["messages"][2]["tool_call_id"]
+    );
+}
+#[test]
+fn text_and_tool_result_order_is_preserved() {
+    let r=BuiltinAdapter(WireProtocol::Anthropic).decode_request(json!({"model":"t","max_tokens":1,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"result"}]},{"type":"text","text":"followup"}]}]})).unwrap();
+    let out = BuiltinAdapter(WireProtocol::Openai)
+        .encode_request(&r)
+        .unwrap();
+    assert_eq!(out["messages"][0]["role"], "tool");
+    assert_eq!(out["messages"][0]["content"], "result");
+    assert_eq!(out["messages"][1]["content"], "followup");
+}
+#[test]
+fn audio_delta_and_nonobject_tool_args_are_rejected() {
+    let mut d = BuiltinAdapter(WireProtocol::Openai).stream_decoder(4096);
+    assert!(
+        d.decode(
+            Event::json(
+                None,
+                &json!({"choices":[{"delta":{"audio":{"data":"base64"}},"finish_reason":null}]})
+            )
+            .unwrap()
+        )
+        .is_err()
+    );
+    let mut v = request();
+    v["messages"][2]["tool_calls"][0]["function"]["arguments"] = json!("[1,2]");
+    assert!(
+        BuiltinAdapter(WireProtocol::Openai)
+            .decode_request(v)
+            .is_err()
+    );
+}
+
+#[test]
+fn no_argument_tools_produce_valid_empty_json_object() {
+    let output = encode(
+        WireProtocol::Openai,
+        vec![
+            Delta::Start {
+                id: "a".into(),
+                model: "t".into(),
+                usage: Usage::default(),
+            },
+            Delta::ToolStart {
+                index: 0,
+                id: "c".into(),
+                name: "ping".into(),
+            },
+            Delta::Finish(StopReason::ToolCalls),
+            Delta::End,
+        ],
+    );
+    let created: Vec<u64> = output
+        .iter()
+        .filter_map(|e| {
+            serde_json::from_slice::<Value>(&e.data)
+                .ok()
+                .and_then(|v| v["created"].as_u64())
+        })
+        .collect();
+    assert!(created.iter().all(|c| *c == created[0]));
+    let ds = decode(WireProtocol::Openai, output);
+    assert!(
+        ds.iter()
+            .any(|d| matches!(d,Delta::ToolArguments{json,..}if json=="{}"))
+    );
+}
+#[test]
+fn gemini_stream_synthesizes_unique_tool_ids_across_events() {
+    let mut d = BuiltinAdapter(WireProtocol::Gemini).stream_decoder(4096);
+    let event=Event::json(None,&json!({"candidates":[{"index":0,"content":{"parts":[{"functionCall":{"name":"f","args":{}}}]}}]})).unwrap();
+    let first = d.decode(event.clone()).unwrap();
+    let second = d.decode(event).unwrap();
+    let id = |ds: Vec<Delta>| {
+        ds.into_iter()
+            .find_map(|d| {
+                if let Delta::ToolStart { id, .. } = d {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+    };
+    assert_ne!(id(first), id(second));
+}
+#[test]
+fn null_optional_tool_metadata_is_not_a_second_start() {
+    let mut d = BuiltinAdapter(WireProtocol::Openai).stream_decoder(4096);
+    d.decode(Event::json(None,&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"f","arguments":""}}]}}]})).unwrap()).unwrap();
+    assert!(d.decode(Event::json(None,&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":null,"function":{"name":null,"arguments":"{}"}}]}}]})).unwrap()).is_ok());
+}
+
+#[test]
+fn tools_without_optional_schema_have_valid_empty_object_schema() {
+    let mut v = request();
+    v["tools"] = json!([{"type":"function","function":{"name":"ping"}}]);
+    let r = BuiltinAdapter(WireProtocol::Openai)
+        .decode_request(v)
+        .unwrap();
+    assert_eq!(
+        r.tools[0].parameters,
+        json!({"type":"object","properties":{}})
+    );
+    for target in PROTOCOLS {
+        let a = BuiltinAdapter(target);
+        assert!(a.encode_request(&r).is_ok());
+    }
+}
+#[test]
+fn malformed_tool_schema_and_usage_flags_are_rejected() {
+    let mut v = request();
+    v["tools"][0]["function"]["parameters"] = json!(null);
+    assert!(
+        BuiltinAdapter(WireProtocol::Openai)
+            .decode_request(v)
+            .is_err()
+    );
+    let mut v = request();
+    v["stream_options"]["include_usage"] = json!("yes");
+    assert!(
+        BuiltinAdapter(WireProtocol::Openai)
+            .decode_request(v)
+            .is_err()
+    );
+}
+#[test]
+fn tool_results_cannot_be_serialized_as_model_completion() {
+    let c = Completion {
+        id: "m".into(),
+        model: "t".into(),
+        content: vec![Content::ToolResult {
+            id: "c".into(),
+            name: None,
+            result: json!("x"),
+        }],
+        reason: StopReason::Stop,
+        usage: Usage::default(),
+    };
+    for p in PROTOCOLS {
+        assert!(BuiltinAdapter(p).encode_response(&c).is_err());
+    }
+}
+
+#[test]
+fn fused_streaming_conversion_matrix_preserves_text_tools_usage() {
+    for source in PROTOCOLS {
+        for target in PROTOCOLS {
+            let mut decoder = BuiltinAdapter(source).stream_decoder(4096);
+            let mut encoder = BuiltinAdapter(target).stream_encoder("test", true, 4096);
+            let mut output = Vec::new();
+            for event in encode(source, deltas()) {
+                output.extend(decoder.transcode(event, encoder.as_mut()).unwrap());
+            }
+            for delta in decoder.finish().unwrap() {
+                output.extend(encoder.encode(delta).unwrap());
+            }
+            let result = decode(target, output);
+            let text: String = result
+                .iter()
+                .filter_map(|d| {
+                    if let Delta::Text(t) = d {
+                        Some(t.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(text, "你好");
+            let args: String = result
+                .iter()
+                .filter_map(|d| {
+                    if let Delta::ToolArguments { json, .. } = d {
+                        Some(json.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(
+                serde_json::from_str::<Value>(&args).unwrap(),
+                json!({"city":"上海"})
+            );
+            assert!(result.iter().any(|d| matches!(
+                d,
+                Delta::Usage(Usage {
+                    input: 12,
+                    output: 9
+                })
+            )));
+            assert!(matches!(result.last(), Some(Delta::End)));
+        }
+    }
+}
+#[test]
+fn fused_parallel_tool_and_escaped_text_paths_are_equivalent() {
+    let canonical = vec![
+        Delta::Start {
+            id: "m".into(),
+            model: "t".into(),
+            usage: Usage::default(),
+        },
+        Delta::Text("\"\\\n你好😀".into()),
+        Delta::ToolStart {
+            index: 0,
+            id: "a".into(),
+            name: "f".into(),
+        },
+        Delta::ToolStart {
+            index: 1,
+            id: "b".into(),
+            name: "g".into(),
+        },
+        Delta::ToolArguments {
+            index: 0,
+            json: "{\"x\":\"a\\\"b\"}".into(),
+        },
+        Delta::ToolArguments {
+            index: 1,
+            json: "{}".into(),
+        },
+        Delta::Finish(StopReason::ToolCalls),
+        Delta::End,
+    ];
+    for source in PROTOCOLS {
+        for target in PROTOCOLS {
+            let input = encode(source, canonical.clone());
+            let mut decoder = BuiltinAdapter(source).stream_decoder(4096);
+            let mut encoder = BuiltinAdapter(target).stream_encoder("t", true, 4096);
+            let mut output = Vec::new();
+            for event in input {
+                output.extend(decoder.transcode(event, encoder.as_mut()).unwrap());
+            }
+            for d in decoder.finish().unwrap() {
+                output.extend(encoder.encode(d).unwrap());
+            }
+            let result = decode(target, output);
+            assert!(
+                result
+                    .iter()
+                    .any(|d| matches!(d,Delta::Text(t)if t=="\"\\\n你好😀"))
+            );
+            let mut args = std::collections::BTreeMap::<usize, String>::new();
+            for d in result {
+                if let Delta::ToolArguments { index, json } = d {
+                    args.entry(index).or_default().push_str(&json);
+                }
+            }
+            assert_eq!(
+                serde_json::from_str::<Value>(&args[&0]).unwrap(),
+                json!({"x":"a\"b"})
+            );
+            assert_eq!(serde_json::from_str::<Value>(&args[&1]).unwrap(), json!({}));
+        }
+    }
+}
+
+#[test]
+fn cached_json_prefix_escapes_model_and_id_without_changing_created() {
+    let model = "model\n\"中";
+    let id = "id\t\"\\";
+    let mut encoder = BuiltinAdapter(WireProtocol::Openai).stream_encoder(model, true, 4096);
+    let mut events = encoder
+        .encode(Delta::Start {
+            id: id.into(),
+            model: "upstream".into(),
+            usage: Usage::default(),
+        })
+        .unwrap();
+    events.extend(encoder.encode_text("text\n\"\\😀").unwrap());
+    events.extend(encoder.encode(Delta::Finish(StopReason::Stop)).unwrap());
+    events.extend(encoder.encode(Delta::End).unwrap());
+    let mut created = None;
+    for e in events {
+        if e.data == "[DONE]" {
+            continue;
+        }
+        let value: Value = serde_json::from_slice(&e.data).unwrap();
+        assert_eq!(value["id"], id);
+        assert_eq!(value["model"], model);
+        if let Some(created) = created {
+            assert_eq!(value["created"], created);
+        } else {
+            created = Some(value["created"].as_u64().unwrap());
+        }
+    }
+}

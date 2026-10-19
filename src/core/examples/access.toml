@@ -1,0 +1,65 @@
+# Runnable with the existing mock_upstream example. Prices/capabilities are mock-only.
+listen = "127.0.0.1:8080"
+workers = 2
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "anthropic"
+upstream_url = "http://127.0.0.1:9090/v1/messages"
+upstream_model = "provider-model"
+
+[access]
+pepper_secret = "RESTAI_ACCESS_PEPPER"
+# Optional pre-auth IP defense, fixed-size coarse hash buckets; never trusts XFF.
+# edge_rate = { requests = 100, period_ms = 1000, burst_extra = 50 }
+
+[[access.tenants]]
+id = 1
+account_id = 42
+max_reading = 32
+max_inflight = 16
+tokens_per_minute = 100000
+rate = { requests = 600, period_ms = 60000, burst_extra = 20, worker_slices = 2 }
+
+[[access.keys]]
+id = 7
+tenant_id = 1
+secret_ref = "RESTAI_CLIENT_SECRET"
+routes = ["/v1/chat/completions"]
+models = ["provider-model"]
+rate = { requests = 300, period_ms = 60000, burst_extra = 10, worker_slices = 2 }
+
+[access.accounting]
+prewarm_accounts = [42]
+# Relative to this file, not executable path. Directory must be trusted/writable.
+journal = "access-ledger.jsonl"
+max_pending = 4096
+batch_records = 256
+flush_interval_ms = 2
+credit_block_requests = 8
+
+[[access.accounting.accounts]]
+id = 42
+currency = "USD"
+# 10^-9 USD; initial balance applies ONLY when creating a new account journal.
+initial_quanta = 1000000000
+grant_quanta = 100000000
+daily_spend_quanta = 500000000
+monthly_spend_quanta = 1000000000
+daily_tokens = 1000000
+monthly_tokens = 10000000
+
+[[access.accounting.models]]
+model = "provider-model"
+price_version = 1
+# Trusted MOCK capability ceilings, not tokenizer guesses or production defaults.
+max_input_tokens = 1024
+max_output_tokens = 128
+
+[access.accounting.models.pricing]
+currency = "USD"
+input_per_million = "1.000000000"
+output_per_million = "4.000000000"
+cached_input_per_million = "0.100000000"
+cache_creation_per_million = "1.250000000"

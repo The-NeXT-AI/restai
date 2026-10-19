@@ -1,0 +1,247 @@
+{
+  "protocol": "gemini",
+  "model": "fixture-model",
+  "path": "/v1beta/models/fixture-model:streamGenerateContent",
+  "request": {
+    "systemInstruction": {
+      "parts": [
+        {
+          "text": "Be precise"
+        }
+      ]
+    },
+    "contents": [
+      {
+        "role": "user",
+        "parts": [
+          {
+            "text": "天气？"
+          }
+        ]
+      }
+    ],
+    "generationConfig": {
+      "maxOutputTokens": 64,
+      "temperature": 0.25,
+      "topP": 0.8
+    },
+    "tools": [
+      {
+        "functionDeclarations": [
+          {
+            "name": "weather",
+            "description": "weather lookup",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "days": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        ]
+      }
+    ],
+    "toolConfig": {
+      "functionCallingConfig": {
+        "mode": "AUTO"
+      }
+    }
+  },
+  "response": {
+    "responseId": "fixture_1",
+    "modelVersion": "fixture-model",
+    "candidates": [
+      {
+        "index": 0,
+        "content": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "你好🌍\n\"\\世界"
+            }
+          ]
+        },
+        "finishReason": "STOP"
+      }
+    ],
+    "usageMetadata": {
+      "promptTokenCount": 11,
+      "candidatesTokenCount": 7,
+      "totalTokenCount": 18
+    }
+  },
+  "tool_response": {
+    "responseId": "fixture_1",
+    "modelVersion": "fixture-model",
+    "candidates": [
+      {
+        "index": 0,
+        "content": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "你好🌍\n\"\\世界"
+            },
+            {
+              "functionCall": {
+                "id": "call_weather",
+                "name": "weather",
+                "args": {
+                  "city": "上海",
+                  "days": 2
+                }
+              }
+            },
+            {
+              "functionCall": {
+                "id": "call_clock",
+                "name": "clock",
+                "args": {}
+              }
+            }
+          ]
+        },
+        "finishReason": "STOP"
+      }
+    ],
+    "usageMetadata": {
+      "promptTokenCount": 11,
+      "candidatesTokenCount": 7,
+      "totalTokenCount": 18
+    }
+  },
+  "events": [
+    {
+      "event": null,
+      "data": {
+        "responseId": "fixture_1",
+        "modelVersion": "fixture-model",
+        "candidates": [
+          {
+            "index": 0,
+            "content": {
+              "role": "model",
+              "parts": [
+                {
+                  "text": "你好🌍\n\"\\世界"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "event": null,
+      "data": {
+        "responseId": "fixture_1",
+        "modelVersion": "fixture-model",
+        "candidates": [
+          {
+            "index": 0,
+            "content": {
+              "role": "model",
+              "parts": []
+            },
+            "finishReason": "STOP"
+          }
+        ],
+        "usageMetadata": {
+          "promptTokenCount": 11,
+          "candidatesTokenCount": 7,
+          "totalTokenCount": 18
+        }
+      }
+    }
+  ],
+  "tool_events": [
+    {
+      "event": null,
+      "data": {
+        "responseId": "fixture_1",
+        "modelVersion": "fixture-model",
+        "candidates": [
+          {
+            "index": 0,
+            "content": {
+              "role": "model",
+              "parts": [
+                {
+                  "text": "你好🌍\n\"\\世界"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "event": null,
+      "data": {
+        "responseId": "fixture_1",
+        "modelVersion": "fixture-model",
+        "candidates": [
+          {
+            "index": 0,
+            "content": {
+              "role": "model",
+              "parts": [
+                {
+                  "functionCall": {
+                    "id": "call_weather",
+                    "name": "weather",
+                    "args": {
+                      "city": "上海",
+                      "days": 2
+                    }
+                  }
+                },
+                {
+                  "functionCall": {
+                    "id": "call_clock",
+                    "name": "clock",
+                    "args": {}
+                  }
+                }
+              ]
+            },
+            "finishReason": "STOP"
+          }
+        ],
+        "usageMetadata": {
+          "promptTokenCount": 11,
+          "candidatesTokenCount": 7,
+          "totalTokenCount": 18
+        }
+      }
+    }
+  ],
+  "expected": {
+    "text": "你好🌍\n\"\\世界",
+    "input": 11,
+    "output": 7,
+    "calls": [
+      {
+        "id": "call_weather",
+        "name": "weather",
+        "arguments": {
+          "city": "上海",
+          "days": 2
+        }
+      },
+      {
+        "id": "call_clock",
+        "name": "clock",
+        "arguments": {}
+      }
+    ]
+  }
+}

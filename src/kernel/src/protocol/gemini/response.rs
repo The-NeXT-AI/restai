@@ -1,0 +1,102 @@
+use super::super::{Completion, Content, StopReason, Usage};
+use crate::json::Array;
+use crate::json::Ref;
+use crate::{Error, Result};
+use serde_json::{Value, json};
+
+pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
+    let mut c = Completion {
+        id: v.at("id").as_str().unwrap_or("restai").into(),
+        model: v.at("model").as_str().unwrap_or_default().into(),
+        content: Vec::new(),
+        reason: StopReason::Stop,
+        usage: Usage::default(),
+    };
+    c.id = v.at("responseId").as_str().unwrap_or("restai").into();
+    c.model = v.at("modelVersion").as_str().unwrap_or_default().into();
+    let choices = array(v, "candidates")?;
+    if choices.len() != 1 {
+        return Err(Error::Unsupported(
+            "multiple/empty Gemini candidates".into(),
+        ));
+    }
+    let choice = choices.get(0).expect("one choice");
+    c.content = super::request::gemini_parts(array(choice.at("content"), "parts")?)?;
+    c.reason = parse_reason(&string(choice, "finishReason")?)?;
+    if c.reason == StopReason::Stop
+        && c.content
+            .iter()
+            .any(|x| matches!(x, Content::ToolCall { .. }))
+    {
+        c.reason = StopReason::ToolCalls;
+    }
+    let (input, output) = super::billing::token_counts(v.at("usageMetadata"))?;
+    c.usage = Usage {
+        input: input.unwrap_or(0),
+        output: output.unwrap_or(0),
+    };
+
+    super::super::response_support::validate(c)
+}
+
+fn string(v: Ref<'_>, field: &str) -> Result<String> {
+    v.at(field)
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| Error::Protocol(format!("missing/string field {field}")))
+}
+fn array<'a>(v: Ref<'a>, field: &str) -> Result<Array<'a>> {
+    v.at(field)
+        .as_array()
+        .ok_or_else(|| Error::Protocol(format!("missing/array field {field}")))
+}
+
+pub(super) fn encode(c: &Completion) -> Result<Value> {
+    if c.content
+        .iter()
+        .any(|part| matches!(part, Content::ToolResult { .. }))
+    {
+        return Err(Error::Protocol("tool result in completion".into()));
+    }
+    let reason = wire_reason(c.reason)?;
+    Ok({
+        let parts: Vec<Value> = c
+            .content
+            .iter()
+            .map(|p| {
+                Ok(match p {
+                    Content::Text(t) => json!({"text":t}),
+                    Content::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    } => json!({"functionCall":{"id":id,"name":name,"args":arguments}}),
+                    Content::Media(m) => super::super::media::encode_gemini(m)?,
+                    _ => return Err(Error::Unsupported("Gemini completion content".into())),
+                })
+            })
+            .collect::<Result<_>>()?;
+        json!({"responseId":c.id,"modelVersion":c.model,"candidates":[{"index":0,"content":{"role":"model","parts":parts},"finishReason":reason}],"usageMetadata":{"promptTokenCount":c.usage.input,"candidatesTokenCount":c.usage.output,"totalTokenCount":c.usage.total()}})
+    })
+}
+
+pub(crate) fn parse_reason(s: &str) -> Result<StopReason> {
+    match s {
+        "STOP" => Ok(StopReason::Stop),
+        "MAX_TOKENS" => Ok(StopReason::Length),
+        "SAFETY" => Ok(StopReason::ContentFilter),
+        "RECITATION" => Ok(StopReason::ContentFilter),
+        "BLOCKLIST" => Ok(StopReason::ContentFilter),
+        "PROHIBITED_CONTENT" => Ok(StopReason::ContentFilter),
+        "SPII" => Ok(StopReason::ContentFilter),
+        _ => Err(Error::Unsupported(format!("finish reason {s}"))),
+    }
+}
+pub(crate) fn wire_reason(reason: StopReason) -> Result<&'static str> {
+    match reason {
+        StopReason::Stop => Ok("STOP"),
+        StopReason::Length => Ok("MAX_TOKENS"),
+        StopReason::ToolCalls => Ok("STOP"),
+        StopReason::ContentFilter => Ok("SAFETY"),
+    }
+}

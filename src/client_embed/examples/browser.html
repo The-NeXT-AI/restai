@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>client_embed WASM — 本地转换演示</title>
+<style>
+  body { max-width: 900px; margin: 3rem auto; padding: 0 1rem; font: 16px/1.7 system-ui; background: #f5f7fa; color: #152c40; }
+  button { padding: .6rem 1rem; cursor: pointer; } pre { white-space: pre-wrap; overflow-wrap: anywhere; background: white; padding: 1rem; border: 1px solid #ccd7e0; }
+</style>
+<h1>client_embed / WASM</h1>
+<p>OpenAI 请求 → Anthropic 模拟 SSE → OpenAI SSE + usage 账单。除加载本地脚本/WASM 外不发起网络请求，不包含密钥，也不产生 LLM 费用。</p>
+<button id="run" disabled>运行真实 WASM</button>
+<pre id="status">加载 WASM…（请先运行 build.sh，再通过静态 HTTP 服务打开）</pre>
+<h2>转换后的 SSE</h2><pre id="output"></pre>
+<h2>累计账单快照（非权威结算）</h2><pre id="billing"></pre>
+<script type="module">
+import init, { ClientSession } from "../../../target/client_embed/web/restai_client_embed.js";
+import { createFetch, BillingLedger } from "../bindings/js/index.mjs";
+const run = document.querySelector("#run"), status = document.querySelector("#status");
+const output = document.querySelector("#output"), billing = document.querySelector("#billing");
+try {
+  await init(); run.disabled = false; status.textContent = "WASM 已就绪。";
+  run.onclick = async () => {
+    run.disabled = true; output.textContent = "";
+    const ledger = new BillingLedger();
+    const events = [
+      { type: "message_start", message: { id: "mock", model: "provider", usage: { input_tokens: 3, output_tokens: 0 } } },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "你好，来自 WASM 😀" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } },
+      { type: "message_stop" },
+    ];
+    let index = 0;
+    const mockProvider = new ReadableStream({ pull(controller) {
+      if (index === events.length) { controller.close(); return; }
+      const event = events[index++];
+      controller.enqueue(new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
+    } }, { highWaterMark: 0 });
+    const llmFetch = createFetch({ ClientSession,
+      resolve: request => new URL(request.url).host === "client.example" ? { config: {
+        upstream_protocol: "anthropic", upstream_url: "https://provider.example/v1/messages",
+        pricing: { currency: "USD", input_per_million: "2", output_per_million: "8" },
+      } } : null,
+      fetch: async (_url, request) => {
+        status.textContent = "宿主将发送的转换请求（本例仅模拟）：\n" + request.body;
+        return new Response(mockProvider, { headers: { "content-type": "text/event-stream" } });
+      },
+      onBilling(snapshot) { ledger.record(snapshot); billing.textContent = JSON.stringify(ledger.snapshots(), null, 2); },
+    });
+    try {
+      const response = await llmFetch("https://client.example/v1/chat/completions", { method: "POST", body: JSON.stringify({
+        model: "alias", max_tokens: 32, stream: true, stream_options: { include_usage: true }, messages: [{ role: "user", content: "hello" }],
+      }) });
+      const reader = response.body.getReader(), decoder = new TextDecoder();
+      while (true) { const { value, done } = await reader.read(); if (done) break; output.textContent += decoder.decode(value, { stream: true }); }
+      output.textContent += decoder.decode();
+    } catch (error) { status.textContent = String(error); }
+    finally { run.disabled = false; }
+  };
+} catch (error) { status.textContent = String(error); }
+</script>
+</html>

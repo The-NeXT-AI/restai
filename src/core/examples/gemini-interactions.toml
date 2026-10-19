@@ -1,0 +1,36 @@
+# Local mock endpoints only; --check does not call Google or require API keys.
+listen = "127.0.0.1:8080"
+
+# OpenAI clients -> Gemini Interactions (JSON/SSE).
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "gemini-interactions"
+upstream_url = "http://127.0.0.1:9090/v1beta/interactions"
+upstream_model = "your-available-model"
+# For real Google: replace the URL with the full HTTPS /v1beta/interactions endpoint
+# and uncomment api_key_env after setting the environment variable.
+# api_key_env = "GEMINI_API_KEY"
+
+# Native model or agent request. No upstream_model: an agent is not a model alias.
+[[routes]]
+path = "/v1beta/interactions"
+client_protocol = "gemini-interactions"
+upstream_protocol = "gemini-interactions"
+upstream_url = "http://127.0.0.1:9090/v1beta/interactions"
+
+# Resources require single-principal deployment or host-owned authorization.
+# This required label is not injected into resource request bodies.
+[[routes]]
+path = "/v1beta/interactions/{id}"
+client_protocol = "gemini-interaction-get"
+upstream_protocol = "gemini-interaction-get"
+upstream_url = "http://127.0.0.1:9090/v1beta/interactions/{id}"
+upstream_model = "resource-owner"
+
+[[routes]]
+path = "/v1beta/interactions/{id}/cancel"
+client_protocol = "gemini-interaction-cancel"
+upstream_protocol = "gemini-interaction-cancel"
+upstream_url = "http://127.0.0.1:9090/v1beta/interactions/{id}/cancel"
+upstream_model = "resource-owner"

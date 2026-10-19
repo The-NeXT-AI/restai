@@ -1,0 +1,572 @@
+{
+  "protocol": "openai-responses",
+  "model": "fixture-model",
+  "path": "/v1/responses",
+  "request": {
+    "model": "fixture-model",
+    "instructions": "Be precise",
+    "input": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "天气？"
+          }
+        ]
+      }
+    ],
+    "max_output_tokens": 64,
+    "stream": true,
+    "store": false,
+    "temperature": 0.25,
+    "top_p": 0.8,
+    "tools": [
+      {
+        "type": "function",
+        "name": "weather",
+        "description": "weather lookup",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string"
+            },
+            "days": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "city"
+          ]
+        },
+        "strict": false
+      }
+    ],
+    "tool_choice": "auto"
+  },
+  "response": {
+    "id": "fixture_1",
+    "object": "response",
+    "model": "fixture-model",
+    "status": "completed",
+    "error": null,
+    "output": [
+      {
+        "id": "msg_fixture",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "你好🌍\n\"\\世界",
+            "annotations": [],
+            "logprobs": []
+          }
+        ]
+      }
+    ],
+    "usage": {
+      "input_tokens": 11,
+      "output_tokens": 7,
+      "total_tokens": 18
+    }
+  },
+  "tool_response": {
+    "id": "fixture_1",
+    "object": "response",
+    "model": "fixture-model",
+    "status": "completed",
+    "error": null,
+    "output": [
+      {
+        "id": "msg_fixture",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "你好🌍\n\"\\世界",
+            "annotations": [],
+            "logprobs": []
+          }
+        ]
+      },
+      {
+        "id": "fc_weather",
+        "type": "function_call",
+        "status": "completed",
+        "call_id": "call_weather",
+        "name": "weather",
+        "arguments": "{\"city\":\"上海\",\"days\":2}"
+      },
+      {
+        "id": "fc_clock",
+        "type": "function_call",
+        "status": "completed",
+        "call_id": "call_clock",
+        "name": "clock",
+        "arguments": "{}"
+      }
+    ],
+    "usage": {
+      "input_tokens": 11,
+      "output_tokens": 7,
+      "total_tokens": 18
+    }
+  },
+  "events": [
+    {
+      "event": "response.created",
+      "data": {
+        "type": "response.created",
+        "sequence_number": 0,
+        "response": {
+          "id": "fixture_1",
+          "model": "fixture-model",
+          "status": "in_progress",
+          "output": []
+        }
+      }
+    },
+    {
+      "event": "response.in_progress",
+      "data": {
+        "type": "response.in_progress",
+        "sequence_number": 1,
+        "response": {
+          "id": "fixture_1",
+          "model": "fixture-model",
+          "status": "in_progress",
+          "output": []
+        }
+      }
+    },
+    {
+      "event": "response.output_item.added",
+      "data": {
+        "type": "response.output_item.added",
+        "sequence_number": 2,
+        "output_index": 0,
+        "item": {
+          "id": "msg_fixture",
+          "type": "message",
+          "status": "in_progress",
+          "role": "assistant",
+          "content": []
+        }
+      }
+    },
+    {
+      "event": "response.content_part.added",
+      "data": {
+        "type": "response.content_part.added",
+        "sequence_number": 3,
+        "output_index": 0,
+        "content_index": 0,
+        "item_id": "msg_fixture",
+        "part": {
+          "type": "output_text",
+          "text": "",
+          "annotations": [],
+          "logprobs": []
+        }
+      }
+    },
+    {
+      "event": "response.output_text.delta",
+      "data": {
+        "type": "response.output_text.delta",
+        "sequence_number": 4,
+        "output_index": 0,
+        "content_index": 0,
+        "item_id": "msg_fixture",
+        "delta": "你好🌍\n\"\\世界",
+        "logprobs": []
+      }
+    },
+    {
+      "event": "response.output_text.done",
+      "data": {
+        "type": "response.output_text.done",
+        "sequence_number": 5,
+        "output_index": 0,
+        "content_index": 0,
+        "item_id": "msg_fixture",
+        "text": "你好🌍\n\"\\世界",
+        "logprobs": []
+      }
+    },
+    {
+      "event": "response.content_part.done",
+      "data": {
+        "type": "response.content_part.done",
+        "sequence_number": 6,
+        "output_index": 0,
+        "content_index": 0,
+        "item_id": "msg_fixture",
+        "part": {
+          "type": "output_text",
+          "text": "你好🌍\n\"\\世界",
+          "annotations": [],
+          "logprobs": []
+        }
+      }
+    },
+    {
+      "event": "response.output_item.done",
+      "data": {
+        "type": "response.output_item.done",
+        "sequence_number": 7,
+        "output_index": 0,
+        "item": {
+          "id": "msg_fixture",
+          "type": "message",
+          "status": "completed",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "你好🌍\n\"\\世界",
+              "annotations": [],
+              "logprobs": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "event": "response.completed",
+      "data": {
+        "type": "response.completed",
+        "sequence_number": 8,
+        "response": {
+          "id": "fixture_1",
+          "object": "response",
+          "model": "fixture-model",
+          "status": "completed",
+          "error": null,
+          "output": [
+            {
+              "id": "msg_fixture",
+              "type": "message",
+              "status": "completed",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "output_text",
+                  "text": "你好🌍\n\"\\世界",
+                  "annotations": [],
+                  "logprobs": []
+                }
+              ]
+            }
+          ],
+          "usage": {
+            "input_tokens": 11,
+            "output_tokens": 7,
+            "total_tokens": 18
+          }
+        }
+      }
+    }
+  ],
+  "tool_events": [
+    {
+      "event": "response.created",
+      "data": {
+        "type": "response.created",
+        "sequence_number": 0,
+        "response": {
+          "id": "fixture_1",
+          "model": "fixture-model",
+          "status": "in_progress",
+          "output": []
+        }
+      }
+    },
+    {
+      "event": "response.in_progress",
+      "data": {
+        "type": "response.in_progress",
+        "sequence_number": 1,
+        "response": {
+          "id": "fixture_1",
+          "model": "fixture-model",
+          "status": "in_progress",
+          "output": []
+        }
+      }
+    },
+    {
+      "event": "response.output_item.added",
+      "data": {
+        "type": "response.output_item.added",
+        "sequence_number": 2,
+        "output_index": 0,
+        "item": {
+          "id": "msg_fixture",
+          "type": "message",
+          "status": "in_progress",
+          "role": "assistant",
+          "content": []
+        }
+      }
+    },
+    {
+      "event": "response.content_part.added",
+      "data": {
+        "type": "response.content_part.added",
+        "sequence_number": 3,
+        "output_index": 0,
+        "content_index": 0,
+        "item_id": "msg_fixture",
+        "part": {
+          "type": "output_text",
+          "text": "",
+          "annotations": [],
+          "logprobs": []
+        }
+      }
+    },
+    {
+      "event": "response.output_text.delta",
+      "data": {
+        "type": "response.output_text.delta",
+        "sequence_number": 4,
+        "output_index": 0,
+        "content_index": 0,
+        "item_id": "msg_fixture",
+        "delta": "你好🌍\n\"\\世界",
+        "logprobs": []
+      }
+    },
+    {
+      "event": "response.output_text.done",
+      "data": {
+        "type": "response.output_text.done",
+        "sequence_number": 5,
+        "output_index": 0,
+        "content_index": 0,
+        "item_id": "msg_fixture",
+        "text": "你好🌍\n\"\\世界",
+        "logprobs": []
+      }
+    },
+    {
+      "event": "response.content_part.done",
+      "data": {
+        "type": "response.content_part.done",
+        "sequence_number": 6,
+        "output_index": 0,
+        "content_index": 0,
+        "item_id": "msg_fixture",
+        "part": {
+          "type": "output_text",
+          "text": "你好🌍\n\"\\世界",
+          "annotations": [],
+          "logprobs": []
+        }
+      }
+    },
+    {
+      "event": "response.output_item.done",
+      "data": {
+        "type": "response.output_item.done",
+        "sequence_number": 7,
+        "output_index": 0,
+        "item": {
+          "id": "msg_fixture",
+          "type": "message",
+          "status": "completed",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "你好🌍\n\"\\世界",
+              "annotations": [],
+              "logprobs": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "event": "response.output_item.added",
+      "data": {
+        "type": "response.output_item.added",
+        "sequence_number": 8,
+        "output_index": 1,
+        "item": {
+          "id": "fc_weather",
+          "type": "function_call",
+          "status": "in_progress",
+          "call_id": "call_weather",
+          "name": "weather",
+          "arguments": ""
+        }
+      }
+    },
+    {
+      "event": "response.output_item.added",
+      "data": {
+        "type": "response.output_item.added",
+        "sequence_number": 9,
+        "output_index": 2,
+        "item": {
+          "id": "fc_clock",
+          "type": "function_call",
+          "status": "in_progress",
+          "call_id": "call_clock",
+          "name": "clock",
+          "arguments": ""
+        }
+      }
+    },
+    {
+      "event": "response.function_call_arguments.delta",
+      "data": {
+        "type": "response.function_call_arguments.delta",
+        "sequence_number": 10,
+        "output_index": 2,
+        "item_id": "fc_clock",
+        "delta": "{}"
+      }
+    },
+    {
+      "event": "response.function_call_arguments.done",
+      "data": {
+        "type": "response.function_call_arguments.done",
+        "sequence_number": 11,
+        "output_index": 2,
+        "item_id": "fc_clock",
+        "arguments": "{}"
+      }
+    },
+    {
+      "event": "response.output_item.done",
+      "data": {
+        "type": "response.output_item.done",
+        "sequence_number": 12,
+        "output_index": 2,
+        "item": {
+          "id": "fc_clock",
+          "type": "function_call",
+          "status": "completed",
+          "call_id": "call_clock",
+          "name": "clock",
+          "arguments": "{}"
+        }
+      }
+    },
+    {
+      "event": "response.function_call_arguments.delta",
+      "data": {
+        "type": "response.function_call_arguments.delta",
+        "sequence_number": 13,
+        "output_index": 1,
+        "item_id": "fc_weather",
+        "delta": "{\"city\":\"上海\",\"days\":2}"
+      }
+    },
+    {
+      "event": "response.function_call_arguments.done",
+      "data": {
+        "type": "response.function_call_arguments.done",
+        "sequence_number": 14,
+        "output_index": 1,
+        "item_id": "fc_weather",
+        "arguments": "{\"city\":\"上海\",\"days\":2}"
+      }
+    },
+    {
+      "event": "response.output_item.done",
+      "data": {
+        "type": "response.output_item.done",
+        "sequence_number": 15,
+        "output_index": 1,
+        "item": {
+          "id": "fc_weather",
+          "type": "function_call",
+          "status": "completed",
+          "call_id": "call_weather",
+          "name": "weather",
+          "arguments": "{\"city\":\"上海\",\"days\":2}"
+        }
+      }
+    },
+    {
+      "event": "response.completed",
+      "data": {
+        "type": "response.completed",
+        "sequence_number": 16,
+        "response": {
+          "id": "fixture_1",
+          "object": "response",
+          "model": "fixture-model",
+          "status": "completed",
+          "error": null,
+          "output": [
+            {
+              "id": "msg_fixture",
+              "type": "message",
+              "status": "completed",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "output_text",
+                  "text": "你好🌍\n\"\\世界",
+                  "annotations": [],
+                  "logprobs": []
+                }
+              ]
+            },
+            {
+              "id": "fc_weather",
+              "type": "function_call",
+              "status": "completed",
+              "call_id": "call_weather",
+              "name": "weather",
+              "arguments": "{\"city\":\"上海\",\"days\":2}"
+            },
+            {
+              "id": "fc_clock",
+              "type": "function_call",
+              "status": "completed",
+              "call_id": "call_clock",
+              "name": "clock",
+              "arguments": "{}"
+            }
+          ],
+          "usage": {
+            "input_tokens": 11,
+            "output_tokens": 7,
+            "total_tokens": 18
+          }
+        }
+      }
+    }
+  ],
+  "expected": {
+    "text": "你好🌍\n\"\\世界",
+    "input": 11,
+    "output": 7,
+    "calls": [
+      {
+        "id": "call_weather",
+        "name": "weather",
+        "arguments": {
+          "city": "上海",
+          "days": 2
+        }
+      },
+      {
+        "id": "call_clock",
+        "name": "clock",
+        "arguments": {}
+      }
+    ]
+  }
+}

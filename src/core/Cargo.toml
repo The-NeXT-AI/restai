@@ -1,0 +1,55 @@
+[package]
+name = "restai"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Event-driven, SSE-native AI protocol gateway"
+license = "Apache-2.0"
+readme = "../../README.md"
+
+[features]
+default = ["protocols", "javascript"]
+protocols = ["protocol-openai", "protocol-anthropic", "protocol-gemini"]
+protocol-openai = ["restai-kernel/protocol-openai", "restai-gateway-runtime/protocol-openai"]
+protocol-anthropic = ["restai-kernel/protocol-anthropic", "restai-gateway-runtime/protocol-anthropic"]
+protocol-gemini = ["restai-kernel/protocol-gemini", "restai-gateway-runtime/protocol-gemini"]
+javascript = ["restai-gateway-runtime/javascript"]
+
+[dependencies]
+arc-swap = "=1.9.1"
+restai-kernel = { path = "../kernel", default-features = false }
+restai-gateway-runtime = { path = "../gateway_runtime", default-features = false }
+bytes = "1.12"
+getrandom = "0.3.4"
+http = "1.4"
+http-body-util = "0.1.3"
+hyper = { version = "1.8", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1.20", features = ["tokio", "server", "http1", "http2"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1.52", features = ["rt", "net", "time", "signal", "sync", "macros", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+simd-json = { version = "0.18.1", features = ["value-no-dup-keys"] }
+restai-client-embed = { path = "../client_embed", default-features = false }
+restai-embed = { path = "../embed", default-features = false }
+allocation-counter = "0.8.1"
+async-stream = "0.3.6"
+futures-util = "0.3.32"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
+
+[[example]]
+name = "json_bench"
+required-features = ["protocol-openai", "protocol-anthropic"]
+
+[[example]]
+name = "json_allocations"
+required-features = ["protocol-openai", "protocol-anthropic"]
+
+[[example]]
+name = "custom_protocol"
+required-features = ["protocol-openai"]

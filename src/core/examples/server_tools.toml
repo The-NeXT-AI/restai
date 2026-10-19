@@ -1,0 +1,51 @@
+# HTTP MCP server tools. Run your own MCP service on 9092 and a model endpoint on 9090.
+# Offline validation: cargo run --locked -- --config src/core/examples/server_tools.toml --check
+listen = "127.0.0.1:8080"
+workers = 2
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "anthropic"
+upstream_url = "http://127.0.0.1:9090/v1/messages"
+upstream_model = "YOUR_AVAILABLE_MODEL"
+
+[server_tools]
+max_inflight_runs = 64
+max_inflight_calls = 128
+max_buffered_bytes = 67108864
+
+[[server_tools.servers]]
+id = "knowledge"
+url = "http://127.0.0.1:9092/mcp"
+# credential_ref = "KNOWLEDGE_MCP_TOKEN" # EnvSecrets for CLI, SecretProvider for embed
+allowed_tools = ["search_documents"]
+# Explicit administrator grant; server annotations never grant permission.
+preauthorized_read_only = true
+protocol_versions = ["2026-07-28", "2025-11-25"]
+# Development/private services only; public endpoints should use HTTPS and false here.
+allow_http = true
+allow_private_network = true
+max_inflight = 16
+
+[[server_tools.profiles]]
+id = "support"
+servers = ["knowledge"]
+max_inference_rounds = 4
+max_tool_calls = 8
+max_parallel_calls = 2
+max_round_output_tokens = 1024
+max_total_output_tokens = 4096
+max_arguments_bytes = 65536
+max_result_bytes = 262144
+max_history_bytes = 2097152
+max_tool_timeout_ms = 10000
+max_run_timeout_ms = 60000
+# With native access enabled, BOTH explicit lists are required:
+# tenant_ids = [1]
+# credential_ids = [7]
+
+[[server_tools.routes]]
+path = "/v1/chat/completions"
+profiles = ["support"]
+default_profile = "support"

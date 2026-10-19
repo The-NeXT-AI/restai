@@ -1,0 +1,66 @@
+{
+  "fmt": {
+    "command": [
+      "cargo",
+      "fmt",
+      "-p",
+      "tensorzero-http",
+      "--",
+      "--check"
+    ],
+    "returncode": 0
+  },
+  "clippy-requested": {
+    "command": [
+      "cargo",
+      "clippy",
+      "--offline",
+      "--locked",
+      "--all-targets",
+      "--all-features",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "returncode": 101
+  },
+  "nextest-requested": {
+    "command": [
+      "cargo",
+      "test-unit-fast",
+      "--offline",
+      "--locked"
+    ],
+    "returncode": 101
+  },
+  "clippy-http": {
+    "command": [
+      "cargo",
+      "clippy",
+      "--offline",
+      "--locked",
+      "-p",
+      "tensorzero-http",
+      "--all-targets",
+      "--all-features",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "returncode": 0
+  },
+  "test-http": {
+    "command": [
+      "cargo",
+      "test",
+      "--offline",
+      "--locked",
+      "-p",
+      "tensorzero-http",
+      "--lib",
+      "--",
+      "--test-threads=1"
+    ],
+    "returncode": 101
+  }
+}

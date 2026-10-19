@@ -1,0 +1,343 @@
+{
+  "protocol": "gemini-interactions",
+  "model": "fixture-model",
+  "path": "/v1beta/interactions",
+  "request": {
+    "model": "fixture-model",
+    "system_instruction": "Be precise",
+    "input": [
+      {
+        "type": "user_input",
+        "content": [
+          {
+            "type": "text",
+            "text": "天气？"
+          }
+        ]
+      }
+    ],
+    "generation_config": {
+      "max_output_tokens": 64,
+      "temperature": 0.25,
+      "top_p": 0.8,
+      "tool_choice": "auto"
+    },
+    "tools": [
+      {
+        "type": "function",
+        "name": "weather",
+        "description": "weather lookup",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string"
+            },
+            "days": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "city"
+          ]
+        }
+      }
+    ],
+    "store": false,
+    "stream": true
+  },
+  "response": {
+    "id": "fixture_1",
+    "object": "interaction",
+    "model": "fixture-model",
+    "status": "completed",
+    "steps": [
+      {
+        "type": "model_output",
+        "content": [
+          {
+            "type": "text",
+            "text": "你好🌍\n\"\\世界"
+          }
+        ]
+      }
+    ],
+    "usage": {
+      "total_input_tokens": 11,
+      "total_output_tokens": 7,
+      "total_tokens": 18
+    }
+  },
+  "tool_response": {
+    "id": "fixture_1",
+    "object": "interaction",
+    "model": "fixture-model",
+    "status": "requires_action",
+    "steps": [
+      {
+        "type": "model_output",
+        "content": [
+          {
+            "type": "text",
+            "text": "你好🌍\n\"\\世界"
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "id": "call_weather",
+        "name": "weather",
+        "arguments": {
+          "city": "上海",
+          "days": 2
+        }
+      },
+      {
+        "type": "function_call",
+        "id": "call_clock",
+        "name": "clock",
+        "arguments": {}
+      }
+    ],
+    "usage": {
+      "total_input_tokens": 11,
+      "total_output_tokens": 7,
+      "total_tokens": 18
+    }
+  },
+  "events": [
+    {
+      "event": "interaction.created",
+      "data": {
+        "event_type": "interaction.created",
+        "interaction": {
+          "id": "fixture_1",
+          "model": "fixture-model",
+          "status": "in_progress"
+        }
+      }
+    },
+    {
+      "event": "step.start",
+      "data": {
+        "event_type": "step.start",
+        "index": 0,
+        "step": {
+          "type": "model_output"
+        }
+      }
+    },
+    {
+      "event": "step.delta",
+      "data": {
+        "event_type": "step.delta",
+        "index": 0,
+        "delta": {
+          "type": "text",
+          "text": "你好🌍\n\"\\世界"
+        }
+      }
+    },
+    {
+      "event": "step.stop",
+      "data": {
+        "event_type": "step.stop",
+        "index": 0
+      }
+    },
+    {
+      "event": "interaction.completed",
+      "data": {
+        "event_type": "interaction.completed",
+        "interaction": {
+          "id": "fixture_1",
+          "object": "interaction",
+          "model": "fixture-model",
+          "status": "completed",
+          "steps": [
+            {
+              "type": "model_output",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "你好🌍\n\"\\世界"
+                }
+              ]
+            }
+          ],
+          "usage": {
+            "total_input_tokens": 11,
+            "total_output_tokens": 7,
+            "total_tokens": 18
+          }
+        }
+      }
+    }
+  ],
+  "tool_events": [
+    {
+      "event": "interaction.created",
+      "data": {
+        "event_type": "interaction.created",
+        "interaction": {
+          "id": "fixture_1",
+          "model": "fixture-model",
+          "status": "in_progress"
+        }
+      }
+    },
+    {
+      "event": "step.start",
+      "data": {
+        "event_type": "step.start",
+        "index": 0,
+        "step": {
+          "type": "model_output"
+        }
+      }
+    },
+    {
+      "event": "step.delta",
+      "data": {
+        "event_type": "step.delta",
+        "index": 0,
+        "delta": {
+          "type": "text",
+          "text": "你好🌍\n\"\\世界"
+        }
+      }
+    },
+    {
+      "event": "step.stop",
+      "data": {
+        "event_type": "step.stop",
+        "index": 0
+      }
+    },
+    {
+      "event": "step.start",
+      "data": {
+        "event_type": "step.start",
+        "index": 1,
+        "step": {
+          "type": "function_call",
+          "id": "call_weather",
+          "name": "weather",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "event": "step.start",
+      "data": {
+        "event_type": "step.start",
+        "index": 2,
+        "step": {
+          "type": "function_call",
+          "id": "call_clock",
+          "name": "clock",
+          "arguments": {}
+        }
+      }
+    },
+    {
+      "event": "step.delta",
+      "data": {
+        "event_type": "step.delta",
+        "index": 2,
+        "delta": {
+          "type": "arguments_delta",
+          "arguments": "{}"
+        }
+      }
+    },
+    {
+      "event": "step.stop",
+      "data": {
+        "event_type": "step.stop",
+        "index": 2
+      }
+    },
+    {
+      "event": "step.delta",
+      "data": {
+        "event_type": "step.delta",
+        "index": 1,
+        "delta": {
+          "type": "arguments_delta",
+          "arguments": "{\"city\":\"上海\",\"days\":2}"
+        }
+      }
+    },
+    {
+      "event": "step.stop",
+      "data": {
+        "event_type": "step.stop",
+        "index": 1
+      }
+    },
+    {
+      "event": "interaction.completed",
+      "data": {
+        "event_type": "interaction.completed",
+        "interaction": {
+          "id": "fixture_1",
+          "object": "interaction",
+          "model": "fixture-model",
+          "status": "requires_action",
+          "steps": [
+            {
+              "type": "model_output",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "你好🌍\n\"\\世界"
+                }
+              ]
+            },
+            {
+              "type": "function_call",
+              "id": "call_weather",
+              "name": "weather",
+              "arguments": {
+                "city": "上海",
+                "days": 2
+              }
+            },
+            {
+              "type": "function_call",
+              "id": "call_clock",
+              "name": "clock",
+              "arguments": {}
+            }
+          ],
+          "usage": {
+            "total_input_tokens": 11,
+            "total_output_tokens": 7,
+            "total_tokens": 18
+          }
+        }
+      }
+    }
+  ],
+  "expected": {
+    "text": "你好🌍\n\"\\世界",
+    "input": 11,
+    "output": 7,
+    "calls": [
+      {
+        "id": "call_weather",
+        "name": "weather",
+        "arguments": {
+          "city": "上海",
+          "days": 2
+        }
+      },
+      {
+        "id": "call_clock",
+        "name": "clock",
+        "arguments": {}
+      }
+    ]
+  }
+}

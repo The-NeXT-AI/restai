@@ -1,0 +1,155 @@
+//! Request policy only: no listener, worker count, signals or control files.
+use crate::{
+    config::{Config, Route},
+    javascript::ScriptConfig,
+};
+
+/// Request policy. Route `api_key_env` values are credential references resolved
+/// by the configured SecretProvider; only EnvSecrets interprets them as env vars.
+#[derive(Debug, Clone)]
+pub struct GatewayConfig {
+    pub portal: Option<std::sync::Arc<crate::portal::PortalConfig>>,
+    pub access: Option<std::sync::Arc<crate::access::AccessConfig>>,
+    pub media_storage: Option<std::sync::Arc<crate::storage::S3Config>>,
+    pub max_inflight: usize,
+    pub max_reading: usize,
+    pub max_route_inflight: Option<usize>,
+    pub max_upstream_inflight: Option<usize>,
+    pub max_buffered_body_bytes: usize,
+    pub json_offload_threshold_bytes: usize,
+    pub upstream_drain_timeout_ms: u64,
+    pub upstream_drain_max_bytes: usize,
+    pub max_request_bytes: usize,
+    pub max_response_bytes: usize,
+    pub max_event_bytes: usize,
+    pub buffer_size: usize,
+    pub cached_buffers: usize,
+    pub body_timeout_secs: u64,
+    pub connect_timeout_secs: u64,
+    pub upstream_ca_file: Option<std::path::PathBuf>,
+    pub upstream_pool_shards: usize,
+    pub upstream_pool_max_shards: Option<usize>,
+    pub upstream_pool_target_requests: usize,
+    pub upstream_max_connecting: usize,
+    pub upstream_header_timeout_secs: u64,
+    pub stream_idle_timeout_secs: u64,
+    pub max_stream_secs: u64,
+    pub heartbeat_secs: u64,
+    pub routing: crate::routing::RoutingConfig,
+    pub observability: crate::telemetry::ObservabilityConfig,
+    pub routes: Vec<Route>,
+    pub javascript: Vec<ScriptConfig>,
+}
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Config::default().into()
+    }
+}
+impl From<Config> for GatewayConfig {
+    /// Explicitly discards legacy listener, worker, transport and gateway-auth
+    /// settings. Select AuthPolicy separately on the builder.
+    fn from(c: Config) -> Self {
+        Self {
+            portal: c.portal,
+            access: c.access,
+            media_storage: c.media_storage,
+            max_inflight: c.max_inflight,
+            max_reading: c.max_reading,
+            max_route_inflight: c.max_route_inflight,
+            max_upstream_inflight: c.max_upstream_inflight,
+            max_buffered_body_bytes: c.max_buffered_body_bytes,
+            json_offload_threshold_bytes: c.json_offload_threshold_bytes,
+            upstream_drain_timeout_ms: c.upstream_drain_timeout_ms,
+            upstream_drain_max_bytes: c.upstream_drain_max_bytes,
+            max_request_bytes: c.max_request_bytes,
+            max_response_bytes: c.max_response_bytes,
+            max_event_bytes: c.max_event_bytes,
+            buffer_size: c.buffer_size,
+            cached_buffers: c.cached_buffers,
+            body_timeout_secs: c.body_timeout_secs,
+            connect_timeout_secs: c.connect_timeout_secs,
+            upstream_ca_file: c.upstream_ca_file,
+            upstream_pool_shards: c.upstream_pool_shards,
+            upstream_pool_max_shards: c.upstream_pool_max_shards,
+            upstream_pool_target_requests: c.upstream_pool_target_requests,
+            upstream_max_connecting: c.upstream_max_connecting,
+            upstream_header_timeout_secs: c.upstream_header_timeout_secs,
+            stream_idle_timeout_secs: c.stream_idle_timeout_secs,
+            max_stream_secs: c.max_stream_secs,
+            heartbeat_secs: c.heartbeat_secs,
+            routing: c.routing,
+            observability: c.observability,
+            routes: c.routes,
+            javascript: c.javascript,
+        }
+    }
+}
+impl GatewayConfig {
+    pub(crate) fn legacy(&self, auth: &AuthPolicy) -> Config {
+        Config {
+            portal: self.portal.clone(),
+            access: self.access.clone(),
+            media_storage: self.media_storage.clone(),
+            max_inflight: self.max_inflight,
+            max_reading: self.max_reading,
+            max_route_inflight: self.max_route_inflight,
+            max_upstream_inflight: self.max_upstream_inflight,
+            max_buffered_body_bytes: self.max_buffered_body_bytes,
+            json_offload_threshold_bytes: self.json_offload_threshold_bytes,
+            upstream_drain_timeout_ms: self.upstream_drain_timeout_ms,
+            upstream_drain_max_bytes: self.upstream_drain_max_bytes,
+            max_request_bytes: self.max_request_bytes,
+            max_response_bytes: self.max_response_bytes,
+            max_event_bytes: self.max_event_bytes,
+            buffer_size: self.buffer_size,
+            cached_buffers: self.cached_buffers,
+            body_timeout_secs: self.body_timeout_secs,
+            connect_timeout_secs: self.connect_timeout_secs,
+            upstream_ca_file: self.upstream_ca_file.clone(),
+            upstream_pool_shards: self.upstream_pool_shards,
+            upstream_pool_max_shards: self.upstream_pool_max_shards,
+            upstream_pool_target_requests: self.upstream_pool_target_requests,
+            upstream_max_connecting: self.upstream_max_connecting,
+            upstream_header_timeout_secs: self.upstream_header_timeout_secs,
+            stream_idle_timeout_secs: self.stream_idle_timeout_secs,
+            max_stream_secs: self.max_stream_secs,
+            heartbeat_secs: self.heartbeat_secs,
+            routing: self.routing.clone(),
+            observability: self.observability.clone(),
+            routes: self.routes.clone(),
+            javascript: self.javascript.clone(),
+            gateway_api_key_env: match auth {
+                AuthPolicy::HostManaged => None,
+                AuthPolicy::ApiKey { secret } => Some(secret.clone()),
+            },
+            ..Config::default()
+        }
+    }
+}
+/// Authentication is an explicit builder choice, never inferred from headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthPolicy {
+    /// The host must authenticate before entering the gateway mount.
+    HostManaged,
+    /// Require a constant-time checked Authorization: Bearer value.
+    ApiKey { secret: String },
+}
+/// Instance capacities do not depend on a fictitious network worker count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceLimits {
+    pub max_json_jobs: usize,
+    pub max_upstream_drains: usize,
+    /// Includes current and request-retained snapshots. Must be at least two.
+    pub max_live_generations: usize,
+    pub max_host_metadata_bytes: usize,
+}
+impl Default for InstanceLimits {
+    fn default() -> Self {
+        Self {
+            max_json_jobs: 1,
+            max_upstream_drains: 32,
+            max_live_generations: 8,
+            max_host_metadata_bytes: 64 * 1024,
+        }
+    }
+}

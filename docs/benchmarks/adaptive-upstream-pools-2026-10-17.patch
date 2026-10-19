@@ -1,0 +1,620 @@
+--- a/src/gateway_runtime/src/policy.rs
++++ b/src/gateway_runtime/src/policy.rs
+@@ -26,6 +26,8 @@
+     pub connect_timeout_secs: u64,
+     pub upstream_ca_file: Option<std::path::PathBuf>,
+     pub upstream_pool_shards: usize,
++    pub upstream_pool_max_shards: Option<usize>,
++    pub upstream_pool_target_requests: usize,
+     pub upstream_max_connecting: usize,
+     pub upstream_header_timeout_secs: u64,
+     pub stream_idle_timeout_secs: u64,
+@@ -62,6 +64,8 @@
+             connect_timeout_secs: c.connect_timeout_secs,
+             upstream_ca_file: c.upstream_ca_file,
+             upstream_pool_shards: c.upstream_pool_shards,
++            upstream_pool_max_shards: c.upstream_pool_max_shards,
++            upstream_pool_target_requests: c.upstream_pool_target_requests,
+             upstream_max_connecting: c.upstream_max_connecting,
+             upstream_header_timeout_secs: c.upstream_header_timeout_secs,
+             stream_idle_timeout_secs: c.stream_idle_timeout_secs,
+@@ -93,6 +97,8 @@
+             connect_timeout_secs: self.connect_timeout_secs,
+             upstream_ca_file: self.upstream_ca_file.clone(),
+             upstream_pool_shards: self.upstream_pool_shards,
++            upstream_pool_max_shards: self.upstream_pool_max_shards,
++            upstream_pool_target_requests: self.upstream_pool_target_requests,
+             upstream_max_connecting: self.upstream_max_connecting,
+             upstream_header_timeout_secs: self.upstream_header_timeout_secs,
+             stream_idle_timeout_secs: self.stream_idle_timeout_secs,
+--- a/src/gateway_runtime/src/config.rs
++++ b/src/gateway_runtime/src/config.rs
+@@ -35,6 +35,11 @@
+     pub upstream_ca_file: Option<std::path::PathBuf>,
+     /// Independent HTTPS pools per worker. Opt in only when the upstream permits it.
+     pub upstream_pool_shards: usize,
++    /// Opt-in HTTPS adaptive pool ceiling per origin and worker (1..=16).
++    /// None preserves fixed round-robin sharding; this is not a hard socket cap.
++    pub upstream_pool_max_shards: Option<usize>,
++    /// Expansion target for entire outstanding exchanges, not peer SETTINGS.
++    pub upstream_pool_target_requests: usize,
+     /// Concurrent DNS/TCP/TLS establishments per worker, shared across pool shards.
+     pub upstream_max_connecting: usize,
+     pub upstream_header_timeout_secs: u64,
+@@ -72,6 +77,8 @@
+             connect_timeout_secs: 10,
+             upstream_ca_file: None,
+             upstream_pool_shards: 1,
++            upstream_pool_max_shards: None,
++            upstream_pool_target_requests: 100,
+             upstream_max_connecting: 16,
+             upstream_header_timeout_secs: 60,
+             stream_idle_timeout_secs: 90,
+@@ -100,6 +107,30 @@
+     pub filters: Vec<String>,
+ }
+ impl Config {
++    pub(crate) fn validate_pool(&self) -> Result<()> {
++        if !(1..=16).contains(&self.upstream_pool_shards) {
++            return Err(Error::Config("upstream_pool_shards must be 1..=16".into()));
++        }
++        if self
++            .upstream_pool_max_shards
++            .is_some_and(|max| !(self.upstream_pool_shards..=16).contains(&max))
++        {
++            return Err(Error::Config(
++                "upstream_pool_max_shards must be upstream_pool_shards..=16".into(),
++            ));
++        }
++        if !(1..=65536).contains(&self.upstream_pool_target_requests) {
++            return Err(Error::Config(
++                "upstream_pool_target_requests must be 1..=65536".into(),
++            ));
++        }
++        if !(1..=256).contains(&self.upstream_max_connecting) {
++            return Err(Error::Config(
++                "upstream_max_connecting must be 1..=256".into(),
++            ));
++        }
++        Ok(())
++    }
+     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+         let path = path.as_ref();
+         let mut c: Self = toml::from_str(&std::fs::read_to_string(path)?)
+@@ -148,14 +179,7 @@
+                 ));
+             }
+         }
+-        if !(1..=16).contains(&self.upstream_pool_shards) {
+-            return Err(Error::Config("upstream_pool_shards must be 1..=16".into()));
+-        }
+-        if !(1..=256).contains(&self.upstream_max_connecting) {
+-            return Err(Error::Config(
+-                "upstream_max_connecting must be 1..=256".into(),
+-            ));
+-        }
++        self.validate_pool()?;
+         if self.javascript.len() > 64 {
+             return Err(Error::Config("too many JavaScript modules".into()));
+         }
+--- a/src/gateway_runtime/src/engine/body.rs
++++ b/src/gateway_runtime/src/engine/body.rs
+@@ -160,7 +160,7 @@
+ /// The final data frame owns the lifecycle: Hyper may not poll a known-size
+ /// body again after consuming its last byte.
+ pub(super) fn raw_json(
+-    response: reqwest::Response,
++    response: super::transport::UpstreamResponse,
+     mut life: Lifecycle,
+     length: u64,
+     read_timeout: std::time::Duration,
+--- a/src/gateway_runtime/src/engine/transport.rs
++++ b/src/gateway_runtime/src/engine/transport.rs
+@@ -1,14 +1,20 @@
+-//! Optional, bounded worker-local HTTPS connection-pool sharding.
++//! Bounded HTTPS pool sharding, optionally selected by per-origin load.
+ //!
+-//! Each reqwest Client owns an independent pool, not a clone of another Client.
+-//! Shards increase connection count; they do not raise the shared request quotas
+-//! or peer SETTINGS limits. HTTP keeps the original single-pool path.
++//! Clients stay worker-local: registered connections never move between reactors.
++//! An adaptive origin activates only the prepared shards needed by its outstanding
++//! requests. A shard is a connection-pool budget, NOT a hard socket limit: reqwest
++//! still owns H1 connection counts, H2 SETTINGS and reconnects.
+ use crate::{Error, Result, config::Config};
++use futures_util::Stream;
+ use std::{
++    collections::HashMap,
++    ops::Deref,
++    pin::Pin,
+     sync::{
+-        Arc,
++        Arc, Mutex, Weak,
+         atomic::{AtomicUsize, Ordering},
+     },
++    task::{Context, Poll},
+     time::Duration,
+ };
+ 
+@@ -18,24 +24,75 @@
+     ca_pem: Option<Vec<u8>>,
+     shards: usize,
+     max_connecting: usize,
++    adaptive_max: Option<usize>,
++    target_requests: usize,
+ }
+ 
+ pub(super) struct ClientPool {
+     key: Key,
+     clients: Vec<reqwest::Client>,
+     next: AtomicUsize,
++    origins: Mutex<HashMap<String, Weak<OriginPool>>>,
++}
++
++/// Shared by all routes for the same origin in this worker/transport generation.
++/// This map is resolved during preparation, not by a request-path lock or lookup.
++pub(super) struct OriginPool {
++    active: AtomicUsize,
++    outstanding: Box<[AtomicUsize]>,
++    target: usize,
++}
++
++/// Counts the entire upstream exchange, including a deferred tail drain. No
++/// per-event updates, detached wait queue, or billing-request retries are added.
++pub(super) struct PoolLease {
++    origin: Arc<OriginPool>,
++    index: usize,
++}
++impl Drop for PoolLease {
++    fn drop(&mut self) {
++        self.origin.outstanding[self.index].fetch_sub(1, Ordering::Relaxed);
++    }
++}
++impl OriginPool {
++    fn reserve(self: &Arc<Self>) -> PoolLease {
++        loop {
++            let active = self.active.load(Ordering::Acquire);
++            // Prefer the lower index on ties: a low-load request reuses the warm
++            // primary instead of waking every formerly expanded pool.
++            let (mut index, mut least) = (0, usize::MAX);
++            for i in 0..active {
++                let load = self.outstanding[i].load(Ordering::Relaxed);
++                if load < least {
++                    index = i;
++                    least = load;
++                    if load == 0 {
++                        break;
++                    }
++                }
++            }
++            if least >= self.target && active < self.outstanding.len() {
++                if self
++                    .active
++                    .compare_exchange(active, active + 1, Ordering::AcqRel, Ordering::Acquire)
++                    .is_err()
++                {
++                    continue;
++                }
++                index = active;
++            }
++            self.outstanding[index].fetch_add(1, Ordering::Relaxed);
++            return PoolLease {
++                origin: self.clone(),
++                index,
++            };
++        }
++    }
+ }
+ 
+ impl ClientPool {
+     pub(super) fn prepare(config: &Config, previous: Option<&Arc<Self>>) -> Result<Arc<Self>> {
+-        if !(1..=16).contains(&config.upstream_pool_shards) {
+-            return Err(Error::Config("upstream_pool_shards must be 1..=16".into()));
+-        }
+-        if !(1..=256).contains(&config.upstream_max_connecting) {
+-            return Err(Error::Config(
+-                "upstream_max_connecting must be 1..=256".into(),
+-            ));
+-        }
++        config.validate_pool()?;
+         // Read trust material at preparation, never in the request path. Comparing
+         // content (not just its filename) makes same-path CA rotation take effect.
+         let key = Key {
+@@ -47,6 +104,8 @@
+                 .transpose()?,
+             shards: config.upstream_pool_shards,
+             max_connecting: config.upstream_max_connecting,
++            adaptive_max: config.upstream_pool_max_shards,
++            target_requests: config.upstream_pool_target_requests,
+         };
+         if let Some(old) = previous.filter(|old| old.key == key) {
+             return Ok(old.clone());
+@@ -60,13 +119,12 @@
+         } else {
+             Vec::new()
+         };
+-        // Limit only establishment, not active requests/SSE streams. A single
+-        // semaphore is shared by every independently built shard in this worker.
+-        // connect_timeout bounds establishment after readiness; the gateway
+-        // upstream-header deadline also bounds time waiting for a permit.
+-        // Waiting requests already hold the bounded shared admission permits.
++        // All shards share an establishment limit, distinct from the expansion
++        // budget and from the existing global/route/origin request admission.
+         let limit = tower::limit::concurrency::GlobalConcurrencyLimitLayer::new(key.max_connecting);
+-        let clients = (0..key.shards)
++        // Prepare TLS configuration once. Unused Clients establish no connection;
++        // activation in reserve() never reads files or builds a Client on a worker.
++        let clients = (0..key.adaptive_max.unwrap_or(key.shards))
+             .map(|_| {
+                 let mut builder = reqwest::Client::builder()
+                     .connect_timeout(Duration::from_secs(key.connect_timeout_secs))
+@@ -78,8 +136,8 @@
+                 for certificate in &certificates {
+                     builder = builder.add_root_certificate(certificate.clone());
+                 }
+-                // Preserve certificate/hostname verification, protocol negotiation,
+-                // H2 flow control and dependency safety limits. No forced retries.
++                // Preserve TLS/hostname verification, ALPN, peer SETTINGS, H2 flow
++                // control and reqwest's normal safety limits. Never replay a POST.
+                 builder.build().map_err(Error::http)
+             })
+             .collect::<Result<Vec<_>>>()?;
+@@ -87,17 +145,94 @@
+             key,
+             clients,
+             next: AtomicUsize::new(0),
++            origins: Mutex::new(HashMap::new()),
+         }))
+     }
+ 
+-    pub(super) fn client(&self, url: &reqwest::Url) -> &reqwest::Client {
+-        // No new atomic on the default path; no lock, allocation or queued work.
+-        let index = if self.clients.len() == 1 || url.scheme() != "https" {
++    pub(super) fn origin(&self, url: &reqwest::Url) -> Option<Arc<OriginPool>> {
++        if self.key.adaptive_max.is_none() || url.scheme() != "https" {
++            return None;
++        }
++        let key = url.origin().ascii_serialization();
++        let mut origins = self.origins.lock().expect("origin pools poisoned");
++        if let Some(origin) = origins.get(&key).and_then(Weak::upgrade) {
++            return Some(origin);
++        }
++        origins.retain(|_, origin| origin.strong_count() != 0);
++        let origin = Arc::new(OriginPool {
++            active: AtomicUsize::new(self.key.shards),
++            outstanding: (0..self.clients.len())
++                .map(|_| AtomicUsize::new(0))
++                .collect(),
++            target: self.key.target_requests,
++        });
++        origins.insert(key, Arc::downgrade(&origin));
++        Some(origin)
++    }
++
++    pub(super) fn select(
++        &self,
++        url: &reqwest::Url,
++        origin: Option<&Arc<OriginPool>>,
++    ) -> (&reqwest::Client, Option<PoolLease>) {
++        if let Some(origin) = origin {
++            let lease = origin.reserve();
++            (&self.clients[lease.index], Some(lease))
++        } else {
++            (self.client(url), None)
++        }
++    }
++
++    fn client(&self, url: &reqwest::Url) -> &reqwest::Client {
++        // Fixed/default and HTTP behavior stays unchanged. In particular, the
++        // default singleton path adds no selection atomics, queue or allocation.
++        let index = if self.key.shards == 1 || url.scheme() != "https" {
+             0
+         } else {
+-            self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len()
++            self.next.fetch_add(1, Ordering::Relaxed) % self.key.shards
+         };
+         &self.clients[index]
++    }
++}
++
++/// A body-owned lease, not merely a send-future or response-header lease.
++/// EOF/error, cancellation, validation rejection and drain timeout all release it.
++pub(super) struct UpstreamResponse {
++    response: reqwest::Response,
++    lease: Option<PoolLease>,
++}
++impl UpstreamResponse {
++    pub(super) fn new(response: reqwest::Response, lease: Option<PoolLease>) -> Self {
++        Self { response, lease }
++    }
++    pub(super) fn bytes_stream(
++        self,
++    ) -> impl Stream<Item = std::result::Result<bytes::Bytes, reqwest::Error>> + Send + Unpin {
++        LeasedStream {
++            inner: self.response.bytes_stream(),
++            lease: self.lease,
++        }
++    }
++}
++impl Deref for UpstreamResponse {
++    type Target = reqwest::Response;
++    fn deref(&self) -> &Self::Target {
++        &self.response
++    }
++}
++struct LeasedStream<S> {
++    inner: S,
++    lease: Option<PoolLease>,
++}
++impl<S: Stream<Item = std::result::Result<T, E>> + Unpin, T, E> Stream for LeasedStream<S> {
++    type Item = std::result::Result<T, E>;
++    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
++        let this = self.get_mut();
++        let next = Pin::new(&mut this.inner).poll_next(cx);
++        if matches!(&next, Poll::Ready(None | Some(Err(_)))) {
++            this.lease.take();
++        }
++        next
+     }
+ }
+ 
+@@ -105,6 +240,195 @@
+ mod tests {
+     use super::*;
+     static NEXT: AtomicUsize = AtomicUsize::new(0);
++
++    fn adaptive() -> Arc<ClientPool> {
++        ClientPool::prepare(
++            &Config {
++                upstream_pool_max_shards: Some(3),
++                upstream_pool_target_requests: 2,
++                ..Config::default()
++            },
++            None,
++        )
++        .unwrap()
++    }
++
++    #[test]
++    fn adaptive_is_bounded_load_aware_and_origin_isolated() {
++        let pool = adaptive();
++        let a = reqwest::Url::parse("https://localhost/a").unwrap();
++        let b = reqwest::Url::parse("https://other.example/b").unwrap();
++        let origin = pool.origin(&a).unwrap();
++        assert!(Arc::ptr_eq(
++            &origin,
++            &pool
++                .origin(&reqwest::Url::parse("https://localhost:443/b").unwrap())
++                .unwrap()
++        ));
++        assert!(!Arc::ptr_eq(&origin, &pool.origin(&b).unwrap()));
++        assert!(
++            pool.origin(&reqwest::Url::parse("http://localhost/a").unwrap())
++                .is_none()
++        );
++        let mut leases = Vec::new();
++        for expected in [0, 0, 1, 1, 2, 2] {
++            let (_, lease) = pool.select(&a, Some(&origin));
++            let lease = lease.unwrap();
++            assert_eq!(lease.index, expected);
++            leases.push(lease);
++        }
++        assert_eq!(origin.active.load(Ordering::Relaxed), 3);
++        for _ in 0..20 {
++            leases.push(origin.reserve());
++        }
++        assert_eq!(origin.active.load(Ordering::Relaxed), 3);
++        assert_eq!(pool.origin(&b).unwrap().active.load(Ordering::Relaxed), 1);
++        // Empty only shard 1: it must be chosen, not a round-robin busy shard.
++        leases.retain(|lease| lease.index != 1);
++        assert_eq!(origin.reserve().index, 1);
++        drop(leases);
++        assert!(
++            origin
++                .outstanding
++                .iter()
++                .all(|n| n.load(Ordering::Relaxed) == 0)
++        );
++        assert_eq!(origin.reserve().index, 0);
++    }
++
++    #[test]
++    fn adaptive_config_roundtrip_and_reload_preserve_only_compatible_loads() {
++        let config = Config {
++            upstream_pool_max_shards: Some(3),
++            upstream_pool_target_requests: 2,
++            ..Config::default()
++        };
++        let policy: crate::GatewayConfig = config.clone().into();
++        let roundtrip = policy.legacy(&crate::AuthPolicy::HostManaged);
++        assert_eq!(roundtrip.upstream_pool_max_shards, Some(3));
++        assert_eq!(roundtrip.upstream_pool_target_requests, 2);
++        let pool = ClientPool::prepare(&config, None).unwrap();
++        let url = reqwest::Url::parse("https://localhost/a").unwrap();
++        let origin = pool.origin(&url).unwrap();
++        let _leases = (0..5).map(|_| origin.reserve()).collect::<Vec<_>>();
++        let mut next = config.clone();
++        next.heartbeat_secs += 1;
++        let compatible = ClientPool::prepare(&next, Some(&pool)).unwrap();
++        assert!(Arc::ptr_eq(&pool, &compatible));
++        assert!(Arc::ptr_eq(&origin, &compatible.origin(&url).unwrap()));
++        assert_eq!(
++            compatible
++                .origin(&url)
++                .unwrap()
++                .active
++                .load(Ordering::Relaxed),
++            3
++        );
++        next.upstream_pool_target_requests += 1;
++        assert!(!Arc::ptr_eq(
++            &pool,
++            &ClientPool::prepare(&next, Some(&pool)).unwrap()
++        ));
++        next = config.clone();
++        next.upstream_pool_max_shards = Some(4);
++        assert!(!Arc::ptr_eq(
++            &pool,
++            &ClientPool::prepare(&next, Some(&pool)).unwrap()
++        ));
++        for max in [0, 17, usize::MAX] {
++            next = config.clone();
++            next.upstream_pool_max_shards = Some(max);
++            assert!(ClientPool::prepare(&next, None).is_err());
++        }
++        next = config.clone();
++        next.upstream_pool_shards = 4;
++        assert!(ClientPool::prepare(&next, None).is_err());
++        for target in [0, 65537, usize::MAX] {
++            next = config.clone();
++            next.upstream_pool_target_requests = target;
++            assert!(ClientPool::prepare(&next, None).is_err());
++        }
++    }
++
++    #[test]
++    fn concurrent_expansion_stays_within_ceiling_and_releases_every_lease() {
++        let pool = adaptive();
++        let origin = pool
++            .origin(&reqwest::Url::parse("https://localhost").unwrap())
++            .unwrap();
++        std::thread::scope(|scope| {
++            for _ in 0..8 {
++                let origin = origin.clone();
++                scope.spawn(move || {
++                    for _ in 0..1000 {
++                        let leases = (0..8).map(|_| origin.reserve()).collect::<Vec<_>>();
++                        assert!(origin.active.load(Ordering::Acquire) <= 3);
++                        drop(leases);
++                    }
++                });
++            }
++        });
++        assert!(
++            origin
++                .outstanding
++                .iter()
++                .all(|n| n.load(Ordering::Relaxed) == 0)
++        );
++    }
++
++    #[tokio::test]
++    async fn response_lease_survives_data_and_releases_on_eof_error_or_cancel() {
++        use futures_util::StreamExt;
++        let pool = adaptive();
++        let origin = pool
++            .origin(&reqwest::Url::parse("https://localhost").unwrap())
++            .unwrap();
++        let mut body = LeasedStream {
++            inner: futures_util::stream::iter([Ok::<u8, ()>(1)]),
++            lease: Some(origin.reserve()),
++        };
++        assert_eq!(body.next().await, Some(Ok(1)));
++        assert_eq!(origin.outstanding[0].load(Ordering::Relaxed), 1);
++        assert_eq!(body.next().await, None);
++        assert_eq!(origin.outstanding[0].load(Ordering::Relaxed), 0);
++        let mut body = LeasedStream {
++            inner: futures_util::stream::iter([Err::<u8, ()>(())]),
++            lease: Some(origin.reserve()),
++        };
++        assert_eq!(body.next().await, Some(Err(())));
++        assert_eq!(origin.outstanding[0].load(Ordering::Relaxed), 0);
++        drop(body);
++        let body = LeasedStream {
++            inner: futures_util::stream::pending::<Result<u8>>(),
++            lease: Some(origin.reserve()),
++        };
++        assert_eq!(origin.outstanding[0].load(Ordering::Relaxed), 1);
++        drop(body);
++        assert_eq!(origin.outstanding[0].load(Ordering::Relaxed), 0);
++    }
++
++    #[tokio::test]
++    async fn tail_drain_holds_lease_until_timeout_not_just_protocol_done() {
++        let pool = adaptive();
++        let origin = pool
++            .origin(&reqwest::Url::parse("https://localhost").unwrap())
++            .unwrap();
++        let resources = crate::native::resources(&Config::default());
++        let body = LeasedStream {
++            inner: futures_util::stream::pending::<std::result::Result<bytes::Bytes, reqwest::Error>>(
++            ),
++            lease: Some(origin.reserve()),
++        };
++        super::super::upstream::recycle(&resources, body, http::Version::HTTP_2, 20, 100);
++        assert_eq!(origin.outstanding[0].load(Ordering::Relaxed), 1);
++        tokio::time::timeout(Duration::from_secs(2), async {
++            while origin.outstanding[0].load(Ordering::Relaxed) != 0 {
++                tokio::time::sleep(Duration::from_millis(1)).await;
++            }
++        })
++        .await
++        .unwrap();
++    }
+ 
+     #[test]
+     fn sharding_is_bounded_opt_in_and_http_keeps_the_original_pool() {
+--- a/src/gateway_runtime/src/engine/mod.rs
++++ b/src/gateway_runtime/src/engine/mod.rs
+@@ -50,6 +50,7 @@
+     headers: http::HeaderMap,
+     model_json: Option<Bytes>,
+     urls: [reqwest::Url; 2],
++    pools: [Option<Arc<transport::OriginPool>>; 2],
+     path_metadata: Option<crate::protocol::RequestMetadata>,
+     admission: Arc<Scope>,
+     reading_admission: Arc<Scope>,
+@@ -159,6 +160,7 @@
+         secrets: &crate::secrets::ResolvedSecrets,
+     ) -> Result<Arc<Self>> {
+         config.validate(&registry)?;
++        let http = transport::ClientPool::prepare(&config, previous.map(|old| &old.http))?;
+         let mut routes = config
+             .routes
+             .iter()
+@@ -188,6 +190,7 @@
+                 Ok(PreparedRoute {
+                     access_route_id: None,
+                     config: r.clone(),
++                    pools: [http.origin(&urls[0]), http.origin(&urls[1])],
+                     urls,
+                     admission: resources.route(&r.path),
+                     reading_admission: resources.reader(&r.path),
+@@ -217,7 +220,6 @@
+             .as_deref()
+             .map(|name| secrets.get(name))
+             .transpose()?;
+-        let http = transport::ClientPool::prepare(&config, previous.map(|old| &old.http))?;
+         let origin_count = config
+             .routes
+             .iter()
+@@ -695,9 +697,10 @@
+             ))
+         };
+         let url = route.urls[usize::from(stream)].clone();
+-        let mut request = self
++        let (client, pool_lease) = self
+             .http
+-            .client(&url)
++            .select(&url, route.pools[usize::from(stream)].as_ref());
++        let mut request = client
+             .post(url)
+             .header(header::CONTENT_LENGTH, output_len)
+             .header(header::CONTENT_TYPE, "application/json")
+@@ -729,6 +732,7 @@
+             tracing::debug!(error=?error, "upstream request transport failed");
+             Error::http(error)
+         })?;
++        let response = transport::UpstreamResponse::new(response, pool_lease);
+         drop(request_owner);
+         drop(request_budget);
+         life.ctx.state.advance(Phase::Headers)?;
+@@ -1007,7 +1011,7 @@
+     }
+     fn stream_body(
+         self: Arc<Self>,
+-        response: reqwest::Response,
++        response: transport::UpstreamResponse,
+         mut life: Lifecycle,
+         mut codecs: Option<(Box<dyn StreamDecoder>, Box<dyn StreamEncoder>)>,
+         upstream_protocol: String,

@@ -1,0 +1,151 @@
+//! Bounded external-system configuration and exact grant amount conversion.
+use super::*;
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PortalConfig {
+    pub url: String,
+    pub service_token_env: String,
+    pub node_id: String,
+    pub journal: PathBuf,
+    pub cache_capacity: usize,
+    pub cache_max_bytes: usize,
+    pub cache_ttl_ms: u64,
+    pub timeout_ms: u64,
+    pub max_resolving: usize,
+    pub max_pending: usize,
+    pub batch_records: usize,
+    pub flush_interval_ms: u64,
+    pub max_journal_bytes: u64,
+    pub grant_amount: String,
+    pub grant_tokens: u64,
+    pub max_grants: usize,
+    pub grant_max_bytes: usize,
+    /// Wait for local intent and terminal fsync at request boundaries.
+    pub durable_request: bool,
+    /// Configured upstream URL -> trusted supplier audit source ID (not client input).
+    pub supplier_routes: HashMap<String, String>,
+}
+impl Default for PortalConfig {
+    fn default() -> Self {
+        Self {
+            url: "http://127.0.0.1:3000".into(),
+            service_token_env: "RESTAI_PORTAL_TOKEN".into(),
+            node_id: "gateway-1".into(),
+            journal: "portal-usage.jsonl".into(),
+            cache_capacity: 100_000,
+            cache_max_bytes: 64 * 1024 * 1024,
+            cache_ttl_ms: 5000,
+            timeout_ms: 3000,
+            max_resolving: 64,
+            max_pending: 4096,
+            batch_records: 256,
+            flush_interval_ms: 2,
+            max_journal_bytes: 64 * 1024 * 1024,
+            grant_amount: "1".into(),
+            grant_tokens: 1_000_000,
+            max_grants: 4096,
+            grant_max_bytes: 64 * 1024 * 1024,
+            durable_request: false,
+            supplier_routes: HashMap::new(),
+        }
+    }
+}
+impl PortalConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        let url = reqwest::Url::parse(&self.url)
+            .map_err(|_| Error::Config("invalid portal URL".into()))?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || (url.scheme() == "http"
+                && !matches!(
+                    url.host_str(),
+                    Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+                ))
+        {
+            return Err(Error::Config(
+                "portal URL must be HTTPS, or loopback HTTP, origin only".into(),
+            ));
+        }
+        if self.service_token_env.is_empty()
+            || self.node_id.is_empty()
+            || self.node_id.len() > 64
+            || !self
+                .node_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            || self.journal.as_os_str().is_empty()
+            || !(16..=1_000_000).contains(&self.cache_capacity)
+            || self.cache_max_bytes < 16384
+            || self.cache_max_bytes > 1024 * 1024 * 1024
+            || !(100..=60000).contains(&self.cache_ttl_ms)
+            || !(100..=30000).contains(&self.timeout_ms)
+            || !(1..=4096).contains(&self.max_resolving)
+            || !(1..=1_000_000).contains(&self.max_pending)
+            || !(1..=256).contains(&self.batch_records)
+            || self.batch_records > self.max_pending
+            || !(1..=1000).contains(&self.flush_interval_ms)
+            || self.max_journal_bytes < 65536
+            || self.max_journal_bytes
+                < (self.max_pending as u64)
+                    .saturating_mul(if self.durable_request { 4096 } else { 2048 })
+                    .saturating_add(65536)
+            || !(1..=65536).contains(&self.max_grants)
+            || self.grant_max_bytes < 16384
+            || self.grant_max_bytes > 1024 * 1024 * 1024
+            || self.grant_tokens == 0
+            || self.grant_tokens > i64::MAX as u64
+        {
+            return Err(Error::Config("invalid bounded portal configuration".into()));
+        }
+        if self.supplier_routes.len() > 1024
+            || self.supplier_routes.iter().any(|(url, id)| {
+                reqwest::Url::parse(url).is_err()
+                    || id.is_empty()
+                    || id.len() > 64
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            })
+        {
+            return Err(Error::Config("invalid supplier route binding".into()));
+        }
+        parse_money(&self.grant_amount)?;
+        Ok(())
+    }
+}
+pub(super) fn parse_money(text: &str) -> Result<u128> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    if whole.is_empty()
+        || whole.len() > 12
+        || fraction.len() > 15
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(Error::Config("invalid decimal grant amount".into()));
+    }
+    Ok(whole
+        .parse::<u128>()
+        .map_err(|_| Error::Config("grant amount overflow".into()))?
+        * 1_000_000_000_000_000
+        + if fraction.is_empty() {
+            0
+        } else {
+            fraction
+                .parse::<u128>()
+                .map_err(|_| Error::Config("grant amount overflow".into()))?
+                * 10u128.pow(15 - fraction.len() as u32)
+        })
+}
+pub(super) fn decimal(n: u128) -> String {
+    let whole = n / 1_000_000_000_000_000;
+    let frac = n % 1_000_000_000_000_000;
+    if frac == 0 {
+        whole.to_string()
+    } else {
+        format!("{whole}.{frac:015}").trim_end_matches('0').into()
+    }
+}

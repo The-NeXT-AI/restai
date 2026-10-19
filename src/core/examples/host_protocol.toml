@@ -1,0 +1,15 @@
+listen = "127.0.0.1:8080"
+workers = 2
+
+[[javascript]]
+name = "envelope"
+path = "host_protocol.js"
+protocol = "envelope"
+raw_protocol = true
+execution = "isolated"
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "envelope"
+upstream_protocol = "anthropic"
+upstream_url = "http://127.0.0.1:9090/v1/messages"

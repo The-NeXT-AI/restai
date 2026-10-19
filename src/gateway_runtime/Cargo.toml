@@ -1,0 +1,53 @@
+[package]
+name = "restai-gateway-runtime"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Shared native request execution for standalone and embedded restai"
+readme = "README.md"
+
+[features]
+default = []
+tower = ["dep:tower-service"]
+protocols = ["protocol-openai", "protocol-anthropic", "protocol-gemini"]
+protocol-openai = ["restai-kernel/protocol-openai"]
+protocol-anthropic = ["restai-kernel/protocol-anthropic"]
+protocol-gemini = ["restai-kernel/protocol-gemini"]
+javascript = ["dep:rquickjs", "dep:subtle", "dep:flate2", "dep:encoding_rs", "dep:percent-encoding"]
+
+[dependencies]
+arc-swap = "=1.9.1"
+crossbeam-queue = "0.3.12"
+smallvec = "1.15"
+tower = { version = "0.5.3", features = ["limit"] }
+tower-service = { version = "0.3.3", optional = true }
+restai-kernel = { path = "../kernel", default-features = false }
+async-stream = "0.3.6"
+bytes = "1.12"
+futures-util = "0.3.32"
+http = "1.4"
+httpdate = "=1.0.3"
+http-body = "1.0.1"
+http-body-util = "0.1.3"
+memchr = "2.8"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
+simd-json = { version = "0.18.1", features = ["value-no-dup-keys"] }
+simdutf8 = "0.1.5"
+tokio = { version = "1.52", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.9"
+tracing = "0.1"
+rquickjs = { version = "0.12.2", optional = true, default-features = false, features = ["std", "futures", "parallel", "loader", "array-buffer"] }
+base64 = "=0.22.1"
+ring = "0.17.14"
+subtle = { version = "2.6.1", optional = true }
+flate2 = { version = "1.1.10", optional = true }
+roxmltree = "0.20.0"
+encoding_rs = { version = "0.8.35", optional = true }
+percent-encoding = { version = "2.3.2", optional = true }
+
+[dev-dependencies]
+allocation-counter = "0.8.1"

@@ -1,0 +1,304 @@
+# restai
+
+使用 Rust 实现的 **SSE-native AI Gateway**。借鉴 NGINX 的 worker/event loop、显式状态机、请求生命周期和 buffer chain/filter chain，内置 OpenAI Chat Completions / Responses、Anthropic Messages、Gemini GenerateContent 的常用协议转换，并提供图片、音频、视频等非聊天端点适配。
+
+这是可运行、可测试的初版，不是 NGINX 完整替代品，也不宣称已达到其性能或生产成熟度。实现不包含 `unsafe` 代码。
+
+## 共享内核与三个入口
+
+- `src/kernel`：唯一协议/JSON/SSE/billing/费用与客户端 Session 实现，可独立编译 WASM。
+- `src/gateway_runtime`：CLI 与 embed 共用的唯一原生请求引擎、插件 SDK、资源预算与宿主控制。
+- `src/core`：独立服务/CLI 的监听、worker、进程信号与控制文件入口；保留原 `restai::*` SDK 路径。
+- `src/embed`：宿主网关入口与框架挂载；不再维护独立请求编排或 usage 提取。
+- `src/client_embed`：客户端 Rust/WASM/FFI 入口；不依赖 native runtime，不再维护 codec 同步副本。
+
+详见 [共享内核架构](docs/shared-kernel.md)、[职责化源码结构](docs/source-layout.md)、[客户端接入](src/client_embed/README.md)。
+
+## Gemini Interactions API
+
+新增独立 `gemini-interactions` 适配器（由 `protocol-gemini` 启用），支持模型/Agent 原生 JSON/SSE、无状态文本/函数工具双向转换，以及 get/delete/cancel 资源路由。它使用 `/interactions`、JSON model/agent 和 `step.*` SSE，不复用 GenerateContent 格式。状态归属、严格财务计量、媒体/思考等转换及流恢复保持明确边界。详见 [Interactions 支持范围](docs/gemini-interactions.md)，离线配置示例为 `src/core/examples/gemini-interactions.toml`。
+
+## Responses 与多模态端点
+
+已加入 typed 图片/音频/视频/文档内容、Responses JSON/SSE，以及图片生成/编辑、语音/转写/翻译、视频异步资源、embeddings/rerank 的原生端点；部分图片/语音/嵌入场景支持显式跨协议转换。**不是 LiteLLM 全供应商或所有 Responses 特性的跨协议对等实现**；状态归属、媒体单位计费和无等价字段采用失败关闭。
+
+能力矩阵、安全边界和限制见 [多模态与 Responses](docs/multimodal.md)，本地示例见 `src/core/examples/multimodal.toml`。
+
+音频可通过 S3 预签名 PUT 直传；视频内容可有界分片写入私有 S3 并返回预签名 GET。支持自定义兼容 endpoint / region / 寻址 / 临时凭据，默认不启用。详见 [S3 媒体接入](docs/s3-media.md)。
+
+## 官方协议契约测试
+
+五种聊天协议的独立官方格式 fixtures、25 向请求/响应/SSE 矩阵、真实本地 HTTP、实际 WASM ABI、媒体端点与失败边界验收见 [协议契约测试](docs/protocol-conformance.md)。来源 URL/读取 hash、已修复问题和未验证范围一并记录，不用编码器/解码器自往返冒充厂商兼容认证。
+
+```sh
+python3 -B scripts/test_protocol_conformance.py
+python3 -B scripts/test_protocol_conformance.py --full
+# 可选：包含真实 baseline / SIMD WASM，需要相应本地工具链
+python3 -B scripts/test_protocol_conformance.py --full --wasm
+```
+
+## 目录结构
+
+```text
+.
+├── Cargo.toml          # Cargo workspace 与共享构建配置
+├── Cargo.lock          # workspace 共用的依赖锁文件
+├── src/
+│   └── core/
+│       ├── Cargo.toml  # restai crate 配置
+│       ├── src/        # 按网关、运行时、编解码、扩展组织的源码
+│       ├── tests/      # Rust 集成测试
+│       └── examples/   # Rust/JavaScript 示例与示例配置
+├── docs/               # 设计、开发与验证文档
+├── scripts/            # 仓库级验证脚本
+└── restai.toml         # 默认运行配置
+```
+
+`src/core` 是默认 workspace 成员，crate 与二进制名称仍为 `restai`。下文命令均在仓库根目录执行；构建产物统一位于根目录的 `target/`，也可通过 `cargo ... --manifest-path src/core/Cargo.toml` 显式选择核心 crate。
+
+核心源码分为 `gateway/`（HTTP 请求与生命周期）、`runtime/`（worker 与平台控制）、`codec/`（缓冲、JSON、SSE 与协议编解码）、`extensions/`（插件、计费与 JavaScript）。`lib.rs` 保留原有 SDK 模块路径；详细目录和边界见 [源码组织](docs/architecture.md#源码组织)。
+
+## 协议模块：按需编译、独立注册
+
+每种协议是独立的静态模块，位于 `src/kernel/src/protocol/{openai,anthropic,gemini}/`，各自维护请求、响应、SSE 状态机、用量提取和 HTTP 规则。共享层只提供 canonical 类型、SIMD JSON、SSE framing 与借用输出支持，不再在每个 token 上切换三套协议分支。这里是 **Cargo feature 控制的 Rust 源码模块**，不是独立 crate 或运行时 `.so` 插件。
+
+默认仍启用三个协议和 JavaScript，原有命令/配置保持可用。裁剪构建示例：
+
+```sh
+# 仅 OpenAI，不包含其他协议或 JavaScript
+cargo build --locked --release --no-default-features --features protocol-openai
+# 仅 OpenAI + Anthropic，可双向转换
+cargo build --locked --release --no-default-features --features protocol-openai,protocol-anthropic
+# 三协议原生版本，不包含 JavaScript
+cargo build --locked --release --no-default-features --features protocols
+# Gemini + JavaScript（宿主标准协议 API 也只支持已编译的 Gemini）
+cargo build --locked --release --no-default-features --features protocol-gemini,javascript
+# 纯核心：由嵌入式入口注册用户自己的 Rust 协议
+cargo build --locked --release --no-default-features
+```
+
+**注意行为变更**：此前单独的 `--no-default-features` 仅移除 JS；现在同时移除内置协议。要保留之前的“三协议无 JS”构建，请增加 `--features protocols`。未编译的内置协议不会被注册；配置或 JS 宿主引用它们时明确报错。纯核心 CLI 若没有配置可用的自定义协议，不能运行使用内置协议的默认配置。
+
+SDK 可不安装全部已编译模块：
+
+```rust
+use restai::{plugin::Registry, protocol::openai};
+use std::sync::Arc;
+
+let mut registry = Registry::default();
+registry.register_adapter(Arc::new(openai::Adapter)).expect("unique adapter");
+// 仅安装 OpenAI；可传给 Gateway::new / runtime::run_until。
+```
+
+依赖配置可写为 `restai = { path = "src/core", default-features = false, features = ["protocol-openai"] }`。Cargo features 是可加的；其他依赖若启用默认 features，最终仍会合并进更多模块。`Registry::builtins()` 只安装当前编译启用的模块；`BuiltinAdapter(WireProtocol::...)` 和原有公开 SDK 路径保留兼容。静态模块不是安全隔离边界。
+
+性能路径保留：路由准备阶段解析适配器/URL/固定鉴权头；原始 Bytes 透传、SIMD 借用解析、融合 `transcode_into`、有界状态/背压与 buffer chain 不变。没有新增按 token 注册表查找、全局锁、队列或 boxed Future。基准与验证范围见 [docs/performance.md](docs/performance.md)。
+
+## 快速开始：不需要真实 API 密钥
+
+Rust 1.88+；已生成 `Cargo.lock`，建议使用当前 stable。
+
+```sh
+# 终端一：本地 Anthropic mock 上游
+cargo run --locked --example mock_upstream
+# 终端二：启动双 worker 网关
+cargo run --locked -- --config src/core/examples/local.toml
+# 终端三：OpenAI 格式请求，实际走 Anthropic Messages 流式转换
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local-alias","messages":[{"role":"user","content":"hello"}],"max_tokens":128,"stream":true,"stream_options":{"include_usage":true}}'
+```
+
+去掉 `stream: true` 可验证普通 JSON 响应转换。`GET /healthz` 提供进程存活检查，不验证上游连通性。
+
+## Windows
+
+在 PowerShell 中同样可以运行上面的 `cargo run` 命令；直接运行编译产物时名称是 `restai.exe`。请求示例建议使用 `curl.exe`，不要依赖旧版 PowerShell 的 `curl` 别名；Bash 多行命令的 `\` 不适用于 PowerShell。
+
+```powershell
+cargo build --locked --bins --examples
+python -m unittest discover -s scripts -p "test_*.py"
+python scripts/smoke.py
+# 接入真实上游时设置环境变量：
+$env:ANTHROPIC_API_KEY = '你的密钥'
+```
+
+Windows 已禁用监听端口的 `SO_REUSEADDR`，注册 Ctrl-C / Ctrl-Break / 关闭控制台等退出事件；smoke 使用独立进程组发送 Ctrl-Break，验证活跃 SSE 的 drain，而不是用强杀冒充优雅退出。服务宿主可通过 `runtime::run_until` 接入自己的停止通知；当前二进制不是直接安装到 SCM 的 Windows Service。
+
+详细边界和 Windows 本机验收步骤见 [docs/windows.md](docs/windows.md)。
+
+## 接入真实上游
+
+先编辑配置中的模型名为账户可用的模型，配置里的模型仅是示例，不保证可用性或代表最新型号。
+
+```sh
+cargo run --locked -- --check
+export ANTHROPIC_API_KEY='你的密钥'
+cargo run --locked --release
+```
+
+- `restai.toml`：OpenAI 客户端 → Anthropic；同时提供原生 `/v1/messages` 直通。
+- `src/core/examples/openai.toml`：Anthropic 客户端 → OpenAI。
+- `src/core/examples/gemini.toml`：OpenAI 客户端 → Gemini；自动切换 `:generateContent` / `:streamGenerateContent?alt=sse`。Gemini 模型由 URL 决定，不设置 `upstream_model`。
+- `--check`：验证语法、协议、路由和资源配置，不要求密钥环境变量存在；实际启动会校验。
+- 非 loopback 监听必须配置 `access` 或 `gateway_api_key_env = "RESTAI_API_KEY"`，否则 `--check`、启动及重载都拒绝；旧单密钥客户端发送 `Authorization: Bearer ...`。默认仍仅绑定 loopback；下游 HTTPS 建议由 NGINX/Caddy/负载均衡器终止。
+- 只有确实由可信反向代理完成认证、且后端端口不对不可信网络开放时，才显式设置 `allow_unauthenticated = true`。该开关默认 `false`，不会禁用已经配置的网关认证；它仅属于独立监听器配置，不加入 embed 的 `GatewayConfig`。宿主传入自有 listener 时同样检查实际绑定地址。
+
+`upstream_url` 必须是完整固定 API endpoint。上游密钥只从环境读取，不转发客户端的 Authorization、Cookie 或任意请求头；禁用重定向和环境代理。上游错误保留 4xx/5xx 和 Retry-After，但转换为脱敏错误体，不盲目重试计费请求。
+
+## 默认配置与显式重载
+
+不传 `-c` / `--config` 时，启动、校验和重载均使用**当前工作目录**中的 `restai.toml`，不搜索可执行文件目录或系统目录。修改文件不会自动重载，需显式执行命令：
+
+```sh
+cargo build --locked --release
+# 终端一：按默认路径启动，真实上游密钥需先 export
+./target/release/restai
+# 终端二：在相同工作目录修改 restai.toml 后
+./target/release/restai -t
+./target/release/restai -s reload
+```
+
+指定其他配置时，启动与重载须选择同一文件；可以使用绝对路径在其他工作目录发起重载：
+
+```sh
+./target/release/restai -c /absolute/path/gateway.toml
+./target/release/restai -c /absolute/path/gateway.toml -s reload
+```
+
+`--signal reload` 等价于 `-s reload`。命令等待运行实例的确认：成功输出 `configuration reloaded` 并返回 0；解析、密钥、协议或 JS 校验失败返回非零，**旧配置继续服务**。`--check` / `-t` 仅校验，不重载、不要求 API 密钥；与 `-s reload` 互斥。重载端由运行进程重新读取自己的配置路径，不接受客户端指定任意新配置。
+
+| 配置项 | 重载行为 |
+| --- | --- |
+| 路由、协议、上游地址、模型、stream、filters | 后续请求使用新快照；已有 keep-alive 连接的下一请求也生效 |
+| 网关/上游密钥环境变量名、JS 源码和权限 | 重新读取**服务进程**的环境并重新安装脚本；控制命令不需要上游密钥 |
+| 请求/响应/事件大小、请求级超时、上游连接超时、缓冲池参数 | 后续请求使用新配置，已开始的请求/SSE 保持旧配置 |
+| `header_timeout_secs`、`downstream_write_timeout_secs` | 仅新连接生效，已有连接保留原 transport 配置 |
+| `upstream_ca_file`、`upstream_pool_shards`、`upstream_pool_max_shards`、`upstream_pool_target_requests`、`upstream_max_connecting` | 后续请求使用新 transport；兼容时保留所有分片，旧 SSE 继续使用旧池 |
+| `shutdown_timeout_secs` | 后续退出时使用当前配置 |
+| `listen`、`workers`、`max_connections`、`max_inflight` | 暂不支持在线修改；整个重载被拒绝，需重启 |
+
+其他终端新执行的 `export` 不会修改已有服务进程的环境；如果新密钥变量不在服务环境中，需要重启注入。
+
+全部 worker 的快照在准备成功后一次性发布；新增 deployment/共享 quota 的限流状态仅在发布前提交，失败候选不会固定从未生效的 ID/策略，已生效状态的债务仍跨删除/重新添加保留。旧 SSE 不会因重载被终止，且仍占用原有的全局连接/在途请求额度。旧 JS 的 VM/文件授权随正在使用它们的请求保留，直到结束；重载不是立刻撤销已有请求权限的操作。脚本 VM 数量限制是每个已安装脚本代际的上限，连续重载且旧长流未结束时，新旧代际资源会叠加。Rust 原生插件仍需编译注册，`runtime::run` / `run_until` 的旧 SDK 行为不变；文件驱动的嵌入式启动可用 `runtime::run_config`。
+
+控制通道是带 256-bit 随机令牌的 loopback TCP，不依赖 Unix 信号，因此命令也适用于 Windows（`restai.exe -s reload`）。配置旁生成 `<配置文件名>.control.json`，记录 PID、本地地址和令牌；**配置目录必须可写且仅向可信用户开放**，不要提交、共享或手动编辑该文件。Unix 文件权限为 0600，Windows 继承目录 ACL；必须通过目录权限保护令牌。正常退出自动删除。强杀、崩溃或掉电可能残留文件，程序不会自动抢占：核实原实例已退出后才可删除残留并重新启动。配置路径的目录会规范化，但配置文件本身的符号链接别名不合并，应始终使用同一路径。
+
+控制请求串行处理并有读写超时及消息上限。命令等待确认最多 120 秒；超时或确认连接中断时，重载结果可能不确定，应查看服务日志，不能据此断言已经回滚。不支持 `kill -HUP`、自动文件监视或监听 socket/worker 代际切换。
+
+## 已实现
+
+| 领域 | 实现 |
+| --- | --- |
+| 事件模型 | 每个 OS worker 独立 Tokio current-thread runtime；Linux 由 Mio 使用 epoll，macOS/BSD 为 kqueue，Windows 为 IOCP；共享非阻塞监听 socket |
+| 请求状态机 | Accepted → Reading → Routing → Connecting → Headers → Streaming → Completed；Failed/Cancelled 为终态 |
+| 内存/缓冲 | 请求级 RAII；有界可回收 BytesMut 池；只在唯一所有权时回收；大缓冲不长期缓存；不可变 Bytes 链 |
+| SSE | 增量 UTF-8、BOM、LF/CRLF/CR、多行 data、comment、event/id/retry、事件大小上限、截断/终止校验 |
+| 流式转发 | pull-based 背压，无无界 channel；下游断开释放 reqwest 上游；转换模式有心跳；原始直通字节保真，不注入可能破坏半事件的心跳 |
+| 超时与容量 | 全局连接/独立读体/执行信号量、按路由与上游 origin 配额、全局编码 body 字节预算、请求头/体/连接/上游头超时、SSE 空闲与寿命预算、独立下游写阻塞超时、优雅退出 |
+| 转换 | 三协议双向请求、普通响应、SSE 文本/工具调用/finish/usage；并行工具参数隔离；Gemini 工具参数有界聚合；Anthropic 多工具输出顺序化 |
+| 插件 | Rust/JS 自定义协议；Module/Filter 请求、响应、SSE、on_billing；JS 可 await 受限 fetch |
+| 配置重载 | 默认 restai.toml；`-s reload` 显式重载、失败保留旧配置、已有 SSE 保留旧快照 |
+
+**零拷贝的准确范围**：同协议 SSE 转发直接移动/共享上游 `Bytes`；单事件 SSE 编码使用 payload slice 和 buffer chain；转换/过滤后的同批已就绪小事件可复制一次合并为至多 64 KiB 的连续 HTTP frame，以减少逐事件 framing。单个大事件保留共享切片，不等待未来 token 凑批次。这是用户态减少复制，不是 Linux `splice`/`sendfile` 内核零拷贝。跨协议 JSON 转换必然需要解析和重新编码；TLS 同样不宣称内核零拷贝。
+
+## 上游性能与资源隔离
+
+- CLI 日志使用独立线程和有界丢弃队列（1024 条、每条最多 16 KiB）。stdout 堵塞不会阻塞网络 worker；队列满时丢日志而非反压请求，输出恢复后报告累计丢弃/截断数。正常退出最多等待 100 ms 尝试刷新，不能保证崩溃或堵塞时日志完整。SDK 自行安装 tracing subscriber 时需自行选择非阻塞 writer。
+- `max_reading`（默认 256）独立限制请求体读取，读体阶段按路由均分额度；完整读入后再获取 `max_inflight` 执行名额。默认每路由/每上游 origin 的执行额度为全局额度除以对应数量后向上取整；单路由/单 origin 不降低原有上限。可用 `max_route_inflight` / `max_upstream_inflight` 显式覆盖。总额度始终生效，超额立即 503，没有无界等待队列。
+- `max_buffered_body_bytes` 默认 128 MiB，跨 worker/重载代际共享；读入前逐块预留请求和非流式响应 payload 的字节数，普通响应持有预算直到输出消费/取消。它不是总 RSS 上限，不包括 JSON DOM、转换瞬时副本、BytesMut 额外容量、SSE 状态、缓存 slab 或 TLS/HTTP 缓冲；原生插件仍为可信代码。
+- 无 JSON hook 的内置跨协议 JSON 转换达到 `json_offload_threshold_bytes`（默认 64 KiB）后移出网络 reactor。全局最多 `clamp(workers, 1, 16)` 个转换任务执行，等待受执行名额限制；取消时后台任务仍持有自己的字节预算和 CPU 名额直到完成。原始 scanner、小包、原生插件 hook 与 SSE 转换仍在原有路径执行。
+- HTTPS 默认每 worker 一个连接池。上游允许多个物理连接且 HTTP/2 流名额成为瓶颈时，可显式设置 `upstream_pool_shards = 4`（范围 1..=16，默认 1）。这是增加物理连接/独立流名额，不是降低协议校验成本；低并发、小请求未必更快，也不能绕过服务商连接/账户配额。普通 HTTP 请求仍只选第一个池。
+- 可选 `upstream_pool_max_shards = 16` 开启按 origin 在途负载的 HTTPS 自适应池：worker 内优先选择较空闲的池，达到 `upstream_pool_target_requests`（默认 100）后扩池，不超过显式上限。默认关闭，普通 HTTP 不启用；占用持续到上游 body/尾部 drain 结束。这是池数量预算，不是物理连接硬上限，也不跨 worker 搬运连接。完整配置、reload 与收缩边界见 [有界自适应连接池](docs/adaptive-upstream-pools.md)。
+- `upstream_max_connecting` 默认 16（范围 1..=256），限制每 worker 的同一代池中所有 origin/分片共享的新连接建立并发，涵盖 TCP/TLS，不占用活跃 SSE 名额；取消/建连完成释放。排队仍占用现有有界请求准入，受 `upstream_header_timeout_secs` 约束；拿到建连名额后另受 `connect_timeout_secs` 约束。它不限制已建立的总连接数，跨 worker/不兼容重载代际会叠加。
+- 私有 HTTPS 上游可设置 `upstream_ca_file = "certs/upstream-ca.pem"`；额外信任 PEM CA，不替换公共根，不关闭证书/主机名验证。CLI 相对路径以配置文件目录为基准；嵌入式 `GatewayConfig` 路径由宿主解析。CA 只在准备/重载时读取，不在每请求热路径读文件。测试流程与收益/代价见 `docs/https-benchmark.md`。
+- HTTP/1.1 / HTTP/2 错误体和转换 SSE 的协议终止后尾部有界 drain，默认最多 200 ms / 64 KiB，全局最多 `min(max_inflight, 32)` 个任务，无排队；超限或任务满直接关闭。不会延迟错误响应或 `[DONE]`，不会重试请求；紧随其后的请求仍可能因旧连接尚在 drain 而新建连接。HTTP/2 先只轮询至多 8 次已就绪尾帧（不等待），必要时使用相同异步 drain 名额，减少不必要的 CANCEL；后台另有 1024 帧上限，防止零字节尾帧空转。下游取消、流错误不启动尾部回收。
+- reload 保留各 worker 的所有上游连接池（连接超时、CA 文件内容、分片数、自适应上限/目标及建连上限均未变时）及缓冲池（尺寸/缓存数未变时）。路由/密钥/模型变化不再无条件清空连接池；上述 transport 设置变化则创建新池；CA 支持相同路径的内容轮换。连接、读体、执行和 body 字节预算跨代际共享；前述全局预算值与 listen/workers 一样，修改需要重启。路由/origin 配额可重载，但既有请求保持其原快照和计数，不被强行抢占。
+
+同协议、无 response/billing hook 且上游提供合法 Content-Length 的普通响应直接共享 Bytes 转发，不整包缓冲；最终 data frame 保留生命周期，读取失败/截断在响应头已发送后通过传输错误关闭。未知长度、转换或有响应/计费 hook 的普通响应仍完整读取。
+
+请求仍先完整校验后再发送上游；普通 JSON 转换/response hook 仍需完整响应。没有为降低延迟而提前转发未经校验的计费请求，也没有承诺全路径零拷贝或总 RSS 硬隔离。
+
+## 模型路由、观测与统一计量
+
+新增编译式 model/deployment 路由、供应商账户共享并发/RPM/TPM、熔断/半开与发送前 fallback；固定维度指标、W3C trace、独立鉴权 metrics、readiness、有界异步报告；三协议文本/函数工具可信计量及无预付费独立 TPM。默认固定上游与关闭观测的路径保留。
+
+完整配置、扩展 API、故障/计费边界见 [网关能力说明](docs/gateway-v2.md)，实际 before/after、按需功能成本及复现材料见 [本轮性能验收](docs/gateway-v2-performance.md)；可运行示例为 `src/core/examples/gateway.toml`。未知模型不落到隐藏默认上游；已发送的推理请求不自动重放。
+
+## 支持范围与限制
+
+- 跨协议支持：文本/system、函数工具定义/调用/结果、token limit、temperature/top_p、stop、tool_choice、流结束、基本 usage。仅一个 choice/candidate。
+- Anthropic 目标要求显式 `max_tokens`，不会偷偷设置可能扩大费用的默认值。Anthropic cached input token 纳入输入 token 总数；厂商特有的缓存/推理/计费细分信息不是无损映射。
+- 图像/音频仅支持[明确列出的转换组合](docs/multimodal.md)；其他不支持的跨协议字段通常直接拒绝：thinking/signature、provider tools、严格 JSON schema/strict tools、logprobs、多候选等。不要假定不同供应商相同数值参数有完全相同语义。
+- 同协议且无请求 JSON hook 时，只扫描路由字段并保留请求原字节；别名/stream 改写使用 Bytes 切片。未知 JSON 字段和原始 SSE 可透传，但不是完整 HTTP 任意头透明代理。不自动转发 Anthropic beta 等扩展头。
+- Gemini 客户端路由使用固定 `/v1beta/models/<model>:generateContent` / `:streamGenerateContent`，流选择来自路由 URL 或配置 `stream`，而非请求体。
+- JSON 上游成功响应归一化为 200；错误流开始后不能更改 HTTP 状态。转换模式发送 SSE `event: error`；字节直通模式使用传输错误关闭，不伪造 `[DONE]`。
+- 内置 worker 是线程而非 fork 进程；尚无监听地址/worker 热切换、动态 `.so`/WASM、下游 HTTP/2/TLS、跨节点配额、内置 OTLP 后台或完整管理控制面。
+- SSE EOF/终止校验只在解析/转换模式启用；原始直通路径不解释供应商事件语义。
+
+详细设计：[docs/architecture.md](docs/architecture.md)。插件开发：[docs/plugins.md](docs/plugins.md)。
+
+### 外部 Portal Key 与在线计费
+
+现已支持同级 `restai-portal` 签发 API Key、充值并作为独立账务中心。网关按需验证热 Key，使用中心预授权额度、本地可信计价、独占 WAL 和批量幂等结算，不同步完整用户或 Key 表。配置示例为 `src/core/examples/portal.toml`；部署、故障恢复、容量及未实现边界见 [Portal 在线计费](docs/portal-billing.md)。原本机账本模式继续保留，不与 Portal 同时扣款。
+
+已实现的本地认证、分层准入和异步 escrow 计费见 [接入与恢复说明](docs/access.md)，可运行配置为 `src/core/examples/access.toml`。架构与后续扩展见 [设计 v2](docs/auth-rate-limit-billing.md)；当前本机 journal 不等于多机账务中心。
+
+## Server Tools：直接接入 HTTP MCP
+
+用户可将自己的 **HTTP MCP 服务**注册到 `server_tools`，网关自动发现允许的工具、注入模型函数定义、执行 `tools/call` 并多轮续接。支持 MCP `2026-07-28` / `2025-11-25`、JSON/SSE 工具响应、路由/profile/租户 allowlist、逐轮费用结算、取消及原子重载。普通 SDK 可通过路由默认 profile 使用，无需自行执行工具。
+
+配置示例：[src/core/examples/server_tools.toml](src/core/examples/server_tools.toml)；接入、SDK 与安全边界见 [HTTP MCP Server Tools](docs/server-tools.md)。首版限管理员预授权的只读工具、文本/JSON 结果；下游 SSE 为最终回答有界缓冲输出，**不是逐 token 实时生成**。不支持 stdio、任意 REST/JS 执行器或自动批准写操作。
+
+## JavaScript / Rust 自定义协议与计费
+
+- Rust 内置标准协议；用户私有协议可通过 JS `protocol` 对象或 Rust `ProtocolAdapter` 维护。
+- 默认构建启用 QuickJS；`cargo build --no-default-features --features protocols` 可生成保留三协议、不含 JS 的原生版本。
+- JS `fetch` 是受 origin 白名单、次数/并发/体积/超时约束的异步网络接口，默认禁网。
+- 内置 njs 风格 Buffer、crypto/WebCrypto、TextEncoder/Decoder、querystring、zlib、只读 XML，以及显式授权的异步 fs / process.env 子集；[兼容矩阵与权限](docs/javascript-standard-library.md)。示例：`src/core/examples/standard_library.toml`。
+- `on_billing` 读取转换前的上游数据，合并累计 token/cache/金额快照；不是自动扣费或 exactly-once 结算。
+- 完整 JS 示例：`src/core/examples/javascript.toml` + `src/core/examples/custom_protocol.js`，可对接本地 mock 的 `/custom`；Rust 例子：`src/core/examples/custom_protocol.rs`。
+
+配置与 SDK、网络权限及计费边界见 [docs/javascript.md](docs/javascript.md)。新增 [Rust 宿主 JSON/协议 API](docs/javascript-host.md)：局部 SIMD 提取/原文替换、三协议 JSON/SSE 编解码、流式 state.append；私有协议示例为 `src/core/examples/host_protocol.toml`。
+
+JS 默认在有界专用 executor 执行，支持显式 inline 低延迟模式；可信进程内 bytecode cache、标准库惰性加载、VM-local 增量计量 state、直接对象桥接、批量 SSE 和计费订阅已实现。每会话仍有独立 runtime/context；没有可变 VM 池或无条件零开销承诺；脚本修改需显式执行配置重载。性能取舍见 [docs/performance.md](docs/performance.md)。
+
+## 验证与基准
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo run --locked -- --config restai.toml --check
+cargo build --locked --bins --examples
+python3 scripts/smoke.py
+cargo run --locked --release --example codec_bench -- 1000000
+```
+
+测试包含真实本地 HTTP 上游：增量转发、终止后及时回收、半事件透明转发、超限、截断、脱敏、取消/并发名额释放、插件生命周期，以及三协议转换矩阵。不会调用外部模型。CI 已定义 Linux/macOS/Windows 三平台检查；本机 macOS 的成功结果不等于 Windows IOCP 或 Linux epoll 已实测。
+
+microbenchmark 仅测 SSE codec，不代表代理并发吞吐、尾延迟、TLS 或与 NGINX 的对比结论。压测方案见 [docs/architecture.md](docs/architecture.md)。
+
+本次实际检查与未验证项详见 [docs/validation.md](docs/validation.md)。
+
+Rust AI 网关同机实测（2026-10-17）：[restai / agentgateway / TensorZero / Helicone benchmark](docs/rust-gateway-benchmark.md)，包含 JSON/SSE、协议转换、并发 1/32/128、CPU/RSS、兼容边界和可复现原始数据；不作所有场景或生产容量排名。
+
+HTTPS 上游自签 CA、H1/H2 高并发优化及同负载 A/B（含退化与失败项）：[HTTPS benchmark](docs/https-benchmark.md)。
+
+跨项目 HTTPS 上游同机对照（2026-10-17）：[restai / agentgateway / TensorZero HTTPS benchmark](docs/rust-gateway-https-benchmark.md)，包含 H1/H2、私有 CA 正负验证、三轮中位数、错误项不排名，以及 1024 长 SSE 的连接预算差距；结果绑定冻结二进制，未覆盖当前工作区后续改动。
+
+有界自适应 HTTPS 池专项（2026-10-17）：[优化前后 / agentgateway 对照](docs/adaptive-https-benchmark.md)，三轮 1024 长流容量、短请求代价、外部编译干扰审计与完整原始数据；默认关闭，配置和准确预算范围见 [自适应池说明](docs/adaptive-upstream-pools.md)。
+
+## JSON 极限优化路径
+
+已实现按需扫描、SIMD 字节搜索与 UTF-8 校验、simd-json 借用 tape、worker scratch 复用、零 DOM 别名切片改写，以及 SSE 借用式融合编解码与固定前缀缓存。保留公开 `serde_json::Value` 仅用于插件兼容和需要持有的子树；核心 JSON 解码不再使用 serde_json。
+
+详细性能设计、实测耗时/分配量、差分测试和准确边界见 [docs/performance.md](docs/performance.md)。复现：
+
+```sh
+cargo run --locked --release --example json_bench -- 300000
+cargo run --locked --release --example json_allocations
+```
+
+
+SSE 输出合批专项复测（2026-10-17）：[优化前后 / agentgateway 受控对照](docs/sse-batch-benchmark.md)，仅合并已就绪事件，不等待未来 token；包含吞吐、CPU、TTFT 取舍及完整原始样本。

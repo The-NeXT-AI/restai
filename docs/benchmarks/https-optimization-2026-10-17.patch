@@ -1,0 +1,599 @@
+--- a/src/gateway_runtime/src/config.rs
++++ b/src/gateway_runtime/src/config.rs
+@@ -33,6 +33,10 @@
+     pub connect_timeout_secs: u64,
+     /// Additional PEM trust anchors for private HTTPS upstreams; verification stays enabled.
+     pub upstream_ca_file: Option<std::path::PathBuf>,
++    /// Independent HTTPS pools per worker. Opt in only when the upstream permits it.
++    pub upstream_pool_shards: usize,
++    /// Concurrent DNS/TCP/TLS establishments per worker, shared across pool shards.
++    pub upstream_max_connecting: usize,
+     pub upstream_header_timeout_secs: u64,
+     pub stream_idle_timeout_secs: u64,
+     pub max_stream_secs: u64,
+@@ -66,6 +70,8 @@
+             downstream_write_timeout_secs: 30,
+             connect_timeout_secs: 10,
+             upstream_ca_file: None,
++            upstream_pool_shards: 1,
++            upstream_max_connecting: 16,
+             upstream_header_timeout_secs: 60,
+             stream_idle_timeout_secs: 90,
+             max_stream_secs: 900,
+@@ -93,11 +99,25 @@
+ }
+ impl Config {
+     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+-        let c: Self = toml::from_str(&std::fs::read_to_string(path)?)
++        let path = path.as_ref();
++        let mut c: Self = toml::from_str(&std::fs::read_to_string(path)?)
+             .map_err(|e| Error::Config(e.to_string()))?;
++        if let Some(ca) = c.upstream_ca_file.as_mut()
++            && ca.is_relative()
++        {
++            *ca = path.parent().unwrap_or_else(|| Path::new(".")).join(&*ca);
++        }
+         Ok(c)
+     }
+     pub fn validate(&self, registry: &Registry) -> Result<()> {
++        if !(1..=16).contains(&self.upstream_pool_shards) {
++            return Err(Error::Config("upstream_pool_shards must be 1..=16".into()));
++        }
++        if !(1..=256).contains(&self.upstream_max_connecting) {
++            return Err(Error::Config(
++                "upstream_max_connecting must be 1..=256".into(),
++            ));
++        }
+         if self.javascript.len() > 64 {
+             return Err(Error::Config("too many JavaScript modules".into()));
+         }
+--- a/src/gateway_runtime/src/engine/mod.rs
++++ b/src/gateway_runtime/src/engine/mod.rs
+@@ -3,6 +3,7 @@
+ 
+ pub(crate) mod body;
+ mod limits;
++mod transport;
+ mod upstream;
+ pub use limits::Resources;
+ use limits::{BodyLease, Scope, ScopePermit};
+@@ -57,7 +58,7 @@
+     config: Config,
+     registry: Registry,
+     routes: Vec<PreparedRoute>,
+-    http: reqwest::Client,
++    http: Arc<transport::ClientPool>,
+     pool: Arc<BufferPool>,
+     pub(crate) resources: Arc<Resources>,
+     route_limit: usize,
+@@ -186,31 +187,7 @@
+             .as_deref()
+             .map(|name| secrets.get(name))
+             .transpose()?;
+-        let http = if let Some(old) = previous.filter(|old| {
+-            old.config.connect_timeout_secs == config.connect_timeout_secs
+-                && old.config.upstream_ca_file == config.upstream_ca_file
+-        }) {
+-            old.http.clone()
+-        } else {
+-            let mut builder = reqwest::Client::builder()
+-                .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
+-                .redirect(reqwest::redirect::Policy::none())
+-                .no_proxy()
+-                .pool_idle_timeout(Duration::from_secs(90))
+-                .tcp_nodelay(true);
+-            if let Some(path) = &config.upstream_ca_file {
+-                let pem = std::fs::read(path)?;
+-                let certificates =
+-                    reqwest::Certificate::from_pem_bundle(&pem).map_err(Error::http)?;
+-                if certificates.is_empty() {
+-                    return Err(Error::Config("upstream CA bundle is empty".into()));
+-                }
+-                for certificate in certificates {
+-                    builder = builder.add_root_certificate(certificate);
+-                }
+-            }
+-            builder.build().map_err(Error::http)?
+-        };
++        let http = transport::ClientPool::prepare(&config, previous.map(|old| &old.http))?;
+         let origin_count = config
+             .routes
+             .iter()
+@@ -619,6 +596,7 @@
+         let url = route.urls[usize::from(stream)].clone();
+         let mut request = self
+             .http
++            .client(&url)
+             .post(url)
+             .header(header::CONTENT_LENGTH, output_len)
+             .header(header::CONTENT_TYPE, "application/json")
+@@ -642,7 +620,11 @@
+         )
+         .await
+         .map_err(|_| Error::Timeout("upstream headers"))?
+-        .map_err(Error::http)?;
++        .map_err(|error| {
++            let error = error.without_url();
++            tracing::debug!(error=?error, "upstream request transport failed");
++            Error::http(error)
++        })?;
+         drop(request_owner);
+         drop(request_budget);
+         life.ctx.state.advance(Phase::Headers)?;
+--- /dev/null
++++ b/src/gateway_runtime/src/engine/transport.rs
+@@ -0,0 +1,284 @@
++//! Optional, bounded worker-local HTTPS connection-pool sharding.
++//!
++//! Each reqwest Client owns an independent pool, not a clone of another Client.
++//! Shards increase connection count; they do not raise the shared request quotas
++//! or peer SETTINGS limits. HTTP keeps the original single-pool path.
++use crate::{Error, Result, config::Config};
++use std::{
++    sync::{
++        Arc,
++        atomic::{AtomicUsize, Ordering},
++    },
++    time::Duration,
++};
++
++#[derive(PartialEq, Eq)]
++struct Key {
++    connect_timeout_secs: u64,
++    ca_pem: Option<Vec<u8>>,
++    shards: usize,
++    max_connecting: usize,
++}
++
++pub(super) struct ClientPool {
++    key: Key,
++    clients: Vec<reqwest::Client>,
++    next: AtomicUsize,
++}
++
++impl ClientPool {
++    pub(super) fn prepare(config: &Config, previous: Option<&Arc<Self>>) -> Result<Arc<Self>> {
++        if !(1..=16).contains(&config.upstream_pool_shards) {
++            return Err(Error::Config("upstream_pool_shards must be 1..=16".into()));
++        }
++        if !(1..=256).contains(&config.upstream_max_connecting) {
++            return Err(Error::Config(
++                "upstream_max_connecting must be 1..=256".into(),
++            ));
++        }
++        // Read trust material at preparation, never in the request path. Comparing
++        // content (not just its filename) makes same-path CA rotation take effect.
++        let key = Key {
++            connect_timeout_secs: config.connect_timeout_secs,
++            ca_pem: config
++                .upstream_ca_file
++                .as_ref()
++                .map(std::fs::read)
++                .transpose()?,
++            shards: config.upstream_pool_shards,
++            max_connecting: config.upstream_max_connecting,
++        };
++        if let Some(old) = previous.filter(|old| old.key == key) {
++            return Ok(old.clone());
++        }
++        let certificates = if let Some(pem) = &key.ca_pem {
++            let certificates = reqwest::Certificate::from_pem_bundle(pem).map_err(Error::http)?;
++            if certificates.is_empty() {
++                return Err(Error::Config("upstream CA bundle is empty".into()));
++            }
++            certificates
++        } else {
++            Vec::new()
++        };
++        // Limit only establishment, not active requests/SSE streams. A single
++        // semaphore is shared by every independently built shard in this worker.
++        // connect_timeout bounds establishment after readiness; the gateway
++        // upstream-header deadline also bounds time waiting for a permit.
++        // Waiting requests already hold the bounded shared admission permits.
++        let limit = tower::limit::concurrency::GlobalConcurrencyLimitLayer::new(key.max_connecting);
++        let clients = (0..key.shards)
++            .map(|_| {
++                let mut builder = reqwest::Client::builder()
++                    .connect_timeout(Duration::from_secs(key.connect_timeout_secs))
++                    .redirect(reqwest::redirect::Policy::none())
++                    .no_proxy()
++                    .pool_idle_timeout(Duration::from_secs(90))
++                    .tcp_nodelay(true)
++                    .connector_layer(limit.clone());
++                for certificate in &certificates {
++                    builder = builder.add_root_certificate(certificate.clone());
++                }
++                // Preserve certificate/hostname verification, protocol negotiation,
++                // H2 flow control and dependency safety limits. No forced retries.
++                builder.build().map_err(Error::http)
++            })
++            .collect::<Result<Vec<_>>>()?;
++        Ok(Arc::new(Self {
++            key,
++            clients,
++            next: AtomicUsize::new(0),
++        }))
++    }
++
++    pub(super) fn client(&self, url: &reqwest::Url) -> &reqwest::Client {
++        // No new atomic on the default path; no lock, allocation or queued work.
++        let index = if self.clients.len() == 1 || url.scheme() != "https" {
++            0
++        } else {
++            self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len()
++        };
++        &self.clients[index]
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    static NEXT: AtomicUsize = AtomicUsize::new(0);
++
++    #[test]
++    fn sharding_is_bounded_opt_in_and_http_keeps_the_original_pool() {
++        let mut config = Config::default();
++        let default = ClientPool::prepare(&config, None).unwrap();
++        assert_eq!(default.clients.len(), 1);
++        config.upstream_pool_shards = 4;
++        let pool = ClientPool::prepare(&config, None).unwrap();
++        let https = reqwest::Url::parse("https://localhost/").unwrap();
++        let http = reqwest::Url::parse("http://localhost/").unwrap();
++        for index in 0..32 {
++            assert!(std::ptr::eq(pool.client(&https), &pool.clients[index % 4]));
++            assert!(std::ptr::eq(pool.client(&http), &pool.clients[0]));
++        }
++        for invalid in [0, 17, usize::MAX] {
++            config.upstream_pool_shards = invalid;
++            assert!(ClientPool::prepare(&config, None).is_err());
++        }
++    }
++
++    #[test]
++    fn compatible_reload_reuses_all_shards_but_transport_changes_replace_them() {
++        let mut config = Config {
++            upstream_pool_shards: 4,
++            ..Config::default()
++        };
++        let pool = ClientPool::prepare(&config, None).unwrap();
++        config.heartbeat_secs += 1;
++        assert!(Arc::ptr_eq(
++            &pool,
++            &ClientPool::prepare(&config, Some(&pool)).unwrap()
++        ));
++        config.connect_timeout_secs += 1;
++        let changed = ClientPool::prepare(&config, Some(&pool)).unwrap();
++        assert!(!Arc::ptr_eq(&pool, &changed));
++        config.upstream_pool_shards = 2;
++        let resized = ClientPool::prepare(&config, Some(&changed)).unwrap();
++        assert!(!Arc::ptr_eq(&changed, &resized));
++        assert_eq!(resized.clients.len(), 2);
++        config.upstream_max_connecting += 1;
++        assert!(!Arc::ptr_eq(
++            &resized,
++            &ClientPool::prepare(&config, Some(&resized)).unwrap()
++        ));
++        for invalid in [0, 257, usize::MAX] {
++            config.upstream_max_connecting = invalid;
++            assert!(ClientPool::prepare(&config, None).is_err());
++        }
++    }
++
++    #[tokio::test]
++    async fn connector_limit_is_shared_by_shards_and_cancellation_releases_permits() {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url =
++            reqwest::Url::parse(&format!("https://{}/", listener.local_addr().unwrap())).unwrap();
++        let config = Config {
++            upstream_pool_shards: 4,
++            upstream_max_connecting: 2,
++            ..Config::default()
++        };
++        let pool = ClientPool::prepare(&config, None).unwrap();
++        let mut jobs = tokio::task::JoinSet::new();
++        for _ in 0..4 {
++            let request = pool.client(&url).get(url.clone());
++            jobs.spawn(async move { request.send().await });
++        }
++        // Accept TCP but deliberately never complete TLS. Four shards must share
++        // two permits, instead of independently starting four handshakes.
++        let mut sockets = Vec::new();
++        for _ in 0..2 {
++            sockets.push(
++                tokio::time::timeout(Duration::from_secs(2), listener.accept())
++                    .await
++                    .unwrap()
++                    .unwrap(),
++            );
++        }
++        assert!(
++            tokio::time::timeout(Duration::from_millis(100), listener.accept())
++                .await
++                .is_err()
++        );
++        jobs.abort_all();
++        while jobs.join_next().await.is_some() {}
++        for _ in 0..2 {
++            let request = pool.client(&url).get(url.clone());
++            jobs.spawn(async move { request.send().await });
++        }
++        for _ in 0..2 {
++            sockets.push(
++                tokio::time::timeout(Duration::from_secs(2), listener.accept())
++                    .await
++                    .unwrap()
++                    .unwrap(),
++            );
++        }
++        jobs.abort_all();
++        while jobs.join_next().await.is_some() {}
++    }
++
++    #[tokio::test]
++    async fn connector_permit_is_not_held_for_an_active_response_body() {
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url =
++            reqwest::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
++        let config = Config {
++            upstream_max_connecting: 1,
++            ..Config::default()
++        };
++        let pool = ClientPool::prepare(&config, None).unwrap();
++        let server = tokio::spawn(async move {
++            let mut sockets = Vec::new();
++            for _ in 0..2 {
++                let (mut socket, _) = listener.accept().await.unwrap();
++                let mut buffer = [0u8; 4096];
++                let mut used = 0;
++                while !buffer[..used].ends_with(b"\r\n\r\n") {
++                    assert!(used < buffer.len());
++                    let read = socket.read(&mut buffer[used..]).await.unwrap();
++                    assert!(read > 0);
++                    used += read;
++                }
++                socket
++                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
++                    .await
++                    .unwrap();
++                sockets.push(socket);
++            }
++            sockets
++        });
++        let first = pool.client(&url).get(url.clone()).send().await.unwrap();
++        let second =
++            tokio::time::timeout(Duration::from_secs(2), pool.client(&url).get(url).send())
++                .await
++                .unwrap()
++                .unwrap();
++        assert_eq!(first.status(), 200);
++        assert_eq!(second.status(), 200);
++        let _sockets = server.await.unwrap();
++    }
++
++    #[test]
++    fn ca_changes_at_the_same_path_replace_transport_and_invalid_trust_fails_closed() {
++        let directory = std::env::temp_dir().join(format!(
++            "restai-ca-test-{}-{}",
++            std::process::id(),
++            NEXT.fetch_add(1, Ordering::Relaxed)
++        ));
++        std::fs::create_dir(&directory).unwrap();
++        let file = directory.join("ca.pem");
++        let pem = include_bytes!("../../tests/fixtures/https-ca.pem");
++        std::fs::write(&file, pem).unwrap();
++        let config = Config {
++            upstream_ca_file: Some(file.clone()),
++            ..Config::default()
++        };
++        let pool = ClientPool::prepare(&config, None).unwrap();
++        assert!(Arc::ptr_eq(
++            &pool,
++            &ClientPool::prepare(&config, Some(&pool)).unwrap()
++        ));
++        // A valid, changed PEM bundle must be reloaded even at the same filename.
++        let mut changed = pem.to_vec();
++        changed.extend_from_slice(b"\n");
++        std::fs::write(&file, changed).unwrap();
++        assert!(!Arc::ptr_eq(
++            &pool,
++            &ClientPool::prepare(&config, Some(&pool)).unwrap()
++        ));
++        std::fs::write(&file, b"not a certificate").unwrap();
++        assert!(ClientPool::prepare(&config, Some(&pool)).is_err());
++        std::fs::remove_file(&file).unwrap();
++        assert!(ClientPool::prepare(&config, Some(&pool)).is_err());
++        std::fs::remove_dir(&directory).unwrap();
++    }
++}
+--- a/src/gateway_runtime/src/engine/upstream.rs
++++ b/src/gateway_runtime/src/engine/upstream.rs
+@@ -1,12 +1,17 @@
+-//! Best-effort HTTP/1 tail recycling, with no queue and no foreground delay.
++//! Bounded HTTP/1 + HTTP/2 tail consumption, with no queue or foreground wait.
+ use super::limits::Resources;
+ use bytes::Bytes;
+ use futures_util::{Stream, StreamExt};
+-use std::{sync::Arc, time::Duration};
++use std::{
++    pin::Pin,
++    sync::Arc,
++    task::{Context, Poll},
++    time::Duration,
++};
+ 
+ pub(super) fn recycle(
+     resources: &Arc<Resources>,
+-    stream: impl Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send + 'static,
++    mut stream: impl Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Send + Unpin + 'static,
+     version: http::Version,
+     timeout_ms: u64,
+     max_bytes: usize,
+@@ -14,9 +19,28 @@
+     if resources.tasks.stop.is_cancelled() {
+         return;
+     }
+-    // H2 can reset an individual stream without sacrificing the shared connection.
+-    if version != http::Version::HTTP_11 {
++    if !matches!(version, http::Version::HTTP_11 | http::Version::HTTP_2) {
+         return;
++    }
++    let mut bytes = 0usize;
++    if version == http::Version::HTTP_2 {
++        // Protocol completion can precede HTTP END_STREAM. Dropping immediately
++        // causes avoidable CANCEL resets and leaves tiny tail frames unconsumed.
++        // Consume only already-ready tail frames; never wait in the foreground.
++        // Bound polls as well as bytes (zero-length frames must not spin forever).
++        let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
++        for _ in 0..8 {
++            match Pin::new(&mut stream).poll_next(&mut context) {
++                Poll::Ready(Some(Ok(chunk))) => {
++                    bytes = bytes.saturating_add(chunk.len());
++                    if bytes > max_bytes {
++                        return;
++                    }
++                }
++                Poll::Ready(None | Some(Err(_))) => return,
++                Poll::Pending => break,
++            }
++        }
+     }
+     let Ok(permit) = resources.drains.clone().try_acquire_owned() else {
+         return;
+@@ -30,8 +54,10 @@
+         _ = stop.cancelled() => {},
+         _ = tokio::time::timeout(Duration::from_millis(timeout_ms), async move {
+             futures_util::pin_mut!(stream);
+-            let mut bytes = 0usize;
++            let mut frames = 0usize;
+             while let Some(chunk) = stream.next().await {
++                frames += 1;
++                if frames > 1024 { return; }
+                 let Ok(chunk) = chunk else {
+                     return;
+                 };
+@@ -51,7 +77,7 @@
+     use super::*;
+     use crate::config::Config;
+     #[tokio::test]
+-    async fn drain_timeout_saturation_and_h2_skip_are_bounded() {
++    async fn drain_timeout_and_saturation_are_bounded_for_both_versions() {
+         let resources = crate::native::resources(&Config {
+             max_inflight: 1,
+             ..Config::default()
+@@ -78,11 +104,70 @@
+             &resources,
+             futures_util::stream::pending(),
+             http::Version::HTTP_2,
+-            1000,
++            20,
+             100,
+         );
++        assert_eq!(resources.drains.available_permits(), 0);
++        tokio::time::sleep(Duration::from_millis(60)).await;
+         assert_eq!(resources.drains.available_permits(), 1);
+     }
++    #[tokio::test]
++    async fn ready_h2_tail_finishes_without_a_background_task_even_at_capacity() {
++        let resources = crate::native::resources(&Config {
++            max_inflight: 1,
++            ..Config::default()
++        });
++        let _permit = resources.drains.clone().acquire_owned().await.unwrap();
++        let polled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++        let seen = polled.clone();
++        let stream = futures_util::stream::iter([Ok(Bytes::new())]).inspect(move |_| {
++            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        });
++        recycle(&resources, stream, http::Version::HTTP_2, 1000, 100);
++        assert_eq!(polled.load(std::sync::atomic::Ordering::SeqCst), 1);
++        assert_eq!(resources.tasks.status().upstream_drains, 0);
++    }
++
++    #[tokio::test]
++    async fn empty_h2_tail_has_a_foreground_poll_limit() {
++        let resources = crate::native::resources(&Config {
++            max_inflight: 1,
++            ..Config::default()
++        });
++        let _permit = resources.drains.clone().acquire_owned().await.unwrap();
++        let polled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++        let seen = polled.clone();
++        let stream = futures_util::stream::repeat_with(move || {
++            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++            Ok(Bytes::new())
++        });
++        recycle(&resources, stream, http::Version::HTTP_2, 1000, 100);
++        assert_eq!(polled.load(std::sync::atomic::Ordering::SeqCst), 8);
++    }
++
++    #[tokio::test]
++    async fn empty_tail_background_work_has_a_frame_bound() {
++        let resources = crate::native::resources(&Config {
++            max_inflight: 1,
++            ..Config::default()
++        });
++        let polled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++        let seen = polled.clone();
++        let stream = futures_util::stream::repeat_with(move || {
++            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++            Ok(Bytes::new())
++        });
++        recycle(&resources, stream, http::Version::HTTP_2, 1000, 100);
++        tokio::time::timeout(Duration::from_secs(2), async {
++            while resources.drains.available_permits() == 0 {
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .unwrap();
++        assert_eq!(polled.load(std::sync::atomic::Ordering::SeqCst), 8 + 1025);
++    }
++
+     #[tokio::test]
+     async fn oversized_tail_is_dropped_instead_of_read_forever() {
+         let resources = crate::native::resources(&Config {
+--- a/src/gateway_runtime/src/policy.rs
++++ b/src/gateway_runtime/src/policy.rs
+@@ -24,6 +24,8 @@
+     pub body_timeout_secs: u64,
+     pub connect_timeout_secs: u64,
+     pub upstream_ca_file: Option<std::path::PathBuf>,
++    pub upstream_pool_shards: usize,
++    pub upstream_max_connecting: usize,
+     pub upstream_header_timeout_secs: u64,
+     pub stream_idle_timeout_secs: u64,
+     pub max_stream_secs: u64,
+@@ -57,6 +59,8 @@
+             body_timeout_secs: c.body_timeout_secs,
+             connect_timeout_secs: c.connect_timeout_secs,
+             upstream_ca_file: c.upstream_ca_file,
++            upstream_pool_shards: c.upstream_pool_shards,
++            upstream_max_connecting: c.upstream_max_connecting,
+             upstream_header_timeout_secs: c.upstream_header_timeout_secs,
+             stream_idle_timeout_secs: c.stream_idle_timeout_secs,
+             max_stream_secs: c.max_stream_secs,
+@@ -85,6 +89,8 @@
+             body_timeout_secs: self.body_timeout_secs,
+             connect_timeout_secs: self.connect_timeout_secs,
+             upstream_ca_file: self.upstream_ca_file.clone(),
++            upstream_pool_shards: self.upstream_pool_shards,
++            upstream_max_connecting: self.upstream_max_connecting,
+             upstream_header_timeout_secs: self.upstream_header_timeout_secs,
+             stream_idle_timeout_secs: self.stream_idle_timeout_secs,
+             max_stream_secs: self.max_stream_secs,
+--- /dev/null
++++ b/src/gateway_runtime/tests/fixtures/https-ca.pem
+@@ -0,0 +1,11 @@
++-----BEGIN CERTIFICATE-----
++MIIBfjCCASWgAwIBAgIBATAKBggqhkjOPQQDAjAnMSUwIwYDVQQDExxyZXN0YWkg
++aXNvbGF0ZWQgYmVuY2htYXJrIENBMB4XDTI2MTAxNzA0NTAyN1oXDTI2MTAxOTA1
++NTAyN1owJzElMCMGA1UEAxMccmVzdGFpIGlzb2xhdGVkIGJlbmNobWFyayBDQTBZ
++MBMGByqGSM49AgEGCCqGSM49AwEHA0IABFyjzadUKKpuy5FDjeZWPAAUT3gp28kJ
++7GbCBoLvIKb9sZUWqtenyBAmYVm3GX2lzPA/Ecz+/iat3zBwrtWNGtWjQjBAMA4G
++A1UdDwEB/wQEAwIChDAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRe0NKSnNca
++RkhKtzEXUe0p0VykYTAKBggqhkjOPQQDAgNHADBEAiAEwPvcvo5inHilLhvG97D/
++icpxgh3wCVGvF9ajGcU/7QIgfIUMOizEUDrmz6XAa0l77dL4G3urKOyF4c99jSfA
++9YY=
++-----END CERTIFICATE-----

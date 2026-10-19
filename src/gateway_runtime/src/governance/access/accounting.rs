@@ -1,0 +1,1412 @@
+//! Local durable escrow root + bounded asynchronous settlement. No IO in request admission.
+//! The journal is exclusive to ONE process. It is not a distributed ledger.
+use super::{AccountConfig, AccountingConfig, Rejection};
+use crate::{Error, Result};
+use arc_swap::ArcSwapOption;
+use crossbeam_queue::ArrayQueue;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, Read, Write},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{
+            AtomicBool, AtomicU8, AtomicU64, AtomicUsize,
+            Ordering::{AcqRel, Acquire, Relaxed, Release},
+        },
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+pub const QUANTUM: u128 = 1_000_000;
+// Seal admission and count active/queued/persisting completions in one atomic word.
+// A stop flag checked separately cannot prevent an already-prechecked caller from
+// reserving after the writer has reclaimed TLS credits and closed the journal.
+const ADMISSION_CLOSED: usize = 1usize << (usize::BITS - 1);
+const PENDING_MASK: usize = !ADMISSION_CLOSED;
+static INSTANCE: AtomicU64 = AtomicU64::new(1);
+fn quanta(peta: u128) -> std::result::Result<u64, Rejection> {
+    u64::try_from(peta.div_ceil(QUANTUM)).map_err(|_| Rejection::Unavailable)
+}
+fn day_month() -> (u64, u64) {
+    let day = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 86400;
+    // Gregorian civil calendar, independent of local timezone. UTC budget periods.
+    let z = day as i64 + 719468;
+    let era = z / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    if m <= 2 {
+        y += 1;
+    }
+    (day, (y * 12 + m - 1) as u64)
+}
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct TokenCounts {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cached: Option<u64>,
+    pub created: Option<u64>,
+}
+impl TokenCounts {
+    pub(crate) fn from_record(r: &crate::billing::BillingRecord) -> Self {
+        Self {
+            input: r.input_tokens,
+            output: r.output_tokens,
+            cached: r.cached_input_tokens,
+            created: r.cache_creation_input_tokens,
+        }
+    }
+    pub(crate) fn total(self) -> Option<u64> {
+        self.input?.checked_add(self.output?)
+    }
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Unsent,
+    Final,
+    Unknown,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionRecord {
+    pub boot: [u8; 16],
+    pub sequence: u64,
+    pub grant_id: u64,
+    pub tenant_id: u64,
+    pub credential_id: u64,
+    pub account_id: u64,
+    pub model_index: u32,
+    pub price_version: u64,
+    pub reserved_quanta: u64,
+    pub reserved_tokens: u64,
+    /// Exact 10^-15 currency units. Serialized as decimal text by the writer.
+    #[serde(with = "optional_decimal")]
+    pub charge_peta: Option<u128>,
+    pub usage: TokenCounts,
+    pub outcome: Outcome,
+}
+mod optional_decimal {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(v: &Option<u128>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(n) => s.serialize_some(&n.to_string()),
+            None => s.serialize_none(),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u128>, D::Error> {
+        Option::<String>::deserialize(d)?
+            .map(|s| s.parse().map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+#[derive(Debug, Clone, Default)]
+pub struct AccountingStatus {
+    pub pending: usize,
+    pub closed: bool,
+    pub healthy: bool,
+    pub settled: u64,
+    pub unknown: u64,
+    pub boot: [u8; 16],
+}
+struct Grant {
+    id: u64,
+    index: usize,
+    account: u64,
+    day: u64,
+    month: u64,
+    money: AtomicU64,
+    tokens: AtomicU64,
+    token_limited: bool,
+    retired: AtomicBool,
+    active: AtomicUsize,
+}
+struct Account {
+    config: AccountConfig,
+    current: ArcSwapOption<Grant>,
+    needed: AtomicU64,
+    queued: AtomicBool,
+    blocked: AtomicU8,
+}
+struct Shared {
+    #[cfg(test)]
+    fail_flush: AtomicBool,
+    id: u64,
+    boot: [u8; 16],
+    sequence: AtomicU64,
+    config: AccountingConfig,
+    accounts: Vec<Account>,
+    refills: ArrayQueue<usize>,
+    queue: ArrayQueue<CompletionRecord>,
+    pending: AtomicUsize,
+    healthy: AtomicBool,
+    stop: AtomicBool,
+    closed: AtomicBool,
+    settled: AtomicU64,
+    unknown: AtomicU64,
+}
+/// Owner stops the writer; queued records are drained, never sent through tracing.
+pub(crate) struct Accounting {
+    shared: Arc<Shared>,
+    writer: thread::Thread,
+}
+impl Drop for Accounting {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+impl Accounting {
+    pub(crate) fn start(config: &AccountingConfig) -> Result<Arc<Self>> {
+        let mut boot = [0; 16];
+        SystemRandom::new()
+            .fill(&mut boot)
+            .map_err(|_| Error::Config("cannot generate accounting boot ID".into()))?;
+        let shared = Arc::new(Shared {
+            #[cfg(test)]
+            fail_flush: AtomicBool::new(false),
+            id: INSTANCE.fetch_add(1, Relaxed),
+            boot,
+            sequence: AtomicU64::new(1),
+            config: config.clone(),
+            accounts: config
+                .accounts
+                .iter()
+                .cloned()
+                .map(|config| Account {
+                    config,
+                    current: ArcSwapOption::empty(),
+                    needed: AtomicU64::new(0),
+                    queued: AtomicBool::new(false),
+                    blocked: AtomicU8::new(0),
+                })
+                .collect(),
+            refills: ArrayQueue::new(config.accounts.len()),
+            queue: ArrayQueue::new(config.max_pending),
+            pending: AtomicUsize::new(0),
+            healthy: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            settled: AtomicU64::new(0),
+            unknown: AtomicU64::new(0),
+        });
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = shared.clone();
+        let handle = thread::Builder::new()
+            .name("restai-accounting".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    writer(worker.clone(), tx)
+                }));
+                if result.is_err() {
+                    worker.healthy.store(false, Release);
+                }
+                worker.closed.store(true, Release);
+            })?;
+        let owner = Arc::new(Self {
+            shared,
+            writer: handle.thread().clone(),
+        });
+        drop(handle);
+        rx.recv()
+            .map_err(|_| Error::Config("accounting writer failed to start".into()))??;
+        Ok(owner)
+    }
+    pub(crate) fn stop(&self) {
+        // Linearize against slot admission before the writer may reclaim grants.
+        self.shared.pending.fetch_or(ADMISSION_CLOSED, AcqRel);
+        self.shared.stop.store(true, Release);
+        self.writer.unpark();
+    }
+    pub(crate) fn status(&self) -> AccountingStatus {
+        AccountingStatus {
+            closed: self.shared.closed.load(Acquire),
+            pending: self.shared.pending.load(Acquire) & PENDING_MASK,
+            healthy: self.shared.healthy.load(Acquire),
+            settled: self.shared.settled.load(Relaxed),
+            unknown: self.shared.unknown.load(Relaxed),
+            boot: self.shared.boot,
+        }
+    }
+    pub(crate) fn reserve(
+        self: &Arc<Self>,
+        index: usize,
+        money_peta: u128,
+        tokens: u64,
+    ) -> std::result::Result<Reservation, Rejection> {
+        let s = &self.shared;
+        if !s.healthy.load(Acquire) || s.stop.load(Acquire) {
+            return Err(Rejection::Unavailable);
+        }
+        let account = s.accounts.get(index).ok_or(Rejection::Forbidden)?;
+        let account_id = account.config.id;
+        let grant = match account.current.load_full() {
+            Some(grant) => grant,
+            None => {
+                LOCAL.with(|local| {
+                    local.borrow_mut().remove(&(s.id, account_id));
+                });
+                request_refill(s, index, quanta(money_peta)?.max(1));
+                return Err(blocked(account));
+            }
+        };
+        if grant.retired.load(Acquire) {
+            return Err(Rejection::GrantNotReady);
+        }
+        // UTC validity checked once at admission; never per SSE event.
+        let (day, month) = day_month();
+        if grant.day != day || grant.month != month {
+            request_refill(s, index, 1);
+            return Err(Rejection::GrantNotReady);
+        }
+        let money = quanta(money_peta)?;
+        let token_cost = if grant.token_limited { tokens } else { 0 };
+        reserve_completion_slot(s)?;
+        let result = LOCAL.with(|local| {
+            let mut table = local.borrow_mut();
+            let key = (s.id, account_id);
+            if table.get(&key).is_some_and(|c| c.grant.id != grant.id) {
+                table.remove(&key);
+            }
+            if !table.contains_key(&key) {
+                if table.len() >= 256
+                    && let Some(k) = table.keys().next().copied()
+                {
+                    table.remove(&k);
+                }
+                table.insert(
+                    key,
+                    LocalCredit {
+                        grant: grant.clone(),
+                        money: 0,
+                        tokens: 0,
+                        next_sequence: 0,
+                        sequence_end: 0,
+                    },
+                );
+            }
+            let local = table.get_mut(&key).expect("inserted local credit");
+            let block = u64::from(s.config.credit_block_requests);
+            if local.money < money {
+                let need = money - local.money;
+                let amount = take_block(&grant.money, need, money.saturating_mul(block))?;
+                local.money += amount;
+            }
+            if local.tokens < token_cost {
+                let need = token_cost - local.tokens;
+                let amount = take_block(&grant.tokens, need, token_cost.saturating_mul(block))
+                    .map_err(|_| Rejection::TokenQuota)?;
+                local.tokens += amount;
+            }
+            if local.next_sequence == local.sequence_end {
+                let start = s
+                    .sequence
+                    .fetch_update(Relaxed, Relaxed, |n| n.checked_add(1024))
+                    .map_err(|_| Rejection::Unavailable)?;
+                local.next_sequence = start;
+                local.sequence_end = start + 1024;
+            }
+            let sequence = local.next_sequence;
+            local.next_sequence += 1;
+            local.money -= money;
+            local.tokens -= token_cost;
+            Ok(sequence)
+        });
+        let sequence = match result {
+            Ok(sequence) => sequence,
+            Err(e) => {
+                s.pending.fetch_sub(1, Release);
+                request_refill(s, index, money.max(1));
+                return Err(if matches!(e, Rejection::GrantNotReady) {
+                    blocked(account)
+                } else {
+                    e
+                });
+            }
+        };
+        grant.active.fetch_add(1, Relaxed);
+        Ok(Reservation {
+            accounting: self.clone(),
+            grant,
+            record: Some(CompletionRecord {
+                boot: s.boot,
+                sequence,
+                grant_id: 0,
+                tenant_id: 0,
+                credential_id: 0,
+                account_id,
+                model_index: 0,
+                price_version: 0,
+                reserved_quanta: money,
+                reserved_tokens: token_cost,
+                charge_peta: None,
+                usage: TokenCounts::default(),
+                outcome: Outcome::Unsent,
+            }),
+        })
+    }
+}
+#[inline]
+fn reserve_completion_slot(s: &Shared) -> std::result::Result<(), Rejection> {
+    let mut pending = s.pending.load(Relaxed);
+    for _ in 0..16 {
+        if pending & ADMISSION_CLOSED != 0 || pending >= s.config.max_pending {
+            return Err(Rejection::Unavailable);
+        }
+        match s
+            .pending
+            .compare_exchange_weak(pending, pending + 1, Relaxed, Relaxed)
+        {
+            Ok(_) => return Ok(()),
+            Err(v) => pending = v,
+        }
+    }
+    Err(Rejection::Contended)
+}
+fn blocked(account: &Account) -> Rejection {
+    match account.blocked.load(Acquire) {
+        1 => Rejection::InsufficientBalance,
+        2 => Rejection::SpendBudget,
+        _ => Rejection::GrantNotReady,
+    }
+}
+fn request_refill(s: &Shared, index: usize, minimum: u64) {
+    let account = &s.accounts[index];
+    account.needed.fetch_max(minimum, Relaxed);
+    if !account.queued.swap(true, Relaxed) && s.refills.push(index).is_err() {
+        account.queued.store(false, Relaxed);
+    }
+}
+fn take_block(pool: &AtomicU64, minimum: u64, desired: u64) -> std::result::Result<u64, Rejection> {
+    if minimum == 0 {
+        return Ok(0);
+    }
+    let mut old = pool.load(Relaxed);
+    for _ in 0..16 {
+        if old < minimum {
+            return Err(Rejection::GrantNotReady);
+        }
+        let take = old.min(desired.max(minimum));
+        match pool.compare_exchange_weak(old, old - take, Relaxed, Relaxed) {
+            Ok(_) => return Ok(take),
+            Err(v) => old = v,
+        }
+    }
+    Err(Rejection::Contended)
+}
+struct LocalCredit {
+    grant: Arc<Grant>,
+    money: u64,
+    tokens: u64,
+    next_sequence: u64,
+    sequence_end: u64,
+}
+impl Drop for LocalCredit {
+    fn drop(&mut self) {
+        self.grant.money.fetch_add(self.money, Relaxed);
+        self.grant.tokens.fetch_add(self.tokens, Relaxed);
+    }
+}
+thread_local! {static LOCAL:RefCell<HashMap<(u64,u64),LocalCredit>>=RefCell::new(HashMap::new());}
+pub(crate) struct Reservation {
+    accounting: Arc<Accounting>,
+    grant: Arc<Grant>,
+    record: Option<CompletionRecord>,
+}
+impl Reservation {
+    pub(crate) fn record_mut(&mut self) -> &mut CompletionRecord {
+        self.record.as_mut().expect("live reservation")
+    }
+    pub(crate) fn dispatched(&mut self) {
+        self.record_mut().outcome = Outcome::Unknown;
+    }
+    pub(crate) fn final_usage(
+        &mut self,
+        usage: TokenCounts,
+        cost: u128,
+    ) -> std::result::Result<(), Rejection> {
+        let record = self.record_mut();
+        if quanta(cost)? > record.reserved_quanta
+            || usage
+                .total()
+                .is_none_or(|n| record.reserved_tokens != 0 && n > record.reserved_tokens)
+        {
+            return Err(Rejection::Unavailable);
+        }
+        record.outcome = Outcome::Final;
+        record.usage = usage;
+        record.charge_peta = Some(cost);
+        Ok(())
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(mut record) = self.record.take() {
+            record.grant_id = self.grant.id;
+            // pending includes active, queued and persisting records, so capacity is reserved.
+            if self.accounting.shared.queue.push(record).is_err() {
+                self.accounting.shared.healthy.store(false, Release);
+            }
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "event", deny_unknown_fields)]
+enum Event {
+    Account {
+        config: AccountConfig,
+    },
+    PriceBook {
+        boot: [u8; 16],
+        models: Vec<super::ModelConfig>,
+    },
+    Grant {
+        id: u64,
+        boot: [u8; 16],
+        account: u64,
+        day: u64,
+        month: u64,
+        money: u64,
+        tokens: u64,
+    },
+    Topup {
+        id: u64,
+        money: u64,
+    },
+    Return {
+        id: u64,
+        money: u64,
+        tokens: u64,
+    },
+    Batch {
+        id: u64,
+        records: Vec<CompletionRecord>,
+    },
+}
+struct RootGrant {
+    account: u64,
+    boot: [u8; 16],
+    day: u64,
+    month: u64,
+    money: u64,
+    tokens: u64,
+    returned: u64,
+    returned_tokens: u64,
+    spent: u64,
+    spent_tokens: u64,
+    unknown: u64,
+    unknown_tokens: u64,
+}
+struct Ledger {
+    buffer: Vec<u8>,
+    file: File,
+    lock: PathBuf,
+    accounts: HashMap<u64, AccountConfig>,
+    grants: HashMap<u64, RootGrant>,
+    next_grant: u64,
+    last_batch: u64,
+}
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock);
+    }
+}
+impl Ledger {
+    fn open(config: &AccountingConfig) -> Result<Self> {
+        let path = if config.journal.exists() {
+            config.journal.canonicalize()?
+        } else {
+            let parent = config
+                .journal
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            parent.canonicalize()?.join(
+                config
+                    .journal
+                    .file_name()
+                    .ok_or_else(|| Error::Config("journal must name a file".into()))?,
+            )
+        };
+        let lock = path.with_extension("accounting.lock");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut guard = options.open(&lock).map_err(|_| {
+            Error::Config(
+                "accounting journal locked; verify owner before removing stale lock".into(),
+            )
+        })?;
+        if let Err(e) = writeln!(guard, "{}", std::process::id()).and_then(|_| guard.sync_all()) {
+            let _ = std::fs::remove_file(&lock);
+            return Err(e.into());
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).append(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = match options.open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = std::fs::remove_file(&lock);
+                return Err(e.into());
+            }
+        };
+        let mut ledger = Self {
+            buffer: Vec::with_capacity(65536),
+            file,
+            lock,
+            accounts: HashMap::new(),
+            grants: HashMap::new(),
+            next_grant: 1,
+            last_batch: 0,
+        };
+        let mut reader = BufReader::new(ledger.file.try_clone()?);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = std::io::Read::take(reader.by_ref(), 4 * 1024 * 1024 + 1)
+                .read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            if n > 4 * 1024 * 1024 || line.last() != Some(&b'\n') {
+                return Err(Error::Config(
+                    "torn/oversized accounting journal; recovery required".into(),
+                ));
+            }
+            let event: Event = serde_json::from_slice(&line)?;
+            ledger.apply(&event)?;
+        }
+        for a in &config.accounts {
+            match ledger.accounts.get(&a.id) {
+                Some(old) if old != a => {
+                    return Err(Error::Config(
+                        "account policy/seed changed; explicit ledger migration required".into(),
+                    ));
+                }
+                Some(_) => {}
+                None => ledger.append(&Event::Account { config: a.clone() })?,
+            }
+        }
+        ledger.file.sync_all()?;
+        #[cfg(unix)]
+        {
+            let parent = config
+                .journal
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(ledger)
+    }
+    fn append(&mut self, e: &Event) -> Result<()> {
+        self.buffer.clear();
+        serde_json::to_writer(&mut self.buffer, e)?;
+        self.buffer.push(b'\n');
+        if self.buffer.len() > 4 * 1024 * 1024 {
+            return Err(Error::Limit("journal event bytes"));
+        }
+        self.file.write_all(&self.buffer)?;
+        self.apply(e)
+    }
+    fn apply(&mut self, e: &Event) -> Result<()> {
+        let invalid = || Error::Config("invalid accounting journal invariant".into());
+        match e {
+            Event::PriceBook { .. } => {}
+            Event::Account { config } => {
+                if self.accounts.insert(config.id, config.clone()).is_some() {
+                    return Err(invalid());
+                }
+            }
+            Event::Grant {
+                id,
+                boot,
+                account,
+                day,
+                month,
+                money,
+                tokens,
+            } => {
+                if self.grants.contains_key(id)
+                    || !self.accounts.contains_key(account)
+                    || *money == 0
+                {
+                    return Err(invalid());
+                }
+                let (available, available_tokens, _) = self.available(*account, *day, *month)?;
+                if *money > available || *tokens > available_tokens {
+                    return Err(invalid());
+                }
+                self.next_grant = self.next_grant.max(id.checked_add(1).ok_or_else(invalid)?);
+                self.grants.insert(
+                    *id,
+                    RootGrant {
+                        account: *account,
+                        boot: *boot,
+                        day: *day,
+                        month: *month,
+                        money: *money,
+                        tokens: *tokens,
+                        returned: 0,
+                        returned_tokens: 0,
+                        spent: 0,
+                        spent_tokens: 0,
+                        unknown: 0,
+                        unknown_tokens: 0,
+                    },
+                );
+            }
+            Event::Topup { id, money } => {
+                let g = self.grants.get(id).ok_or_else(invalid)?;
+                let (available, _, _) = self.available(g.account, g.day, g.month)?;
+                if *money == 0 || *money > available {
+                    return Err(invalid());
+                }
+                let g = self.grants.get_mut(id).expect("validated grant");
+                g.money = g.money.checked_add(*money).ok_or_else(invalid)?;
+            }
+            Event::Return { id, money, tokens } => {
+                let g = self.grants.get_mut(id).ok_or_else(invalid)?;
+                g.returned = g.returned.checked_add(*money).ok_or_else(invalid)?;
+                g.returned_tokens = g.returned_tokens.checked_add(*tokens).ok_or_else(invalid)?;
+                if g.returned.saturating_add(g.spent).saturating_add(g.unknown) > g.money
+                    || g.returned_tokens
+                        .saturating_add(g.spent_tokens)
+                        .saturating_add(g.unknown_tokens)
+                        > g.tokens
+                {
+                    return Err(invalid());
+                }
+            }
+            Event::Batch { id, records } => {
+                if *id <= self.last_batch {
+                    return Ok(());
+                }
+                if *id != self.last_batch + 1 {
+                    return Err(invalid());
+                }
+                for r in records {
+                    let g = self.grants.get_mut(&r.grant_id).ok_or_else(invalid)?;
+                    if g.boot != r.boot || g.account != r.account_id {
+                        return Err(invalid());
+                    }
+                    match r.outcome {
+                        Outcome::Unsent => {}
+                        Outcome::Unknown => {
+                            g.unknown = g
+                                .unknown
+                                .checked_add(r.reserved_quanta)
+                                .ok_or_else(invalid)?;
+                            g.unknown_tokens = g
+                                .unknown_tokens
+                                .checked_add(r.reserved_tokens)
+                                .ok_or_else(invalid)?;
+                        }
+                        Outcome::Final => {
+                            let c = quanta(r.charge_peta.ok_or_else(invalid)?)
+                                .map_err(|_| invalid())?;
+                            if c > r.reserved_quanta {
+                                return Err(invalid());
+                            }
+                            g.spent = g.spent.checked_add(c).ok_or_else(invalid)?;
+                            if g.tokens > 0 {
+                                g.spent_tokens = g
+                                    .spent_tokens
+                                    .checked_add(r.usage.total().ok_or_else(invalid)?)
+                                    .ok_or_else(invalid)?;
+                            }
+                        }
+                    }
+                    if g.returned.saturating_add(g.spent).saturating_add(g.unknown) > g.money
+                        || g.returned_tokens
+                            .saturating_add(g.spent_tokens)
+                            .saturating_add(g.unknown_tokens)
+                            > g.tokens
+                    {
+                        return Err(invalid());
+                    }
+                }
+                self.last_batch = *id;
+            }
+        }
+        Ok(())
+    }
+    fn available(&self, id: u64, day: u64, month: u64) -> Result<(u64, u64, u64)> {
+        let a = self
+            .accounts
+            .get(&id)
+            .ok_or_else(|| Error::Config("unknown ledger account".into()))?;
+        let mut total = 0u64;
+        let mut daily = 0u64;
+        let mut monthly = 0u64;
+        let mut dt = 0u64;
+        let mut mt = 0u64;
+        let mut exposure = 0u64;
+        for g in self.grants.values().filter(|g| g.account == id) {
+            let frozen = g.money - g.returned;
+            total = total
+                .checked_add(frozen)
+                .ok_or(Error::Limit("ledger overflow"))?;
+            exposure = exposure
+                .checked_add(frozen - g.spent)
+                .ok_or(Error::Limit("ledger overflow"))?;
+            if g.day == day {
+                daily = daily
+                    .checked_add(frozen)
+                    .ok_or(Error::Limit("ledger overflow"))?;
+                dt = dt
+                    .checked_add(g.tokens - g.returned_tokens)
+                    .ok_or(Error::Limit("ledger overflow"))?;
+            }
+            if g.month == month {
+                monthly = monthly
+                    .checked_add(frozen)
+                    .ok_or(Error::Limit("ledger overflow"))?;
+                mt = mt
+                    .checked_add(g.tokens - g.returned_tokens)
+                    .ok_or(Error::Limit("ledger overflow"))?;
+            }
+        }
+        let money = a
+            .initial_quanta
+            .saturating_sub(total)
+            .min(
+                a.daily_spend_quanta
+                    .map_or(u64::MAX, |c| c.saturating_sub(daily)),
+            )
+            .min(
+                a.monthly_spend_quanta
+                    .map_or(u64::MAX, |c| c.saturating_sub(monthly)),
+            )
+            .min(a.grant_quanta.saturating_sub(exposure));
+        let tokens = a
+            .daily_tokens
+            .map_or(u64::MAX, |c| c.saturating_sub(dt))
+            .min(a.monthly_tokens.map_or(u64::MAX, |c| c.saturating_sub(mt)));
+        Ok((money, tokens, exposure))
+    }
+    fn update_blocked(&self, s: &Shared, index: usize, day: u64, month: u64) {
+        let account = &s.accounts[index];
+        let mut spent = 0u64;
+        let mut daily = 0u64;
+        let mut monthly = 0u64;
+        for g in self
+            .grants
+            .values()
+            .filter(|g| g.account == account.config.id)
+        {
+            spent = spent.saturating_add(g.spent);
+            if g.day == day {
+                daily = daily.saturating_add(g.spent);
+            }
+            if g.month == month {
+                monthly = monthly.saturating_add(g.spent);
+            }
+        }
+        let need = account.needed.load(Relaxed).max(1);
+        let c = &account.config;
+        let state = if c.initial_quanta.saturating_sub(spent) < need {
+            1
+        } else if c
+            .daily_spend_quanta
+            .is_some_and(|n| n.saturating_sub(daily) < need)
+            || c.monthly_spend_quanta
+                .is_some_and(|n| n.saturating_sub(monthly) < need)
+        {
+            2
+        } else {
+            0
+        };
+        account.blocked.store(state, Release);
+    }
+    fn allocate(&mut self, s: &Shared, index: usize) -> Result<Option<Arc<Grant>>> {
+        let a = &s.accounts[index].config;
+        let (day, month) = day_month();
+        let (money, tokens, _) = self.available(a.id, day, month)?;
+        if money == 0 || tokens == 0 {
+            return Ok(None);
+        }
+        let token_limited = a.daily_tokens.is_some() || a.monthly_tokens.is_some();
+        let tokens = if token_limited { tokens } else { 0 };
+        let id = self.next_grant;
+        self.append(&Event::Grant {
+            id,
+            boot: s.boot,
+            account: a.id,
+            day,
+            month,
+            money,
+            tokens,
+        })?;
+        self.file.sync_all()?;
+        Ok(Some(Arc::new(Grant {
+            id,
+            index,
+            account: a.id,
+            day,
+            month,
+            money: AtomicU64::new(money),
+            tokens: AtomicU64::new(tokens),
+            token_limited,
+            retired: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+        })))
+    }
+}
+fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
+    let mut ledger = match Ledger::open(&s.config) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    if let Err(e) = ledger
+        .append(&Event::PriceBook {
+            boot: s.boot,
+            models: s.config.models.clone(),
+        })
+        .and_then(|_| ledger.file.sync_all().map_err(Error::from))
+    {
+        let _ = ready.send(Err(e));
+        return;
+    }
+    let mut grants = HashMap::<u64, Arc<Grant>>::new();
+    for i in 0..s.accounts.len() {
+        if !s.config.prewarm_accounts.contains(&s.accounts[i].config.id) {
+            continue;
+        }
+        match ledger.allocate(&s, i) {
+            Ok(Some(g)) => {
+                grants.insert(g.id, g.clone());
+                s.accounts[i].current.store(Some(g));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                return;
+            }
+        }
+    }
+    s.healthy.store(true, Release);
+    if ready.send(Ok(())).is_err() {
+        return;
+    }
+    let mut batch = Vec::with_capacity(s.config.batch_records);
+    loop {
+        batch.clear();
+        while batch.len() < s.config.batch_records {
+            match s.queue.pop() {
+                Some(r) => batch.push(r),
+                None => break,
+            }
+        }
+        let result = (|| -> Result<()> {
+            if !batch.is_empty() {
+                #[cfg(test)]
+                if s.fail_flush.swap(false, Relaxed) {
+                    return Err(Error::Config("injected writer failure".into()));
+                }
+                let event = Event::Batch {
+                    id: ledger
+                        .last_batch
+                        .checked_add(1)
+                        .ok_or(Error::Limit("ledger batch sequence exhausted"))?,
+                    records: std::mem::take(&mut batch),
+                };
+                ledger.append(&event)?;
+                ledger.file.sync_all()?;
+                if let Event::Batch { records, .. } = event {
+                    for r in &records {
+                        if let Some(g) = grants.get(&r.grant_id) {
+                            let (money, tokens) = match r.outcome {
+                                Outcome::Unsent => (r.reserved_quanta, r.reserved_tokens),
+                                Outcome::Unknown => {
+                                    s.unknown.fetch_add(1, Relaxed);
+                                    (0, 0)
+                                }
+                                Outcome::Final => {
+                                    s.settled.fetch_add(1, Relaxed);
+                                    (
+                                        r.reserved_quanta
+                                            - quanta(r.charge_peta.expect("validated"))
+                                                .map_err(|_| Error::Busy)?,
+                                        if g.token_limited {
+                                            r.reserved_tokens - r.usage.total().expect("validated")
+                                        } else {
+                                            0
+                                        },
+                                    )
+                                }
+                            };
+                            g.money.fetch_add(money, Relaxed);
+                            g.tokens.fetch_add(tokens, Relaxed);
+                            g.active.fetch_sub(1, Release);
+                        }
+                        s.pending.fetch_sub(1, Release);
+                    }
+                    batch = records;
+                }
+            }
+            let stopping = s.stop.load(Acquire);
+            let (day, month) = day_month();
+            for g in grants.values() {
+                if !g.retired.load(Acquire) && (stopping || g.day != day || g.month != month) {
+                    g.retired.store(true, Release);
+                    s.accounts[g.index].current.store(None);
+                }
+            }
+            if !stopping {
+                for _ in 0..s.config.batch_records {
+                    let Some(index) = s.refills.pop() else { break };
+                    let account = &s.accounts[index];
+                    account.queued.store(false, Relaxed);
+                    ledger.update_blocked(&s, index, day, month);
+                    if let Some(g) = account.current.load_full() {
+                        let need = account.needed.load(Relaxed);
+                        let pool = g.money.load(Relaxed);
+                        if need > pool {
+                            let (available, _, _) = ledger.available(g.account, day, month)?;
+                            if available >= need - pool {
+                                ledger.append(&Event::Topup {
+                                    id: g.id,
+                                    money: available,
+                                })?;
+                                ledger.file.sync_all()?;
+                                g.money.fetch_add(available, Release);
+                                account.needed.store(0, Relaxed);
+                                account.blocked.store(0, Release);
+                            }
+                        }
+                    } else if grants
+                        .values()
+                        .filter(|g| g.account == account.config.id)
+                        .count()
+                        < 8
+                        && let Some(g) = ledger.allocate(&s, index)?
+                    {
+                        grants.insert(g.id, g.clone());
+                        account.current.store(Some(g));
+                        account.needed.store(0, Relaxed);
+                    }
+                }
+            }
+            // Only known free credits are returned. Old-boot grants are NEVER reclaimed here.
+            for g in grants.values() {
+                if g.retired.load(Acquire) {
+                    let money = g.money.swap(0, Relaxed);
+                    let tokens = g.tokens.swap(0, Relaxed);
+                    if money > 0 || tokens > 0 {
+                        ledger.append(&Event::Return {
+                            id: g.id,
+                            money,
+                            tokens,
+                        })?;
+                        ledger.file.sync_all()?;
+                    }
+                }
+            }
+            grants.retain(|id, g| {
+                !(g.retired.load(Acquire)
+                    && g.active.load(Acquire) == 0
+                    && Arc::strong_count(g) == 1
+                    && ledger.grants.get(id).is_some_and(|r| {
+                        r.money - r.returned - r.spent == r.unknown
+                            && r.tokens - r.returned_tokens - r.spent_tokens == r.unknown_tokens
+                    }))
+            });
+            Ok(())
+        })();
+        if result.is_err() {
+            s.healthy.store(false, Release);
+            return;
+        }
+        if s.stop.load(Acquire) && s.pending.load(Acquire) & PENDING_MASK == 0 {
+            // Admission is sealed and every admitted slot has a durable completion.
+            // Unused TLS slices may still exist: reclaim from ledger evidence, not stale RAM.
+            for g in grants.values() {
+                if let Some(root) = ledger.grants.get(&g.id) {
+                    let money = root.money - root.returned - root.spent - root.unknown;
+                    let tokens = root.tokens
+                        - root.returned_tokens
+                        - root.spent_tokens
+                        - root.unknown_tokens;
+                    if (money > 0 || tokens > 0)
+                        && ledger
+                            .append(&Event::Return {
+                                id: g.id,
+                                money,
+                                tokens,
+                            })
+                            .is_err()
+                    {
+                        s.healthy.store(false, Release);
+                        return;
+                    }
+                }
+            }
+            if ledger.file.sync_all().is_err() {
+                s.healthy.store(false, Release);
+            }
+            return;
+        }
+        if s.queue.is_empty() {
+            thread::park_timeout(Duration::from_millis(s.config.flush_interval_ms));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    static TEMP: AtomicU64 = AtomicU64::new(0);
+    fn config() -> AccountingConfig {
+        AccountingConfig {
+            prewarm_accounts: vec![1],
+            journal: std::env::temp_dir().join(format!(
+                "restai-ledger-unit-{}-{}.jsonl",
+                std::process::id(),
+                TEMP.fetch_add(1, Relaxed)
+            )),
+            accounts: vec![AccountConfig {
+                id: 1,
+                currency: "USD".into(),
+                initial_quanta: 1000,
+                grant_quanta: 100,
+                daily_spend_quanta: None,
+                monthly_spend_quanta: None,
+                daily_tokens: None,
+                monthly_tokens: None,
+            }],
+            models: vec![],
+            max_pending: 8,
+            batch_records: 8,
+            flush_interval_ms: 1,
+            credit_block_requests: 1,
+        }
+    }
+    fn wait(mut f: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !f() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    #[test]
+    fn precision_and_conservative_rounding() {
+        for n in 0..10000u128 {
+            let q = quanta(n * 1234567).unwrap();
+            assert!(u128::from(q) * QUANTUM >= n * 1234567);
+            assert!(u128::from(q) * QUANTUM - n * 1234567 < QUANTUM);
+        }
+    }
+    #[test]
+    fn memory_record_is_bounded() {
+        assert!(std::mem::size_of::<CompletionRecord>() <= 256);
+    }
+    #[test]
+    fn exclusive_journal_and_unknown_hold_survive_new_boot() {
+        let c = config();
+        let a = Accounting::start(&c).unwrap();
+        assert!(Accounting::start(&c).is_err());
+        let boot = a.status().boot;
+        let mut r = a.reserve(0, 90 * QUANTUM, 10).unwrap();
+        r.dispatched();
+        drop(r);
+        wait(|| a.status().pending == 0);
+        assert_eq!(a.status().unknown, 1);
+        drop(a);
+        wait(|| !c.journal.with_extension("accounting.lock").exists());
+        let b = Accounting::start(&c).unwrap();
+        assert_ne!(b.status().boot, boot);
+        assert!(b.reserve(0, 11 * QUANTUM, 1).is_err());
+        assert!(b.reserve(0, 10 * QUANTUM, 1).is_ok());
+        drop(b);
+    }
+    #[test]
+    fn unsent_refund_and_persisted_final_charge() {
+        let c = config();
+        let a = Accounting::start(&c).unwrap();
+        drop(a.reserve(0, 100 * QUANTUM, 1).unwrap());
+        wait(|| a.status().pending == 0);
+        let mut r = a.reserve(0, 100 * QUANTUM, 1).unwrap();
+        r.dispatched();
+        r.final_usage(
+            TokenCounts {
+                input: Some(1),
+                output: Some(0),
+                ..Default::default()
+            },
+            7 * QUANTUM,
+        )
+        .unwrap();
+        drop(r);
+        wait(|| a.status().pending == 0);
+        let text = std::fs::read_to_string(&c.journal).unwrap();
+        assert!(text.contains("\"charge_peta\":\"7000000\""));
+        assert_eq!(a.status().settled, 1);
+    }
+    #[test]
+    fn stopping_seals_slots_for_already_prechecked_admissions() {
+        let c = config();
+        let a = Accounting::start(&c).unwrap();
+        let reservation = a.reserve(0, 100 * QUANTUM, 1).unwrap();
+        // Simulate a second caller passing the early check and loading the old
+        // slot count, then pausing while shutdown seals the same atomic word.
+        assert!(a.shared.healthy.load(Acquire));
+        assert!(!a.shared.stop.load(Acquire));
+        let stale_pending = a.shared.pending.load(Relaxed);
+        a.stop();
+        a.stop(); // Sealing is idempotent and does not change the pending count.
+        assert!(
+            a.shared
+                .pending
+                .compare_exchange(stale_pending, stale_pending + 1, Relaxed, Relaxed)
+                .is_err()
+        );
+        assert!(matches!(
+            reserve_completion_slot(&a.shared),
+            Err(Rejection::Unavailable)
+        ));
+        assert_eq!(a.status().pending, 1);
+        assert!(!a.status().closed);
+        drop(reservation);
+        wait(|| a.status().closed);
+        assert_eq!(a.status().pending, 0);
+        assert!(a.status().healthy);
+        assert!(matches!(
+            reserve_completion_slot(&a.shared),
+            Err(Rejection::Unavailable)
+        ));
+        // A graceful restart may reuse returned funds, but the old TLS cache
+        // must never be able to reserve those same funds again.
+        let b = Accounting::start(&c).unwrap();
+        assert!(b.reserve(0, 100 * QUANTUM, 1).is_ok());
+        assert!(matches!(
+            a.reserve(0, QUANTUM, 1),
+            Err(Rejection::Unavailable)
+        ));
+    }
+    #[test]
+    fn concurrent_stop_drains_all_admitted_slots() {
+        let c = config();
+        let a = Accounting::start(&c).unwrap();
+        let first = a.reserve(0, QUANTUM, 1).unwrap();
+        let barrier = std::sync::Barrier::new(9);
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                let a = &a;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..128 {
+                        if let Ok(r) = a.reserve(0, QUANTUM, 1) {
+                            drop(r);
+                        }
+                    }
+                });
+            }
+            barrier.wait();
+            a.stop();
+        });
+        // Hold one admitted slot across stop, so writer shutdown cannot race
+        // ahead of this assertion even if no other thread wins admission.
+        assert!(a.status().pending >= 1);
+        assert!(!a.status().closed);
+        drop(first);
+        wait(|| a.status().closed);
+        assert_eq!(a.status().pending, 0);
+        assert!(a.status().healthy);
+    }
+    #[test]
+    fn torn_journal_fails_closed() {
+        let c = config();
+        std::fs::write(&c.journal, b"{\"event\":").unwrap();
+        assert!(Accounting::start(&c).is_err());
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    static TEMP: AtomicU64 = AtomicU64::new(0);
+    fn config() -> AccountingConfig {
+        AccountingConfig {
+            prewarm_accounts: vec![1],
+            journal: std::env::temp_dir().join(format!(
+                "restai-recovery-{}-{}.jsonl",
+                std::process::id(),
+                TEMP.fetch_add(1, Relaxed)
+            )),
+            accounts: vec![AccountConfig {
+                id: 1,
+                currency: "USD".into(),
+                initial_quanta: 1000,
+                grant_quanta: 100,
+                daily_spend_quanta: None,
+                monthly_spend_quanta: None,
+                daily_tokens: None,
+                monthly_tokens: None,
+            }],
+            models: vec![],
+            max_pending: 128,
+            batch_records: 128,
+            flush_interval_ms: 1,
+            credit_block_requests: 1,
+        }
+    }
+    fn wait(mut f: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !f() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    #[test]
+    fn spent_grants_refill_without_reusing_or_rotating_identity() {
+        let c = config();
+        let a = Accounting::start(&c).unwrap();
+        for _ in 0..30 {
+            let mut reservation = None;
+            wait(|| match a.reserve(0, 10 * QUANTUM, 1) {
+                Ok(r) => {
+                    reservation = Some(r);
+                    true
+                }
+                Err(Rejection::GrantNotReady) => false,
+                Err(e) => panic!("{e:?}"),
+            });
+            let mut r = reservation.unwrap();
+            r.dispatched();
+            r.final_usage(
+                TokenCounts {
+                    input: Some(1),
+                    output: Some(0),
+                    ..Default::default()
+                },
+                10 * QUANTUM,
+            )
+            .unwrap();
+            drop(r);
+            wait(|| a.status().pending == 0);
+        }
+        let log = std::fs::read_to_string(&c.journal).unwrap();
+        assert_eq!(log.matches("\"event\":\"Grant\"").count(), 1);
+        assert!(log.matches("\"event\":\"Topup\"").count() >= 2);
+        assert_eq!(a.status().settled, 30);
+    }
+    #[test]
+    fn multiple_threads_cannot_duplicate_account_grants() {
+        let c = config();
+        let a = Accounting::start(&c).unwrap();
+        let successes = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..32 {
+                let a = &a;
+                let successes = &successes;
+                scope.spawn(move || {
+                    if let Ok(mut r) = a.reserve(0, 10 * QUANTUM, 1) {
+                        r.dispatched();
+                        successes.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+        });
+        wait(|| a.status().pending == 0);
+        assert!(successes.load(Relaxed) <= 10);
+        assert_eq!(a.status().unknown, successes.load(Relaxed) as u64);
+    }
+    #[test]
+    fn writer_failure_stops_paid_admission_and_preserves_exposure() {
+        let c = config();
+        let a = Accounting::start(&c).unwrap();
+        let mut r = a.reserve(0, 10 * QUANTUM, 1).unwrap();
+        r.dispatched();
+        a.shared.fail_flush.store(true, Relaxed);
+        drop(r);
+        wait(|| !a.status().healthy);
+        assert!(matches!(
+            a.reserve(0, QUANTUM, 1),
+            Err(Rejection::Unavailable)
+        ));
+        assert_eq!(a.status().pending, 1);
+    }
+    #[test]
+    fn unknown_money_is_not_released_by_period_rollover() {
+        let c = config();
+        let mut l = Ledger::open(&c).unwrap();
+        l.append(&Event::Grant {
+            id: 1,
+            boot: [1; 16],
+            account: 1,
+            day: 0,
+            month: 0,
+            money: 100,
+            tokens: 0,
+        })
+        .unwrap();
+        assert_eq!(l.available(1, 1, 1).unwrap().0, 0);
+    }
+    #[test]
+    #[ignore = "subprocess helper, invoked only by parent crash-recovery test"]
+    fn crash_writer_child() {
+        let path =
+            std::env::var_os("RESTAI_TEST_CRASH_JOURNAL").expect("parent must supply test journal");
+        let mut c = config();
+        c.journal = path.into();
+        let a = Accounting::start(&c).unwrap();
+        let mut r = a.reserve(0, 90 * QUANTUM, 1).unwrap();
+        r.dispatched();
+        std::mem::forget(r);
+        std::mem::forget(a);
+        std::process::exit(0);
+    }
+    #[test]
+    fn process_exit_with_unreported_usage_quarantines_old_boot_grant() {
+        let c = config();
+        let module = module_path!()
+            .split_once("::")
+            .expect("crate-qualified module")
+            .1;
+        let test = format!("{module}::crash_writer_child");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test.as_str(), "--ignored", "--nocapture"])
+            .env("RESTAI_TEST_CRASH_JOURNAL", &c.journal)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let lock = c.journal.with_extension("accounting.lock");
+        assert_eq!(
+            std::fs::read_to_string(&lock).unwrap().trim(),
+            pid.to_string()
+        );
+        // Only this parent test removes the stale lock after joining its known child.
+        std::fs::remove_file(lock).unwrap();
+        let a = Accounting::start(&c).unwrap();
+        assert!(matches!(
+            a.reserve(0, QUANTUM, 1),
+            Err(Rejection::GrantNotReady)
+        ));
+    }
+}

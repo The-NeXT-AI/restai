@@ -1,0 +1,96 @@
+{
+  "clippy-final-all.log": {
+    "sha256": "731b00224ee49ea1a5246414a545b4d4b3e26b836e6fb7bb85977a54ab7d6ad2",
+    "test_binaries": 0,
+    "passed_tests": 0,
+    "tail": [
+      "    Checking restai-gateway-runtime v0.1.0 (/Users/jinhuilee/products/restai/src/gateway_runtime)",
+      "    Checking restai-embed v0.1.0 (/Users/jinhuilee/products/restai/src/embed)",
+      "    Checking restai v0.1.0 (/Users/jinhuilee/products/restai/src/core)",
+      "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.40s"
+    ]
+  },
+  "clippy-final-minimal.log": {
+    "sha256": "4cecde785454384f4bd9ef54149086d2edce15f72481c04927871923ede94cc8",
+    "test_binaries": 0,
+    "passed_tests": 0,
+    "tail": [
+      "    Checking restai-gateway-runtime v0.1.0 (/Users/jinhuilee/products/restai/src/gateway_runtime)",
+      "    Checking restai-embed v0.1.0 (/Users/jinhuilee/products/restai/src/embed)",
+      "    Checking restai v0.1.0 (/Users/jinhuilee/products/restai/src/core)",
+      "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.91s"
+    ]
+  },
+  "tests-final-all.log": {
+    "sha256": "4a926413e46a93be80eec2123b9638c0b5e67c93a71437b76f4dc593fb50949a",
+    "test_binaries": 30,
+    "passed_tests": 276,
+    "tail": [
+      "test repeat_usage_is_a_snapshot_not_an_increment_and_large_counters_are_strings ... ok",
+      "test unknown_usage_does_not_become_fabricated_zero_or_cost ... ok",
+      "",
+      "test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s",
+      ""
+    ]
+  },
+  "tests-final-minimal.log": {
+    "sha256": "595eba7e9bc3f6319d3f2723bf9ede906802eed71e13cbb801469a77b01f0e5f",
+    "test_binaries": 25,
+    "passed_tests": 102,
+    "tail": [
+      "",
+      "running 0 tests",
+      "",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      ""
+    ]
+  },
+  "tests-final-release-kernel.log": {
+    "sha256": "092bdc58d7c9afe39295a693eb9c8048e212733ba59eaf5d3c5426f2734f3a1c",
+    "test_binaries": 2,
+    "passed_tests": 45,
+    "tail": [
+      "test fused_parallel_tool_and_escaped_text_paths_are_equivalent ... ok",
+      "test streaming_conversion_matrix ... ok",
+      "",
+      "test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      ""
+    ]
+  },
+  "tests-final-release-modules.log": {
+    "sha256": "e5be6b22695c950fc2c0b618006cbbba7db06f56163b7c2e58cc48f567c75961",
+    "test_binaries": 1,
+    "passed_tests": 10,
+    "tail": [
+      "test native::single_module_gateway_preserves_json_and_sse_wire_and_uses_prepared_urls ... ok",
+      "test third_party_module_and_default_transport_work_without_builtins ... ok",
+      "",
+      "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+      ""
+    ]
+  },
+  "python": {
+    "tests": 37,
+    "result": "passed"
+  },
+  "go": {
+    "tests": 2,
+    "result": "passed"
+  },
+  "shared_boundary": {
+    "result": "passed"
+  },
+  "patch_replay": {
+    "result": "byte-exact"
+  },
+  "date": "2026-10-17T14:58:17.654496+08:00",
+  "patch_reverse_replay": {
+    "result": "byte-exact baseline"
+  },
+  "final_frozen_source_unchanged": {
+    "result": "pass"
+  },
+  "cargo_fmt_check": {
+    "result": "pass"
+  }
+}

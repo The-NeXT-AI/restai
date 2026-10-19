@@ -1,0 +1,610 @@
+use super::super::stream_support::{Output, protocol, string};
+use super::super::{Delta, StopReason, StreamDecoder, StreamEncoder, Usage};
+use crate::json::Ref;
+use crate::{Error, Result, sse::Event};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy)]
+enum Block {
+    Text,
+    Tool(usize),
+}
+pub struct Decoder {
+    content_seen: bool,
+    observe_content: bool,
+    billing: Option<crate::billing::BillingRecord>,
+    billing_final: bool,
+    started: bool,
+    ended: bool,
+    finished: bool,
+    usage: Usage,
+    blocks: BTreeMap<usize, Block>,
+    tools: BTreeMap<usize, bool>,
+    max: usize,
+    retained: usize,
+    input_parts: [u64; 3],
+}
+impl Decoder {
+    pub fn new(max: usize) -> Self {
+        Self {
+            content_seen: false,
+            observe_content: false,
+            billing: None,
+            billing_final: false,
+            started: false,
+            ended: false,
+            finished: false,
+            usage: Usage::default(),
+            blocks: BTreeMap::new(),
+            tools: BTreeMap::new(),
+            max,
+            retained: 0,
+            input_parts: [0; 3],
+        }
+    }
+    fn start(&mut self, v: Ref<'_>, out: &mut Output<'_>) {
+        if !self.started {
+            self.started = true;
+            out.push(Delta::Start {
+                id: v
+                    .at("id")
+                    .as_str()
+                    .or(v.at("responseId").as_str())
+                    .unwrap_or("restai")
+                    .into(),
+                model: v
+                    .at("model")
+                    .as_str()
+                    .or(v.at("modelVersion").as_str())
+                    .unwrap_or_default()
+                    .into(),
+                usage: self.usage,
+            });
+        }
+    }
+    fn tool(&mut self, index: usize, id: String, name: String, out: &mut Output<'_>) -> Result<()> {
+        if id.is_empty() || name.is_empty() || id.len() > 512 || name.len() > 256 {
+            return Err(Error::Limit("tool metadata"));
+        }
+        if self.tools.contains_key(&index) {
+            return Err(protocol("duplicate tool start"));
+        }
+        self.retained = self.retained.saturating_add(id.len() + name.len());
+        if self.tools.len() >= 128 || self.retained > self.max {
+            return Err(Error::Limit("stream tool state"));
+        }
+        self.tools.insert(index, true);
+        out.push(Delta::ToolStart { index, id, name });
+        Ok(())
+    }
+}
+impl Decoder {
+    fn decode_ref(
+        &mut self,
+        v: Ref<'_>,
+        event_kind: Option<&str>,
+        out: &mut Output<'_>,
+    ) -> Result<()> {
+        if self.observe_content && !self.content_seen {
+            self.content_seen = v
+                .at("delta")
+                .at("text")
+                .as_str()
+                .is_some_and(|t| !t.is_empty())
+                || v.at("content_block").at("type") == "tool_use"
+                || v.at("delta")
+                    .at("partial_json")
+                    .as_str()
+                    .is_some_and(|t| !t.is_empty());
+        }
+        if let Some(billing) = &mut self.billing {
+            billing.observe_ref("anthropic", v)?;
+        }
+        if v.get("error").is_some() || v.at("type") == "error" {
+            return Err(protocol("upstream emitted an error event"));
+        }
+        for field in ["id", "responseId", "model", "modelVersion"] {
+            if v.at(field).as_str().is_some_and(|s| s.len() > 512) {
+                return Err(Error::Limit("upstream stream metadata"));
+            }
+        }
+        let kind = v
+            .at("type")
+            .as_str()
+            .ok_or_else(|| protocol("missing event type"))?;
+        if let Some(name) = event_kind
+            && name != kind
+        {
+            return Err(protocol("SSE event/type mismatch"));
+        }
+        match kind {
+            "ping" => out.push(Delta::Heartbeat),
+            "message_start" => {
+                if self.started {
+                    return Err(protocol("duplicate message_start"));
+                }
+                let m = v.at("message");
+                self.usage = super::response::usage(m.at("usage"));
+                self.input_parts = [
+                    m.at("usage").at("input_tokens").as_u64().unwrap_or(0),
+                    m.at("usage")
+                        .at("cache_creation_input_tokens")
+                        .as_u64()
+                        .unwrap_or(0),
+                    m.at("usage")
+                        .at("cache_read_input_tokens")
+                        .as_u64()
+                        .unwrap_or(0),
+                ];
+                self.start(m, out);
+            }
+            "content_block_start" => {
+                if !self.started || self.finished {
+                    return Err(protocol("content outside active message"));
+                }
+                let i = v
+                    .at("index")
+                    .as_u64()
+                    .ok_or_else(|| protocol("missing block index"))?
+                    as usize;
+                if self.blocks.contains_key(&i) || self.blocks.len() >= 128 {
+                    return Err(protocol("duplicate/excessive content blocks"));
+                }
+                let b = v.at("content_block");
+                match b.at("type").as_str() {
+                    Some("text") => {
+                        self.blocks.insert(i, Block::Text);
+                        if let Some(t) = b.at("text").as_str().filter(|s| !s.is_empty()) {
+                            out.text(t);
+                        }
+                    }
+                    Some("tool_use") => {
+                        let ti = self.tools.len();
+                        self.tool(ti, string(b, "id")?, string(b, "name")?, out)?;
+                        self.blocks.insert(i, Block::Tool(ti));
+                        if b.at("input").as_object().is_some_and(|o| !o.is_empty()) {
+                            out.push(Delta::ToolArguments {
+                                index: ti,
+                                json: crate::json::to_string(&b.at("input"))?,
+                            });
+                        }
+                    }
+                    _ => return Err(protocol("unsupported Anthropic content block")),
+                }
+            }
+            "content_block_delta" => {
+                if self.finished {
+                    return Err(protocol("delta after finish"));
+                }
+                let i = v
+                    .at("index")
+                    .as_u64()
+                    .ok_or_else(|| protocol("missing block index"))?
+                    as usize;
+                let d = v.at("delta");
+                match (self.blocks.get(&i), d.at("type").as_str()) {
+                    (Some(Block::Text), Some("text_delta")) => out.text(
+                        d.at("text")
+                            .as_str()
+                            .ok_or_else(|| protocol("missing text"))?,
+                    ),
+                    (Some(Block::Tool(ti)), Some("input_json_delta")) => out.arguments(
+                        *ti,
+                        d.at("partial_json")
+                            .as_str()
+                            .ok_or_else(|| protocol("missing partial_json"))?,
+                    ),
+                    _ => return Err(protocol("delta does not match open block")),
+                }
+            }
+            "content_block_stop" => {
+                let i = v
+                    .at("index")
+                    .as_u64()
+                    .ok_or_else(|| protocol("missing block index"))?
+                    as usize;
+                if self.blocks.remove(&i).is_none() {
+                    return Err(protocol("stop for unopened block"));
+                }
+            }
+            "message_delta" => {
+                if !self.started || !self.blocks.is_empty() {
+                    return Err(protocol("message_delta before blocks closed"));
+                }
+                for (i, key) in [
+                    "input_tokens",
+                    "cache_creation_input_tokens",
+                    "cache_read_input_tokens",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    if let Some(n) = v.at("usage").at(key).as_u64() {
+                        self.input_parts[i] = n;
+                    }
+                }
+                self.usage.input = self
+                    .input_parts
+                    .iter()
+                    .fold(0u64, |sum, n| sum.saturating_add(*n));
+                if let Some(n) = v.at("usage").at("output_tokens").as_u64() {
+                    self.usage.output = n;
+                }
+                out.push(Delta::Usage(self.usage));
+                if let Some(s) = v.at("delta").at("stop_reason").as_str() {
+                    if self.finished {
+                        return Err(protocol("duplicate message finish"));
+                    }
+                    self.finished = true;
+                    out.push(Delta::Finish(super::response::parse_reason(s)?));
+                }
+            }
+            "message_stop" => {
+                if !self.finished {
+                    return Err(protocol("message_stop without stop_reason"));
+                }
+                self.ended = true;
+                out.push(Delta::End);
+            }
+            _ => return Err(protocol(format!("unsupported Anthropic event {kind}"))),
+        }
+
+        if self.billing.is_some()
+            && self.finished
+            && (v.at("type") == "message_delta"
+                && v.at("usage").at("output_tokens").as_u64().is_some())
+        {
+            self.billing_final = true;
+        }
+        Ok(())
+    }
+}
+impl Decoder {
+    fn decode_into(&mut self, event: Event, out: &mut Output<'_>) -> Result<()> {
+        if event.data.is_empty() {
+            out.push(Delta::Heartbeat);
+            return Ok(());
+        }
+        if self.ended {
+            return Err(protocol("data after terminal event"));
+        }
+
+        crate::json::with_bytes(event.data, |v| {
+            self.decode_ref(v, event.event.as_deref(), out)
+        })
+        .map_err(|e| match e {
+            Error::Json(_) => protocol(format!("invalid stream JSON: {e}")),
+            other => other,
+        })
+    }
+}
+impl StreamDecoder for Decoder {
+    fn enable_content_observation(&mut self) {
+        self.observe_content = true;
+    }
+    fn has_content(&self) -> bool {
+        self.content_seen
+    }
+    fn billing_complete(&self) -> bool {
+        self.ended && self.billing_final
+    }
+    fn enable_billing(&mut self) -> bool {
+        self.billing = Some(Default::default());
+        true
+    }
+    fn billing(&self) -> Option<&crate::billing::BillingRecord> {
+        self.billing.as_ref()
+    }
+
+    fn decode(&mut self, event: Event) -> Result<Vec<Delta>> {
+        let mut out = Output::Deltas(Vec::with_capacity(1));
+        self.decode_into(event, &mut out)?;
+        if let Output::Deltas(out) = out {
+            Ok(out)
+        } else {
+            unreachable!()
+        }
+    }
+    fn transcode(&mut self, event: Event, encoder: &mut dyn StreamEncoder) -> Result<Vec<Event>> {
+        let mut events = Vec::with_capacity(1);
+        self.transcode_into(event, encoder, &mut events)?;
+        Ok(events)
+    }
+    fn transcode_into(
+        &mut self,
+        event: Event,
+        encoder: &mut dyn StreamEncoder,
+        events: &mut Vec<Event>,
+    ) -> Result<()> {
+        let mut out = Output::Events {
+            encoder,
+            events,
+            error: None,
+        };
+        self.decode_into(event, &mut out)?;
+        if let Output::Events {
+            error: Some(error), ..
+        } = out
+        {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+    fn is_complete(&self) -> bool {
+        self.ended
+    }
+    fn finish(&mut self) -> Result<Vec<Delta>> {
+        if !self.ended {
+            return Err(protocol("upstream stream ended before terminal marker"));
+        }
+        Ok(Vec::new())
+    }
+}
+struct ToolState {
+    id: String,
+    name: String,
+    args: String,
+}
+pub struct Encoder {
+    id: String,
+    model: String,
+    usage: Usage,
+    started: bool,
+    ended: bool,
+    reason: Option<StopReason>,
+    text_block: Option<usize>,
+    tool_blocks: BTreeMap<usize, usize>,
+    next_block: usize,
+    tools: BTreeMap<usize, ToolState>,
+    max: usize,
+    retained: usize,
+}
+impl Encoder {
+    pub fn new(model: &str, _include_usage: bool, max: usize) -> Self {
+        Self {
+            id: "restai".into(),
+            model: model.into(),
+            usage: Usage::default(),
+            started: false,
+            ended: false,
+            reason: None,
+            text_block: None,
+            tool_blocks: BTreeMap::new(),
+            next_block: 0,
+            tools: BTreeMap::new(),
+            max,
+            retained: 0,
+        }
+    }
+
+    fn anthropic(kind: &str, mut v: Value) -> Result<Event> {
+        v["type"] = json!(kind);
+        Event::json(Some(kind), &v)
+    }
+
+    fn close_text(&mut self, out: &mut Vec<Event>) -> Result<()> {
+        if let Some(i) = self.text_block.take() {
+            out.push(Self::anthropic("content_block_stop", json!({"index":i}))?);
+        }
+        Ok(())
+    }
+    fn retain(&mut self, n: usize) -> Result<()> {
+        self.retained = self.retained.saturating_add(n);
+        if self.retained > self.max {
+            return Err(Error::Limit("protocol encoder state"));
+        }
+        Ok(())
+    }
+}
+impl StreamEncoder for Encoder {
+    fn encode_text_into(&mut self, t: &str, out: &mut Vec<Event>) -> Result<()> {
+        if self.ended {
+            return Err(protocol("encode after End"));
+        }
+        if !self.started || self.reason.is_some() {
+            return Err(protocol("Text outside active stream"));
+        }
+        if !self.tool_blocks.is_empty() {
+            return Err(protocol(
+                "interleaved text/tool output cannot be represented as Messages",
+            ));
+        }
+        let i = if let Some(i) = self.text_block {
+            i
+        } else {
+            let i = self.next_block;
+            self.next_block += 1;
+            self.text_block = Some(i);
+            out.push(Self::anthropic(
+                "content_block_start",
+                json!({"index":i,"content_block":{"type":"text","text":""}}),
+            )?);
+            i
+        };
+        out.push(Event::serialized(
+            Some("content_block_delta"),
+            &AnthDelta {
+                kind: "content_block_delta",
+                index: i,
+                delta: AnthText {
+                    kind: "text_delta",
+                    text: t,
+                },
+            },
+        )?);
+
+        Ok(())
+    }
+    fn encode_arguments_into(
+        &mut self,
+        index: usize,
+        args: &str,
+        out: &mut Vec<Event>,
+    ) -> Result<()> {
+        if self.ended {
+            return Err(protocol("encode after End"));
+        }
+        if self.reason.is_some() {
+            return Err(protocol("tool args after finish"));
+        }
+        if !self.tools.contains_key(&index) {
+            return Err(protocol("arguments for unknown tool"));
+        }
+        // Accumulate only when the target requires a complete object.
+        if !self.tool_blocks.contains_key(&index) {
+            self.retain(args.len())?;
+            self.tools
+                .get_mut(&index)
+                .expect("known tool")
+                .args
+                .push_str(args);
+        }
+        if let Some(b) = self.tool_blocks.get(&index) {
+            out.push(Event::serialized(
+                Some("content_block_delta"),
+                &AnthDelta {
+                    kind: "content_block_delta",
+                    index: *b,
+                    delta: AnthArguments {
+                        kind: "input_json_delta",
+                        partial_json: args,
+                    },
+                },
+            )?);
+        }
+
+        Ok(())
+    }
+
+    fn encode_text(&mut self, t: &str) -> Result<Vec<Event>> {
+        let mut out = Vec::with_capacity(1);
+        self.encode_text_into(t, &mut out)?;
+        Ok(out)
+    }
+    fn encode_arguments(&mut self, index: usize, args: &str) -> Result<Vec<Event>> {
+        let mut out = Vec::with_capacity(1);
+        self.encode_arguments_into(index, args, &mut out)?;
+        Ok(out)
+    }
+    fn encode(&mut self, delta: Delta) -> Result<Vec<Event>> {
+        if self.ended {
+            return Err(protocol("encode after End"));
+        }
+        let mut out = Vec::new();
+        match delta {
+            Delta::Start { id, model, usage } => {
+                if self.started {
+                    return Err(protocol("duplicate Start"));
+                }
+                if id.len() > 512 || model.len() > 512 {
+                    return Err(Error::Limit("stream metadata"));
+                }
+                self.started = true;
+                self.id = id;
+                if self.model.is_empty() {
+                    self.model = model;
+                }
+                self.usage = usage;
+
+                out.push(Self::anthropic("message_start",json!({"message":{"id":self.id,"type":"message","role":"assistant","model":self.model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":usage.input,"output_tokens":0}}}))?);
+            }
+            Delta::Heartbeat => {
+                out.push(Event {
+                    comments: vec![" restai heartbeat".into()],
+                    ..Event::default()
+                });
+            }
+            Delta::Text(t) => return self.encode_text(&t),
+            Delta::Refusal(_) => {
+                return Err(Error::Unsupported(
+                    "target protocol has no lossless refusal delta".into(),
+                ));
+            }
+            Delta::ToolStart { index, id, name } => {
+                if !self.started
+                    || self.reason.is_some()
+                    || self.tools.contains_key(&index)
+                    || self.tools.len() >= 128
+                {
+                    return Err(protocol("invalid ToolStart"));
+                }
+                self.retain(id.len() + name.len())?;
+                self.close_text(&mut out)?;
+                // Messages blocks must be sequential. Stream the first tool,
+                // buffer subsequent interleaved tools under the state budget.
+                if self.tool_blocks.is_empty() {
+                    let b = self.next_block;
+                    self.next_block += 1;
+                    self.tool_blocks.insert(index, b);
+                    out.push(Self::anthropic("content_block_start",json!({"index":b,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}}))?);
+                }
+
+                self.tools.insert(
+                    index,
+                    ToolState {
+                        id,
+                        name,
+                        args: String::new(),
+                    },
+                );
+            }
+            Delta::ToolArguments { index, json: args } => {
+                return self.encode_arguments(index, &args);
+            }
+            Delta::Usage(u) => self.usage = u,
+            Delta::Finish(reason) => {
+                if !self.started || self.reason.is_some() {
+                    return Err(protocol("invalid Finish"));
+                }
+
+                self.reason = Some(reason);
+            }
+            Delta::End => {
+                let reason = self.reason.ok_or_else(|| protocol("End without Finish"))?;
+                self.close_text(&mut out)?;
+                for b in self.tool_blocks.values() {
+                    out.push(Self::anthropic("content_block_stop", json!({"index":b}))?);
+                }
+                for (index, t) in &self.tools {
+                    if !self.tool_blocks.contains_key(index) {
+                        let b = self.next_block;
+                        self.next_block += 1;
+                        out.push(Self::anthropic("content_block_start",json!({"index":b,"content_block":{"type":"tool_use","id":t.id,"name":t.name,"input":{}}}))?);
+                        if !t.args.is_empty() {
+                            out.push(Self::anthropic("content_block_delta",json!({"index":b,"delta":{"type":"input_json_delta","partial_json":t.args}}))?);
+                        }
+                        out.push(Self::anthropic("content_block_stop", json!({"index":b}))?);
+                    }
+                }
+                out.push(Self::anthropic("message_delta",json!({"delta":{"stop_reason":super::response::wire_reason(reason)?,"stop_sequence":null},"usage":{"input_tokens":self.usage.input,"output_tokens":self.usage.output}}))?);
+                out.push(Self::anthropic("message_stop", json!({}))?);
+
+                self.ended = true;
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Serialize)]
+struct AnthDelta<D> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    index: usize,
+    delta: D,
+}
+#[derive(Serialize)]
+struct AnthText<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+#[derive(Serialize)]
+struct AnthArguments<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    partial_json: &'a str,
+}

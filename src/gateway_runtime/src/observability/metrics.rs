@@ -1,0 +1,442 @@
+//! Optional request-local observation + fixed-cardinality, striped counters.
+//! No exporter, queue, clock or shared metric update in the token loop. Export
+//! is an explicit cold-path operation. Prompts, credentials and arbitrary tags
+//! are deliberately absent from reports and metric labels.
+use crate::{Error, Result, state::Phase};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    fmt::Write,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+use super::{ObservabilityConfig, RequestReport, TraceContext};
+
+const STRIPES: usize = 16;
+const BUCKETS: usize = 32;
+#[repr(align(128))]
+struct Stripe {
+    statuses: [AtomicU64; 6],
+    active: AtomicU64,
+    completed: AtomicU64,
+    failed: AtomicU64,
+    cancelled: AtomicU64,
+    latency: [AtomicU64; BUCKETS],
+    sum_us: AtomicU64,
+    bytes: AtomicU64,
+    input: AtomicU64,
+    output: AtomicU64,
+    usage_unknown: AtomicU64,
+    headers_count: AtomicU64,
+    headers_us: AtomicU64,
+    first_byte_count: AtomicU64,
+    first_byte_us: AtomicU64,
+    first_content_count: AtomicU64,
+    first_content_us: AtomicU64,
+}
+impl Default for Stripe {
+    fn default() -> Self {
+        Self {
+            statuses: std::array::from_fn(|_| AtomicU64::new(0)),
+            active: AtomicU64::new(0),
+            completed: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            cancelled: AtomicU64::new(0),
+            latency: std::array::from_fn(|_| AtomicU64::new(0)),
+            sum_us: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            input: AtomicU64::new(0),
+            output: AtomicU64::new(0),
+            usage_unknown: AtomicU64::new(0),
+            headers_count: AtomicU64::new(0),
+            headers_us: AtomicU64::new(0),
+            first_byte_count: AtomicU64::new(0),
+            first_byte_us: AtomicU64::new(0),
+            first_content_count: AtomicU64::new(0),
+            first_content_us: AtomicU64::new(0),
+        }
+    }
+}
+pub(crate) struct Series {
+    path: Arc<str>,
+    stripes: Box<[Stripe]>,
+}
+#[derive(Default)]
+pub(crate) struct Metrics {
+    series: Mutex<HashMap<String, Weak<Series>>>,
+    reporter: Mutex<Option<Arc<crate::telemetry::FileReporter>>>,
+}
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ExporterStatus {
+    pub healthy: bool,
+    pub pending: usize,
+    pub dropped: u64,
+}
+impl Metrics {
+    pub(crate) fn exporter_status(&self) -> Option<ExporterStatus> {
+        let r = self.reporter.lock().ok()?;
+        let r = r.as_ref()?;
+        Some(ExporterStatus {
+            healthy: r.healthy(),
+            pending: r.pending(),
+            dropped: r.dropped(),
+        })
+    }
+
+    pub(crate) fn reporter(
+        &self,
+        c: &ObservabilityConfig,
+    ) -> Result<Option<Arc<crate::telemetry::FileReporter>>> {
+        let Some(path) = &c.report_file else {
+            return Ok(None);
+        };
+        let mut sink = self
+            .reporter
+            .lock()
+            .map_err(|_| Error::Config("telemetry exporter state poisoned".into()))?;
+        if let Some(sink) = sink.as_ref() {
+            if sink.path != *path
+                || sink.capacity != c.report_capacity
+                || sink.flush_ms != c.report_flush_interval_ms
+            {
+                return Err(Error::Config(
+                    "changing telemetry report sink requires a new instance".into(),
+                ));
+            }
+            return Ok(Some(sink.clone()));
+        }
+        let reporter = crate::telemetry::FileReporter::new(
+            path.clone(),
+            c.report_capacity,
+            c.report_flush_interval_ms,
+        )?;
+        *sink = Some(reporter.clone());
+        Ok(Some(reporter))
+    }
+
+    pub(crate) fn series(&self, path: &str) -> Result<Arc<Series>> {
+        let mut map = self
+            .series
+            .lock()
+            .map_err(|_| Error::Config("metrics registry poisoned".into()))?;
+        if let Some(s) = map.get(path).and_then(Weak::upgrade) {
+            return Ok(s);
+        }
+        map.retain(|_, s| s.strong_count() != 0);
+        if map.len() >= 4096 {
+            return Err(Error::Config(
+                "live metric series capacity exhausted".into(),
+            ));
+        }
+        let series = Arc::new(Series {
+            path: path.into(),
+            stripes: (0..STRIPES).map(|_| Stripe::default()).collect(),
+        });
+        map.insert(path.into(), Arc::downgrade(&series));
+        Ok(series)
+    }
+    pub(crate) fn render(&self) -> String {
+        let series: Vec<_> = self
+            .series
+            .lock()
+            .expect("metrics registry poisoned")
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let mut out = String::from(
+            "# HELP restai_requests_total Finished logical requests, including early rejections.\n# TYPE restai_requests_total counter\n# TYPE restai_request_duration_seconds histogram\n# TYPE restai_active_requests gauge\n# TYPE restai_request_outcomes_total counter\n# TYPE restai_upstream_bytes_total counter\n# TYPE restai_tokens_total counter\n# TYPE restai_usage_unknown_total counter\n",
+        );
+        for s in series {
+            let path = s
+                .path
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n");
+            let sum = |f: fn(&Stripe) -> &AtomicU64| {
+                s.stripes.iter().map(|s| f(s).load(Relaxed)).sum::<u64>()
+            };
+            for class in 0..6 {
+                let n = s
+                    .stripes
+                    .iter()
+                    .map(|s| s.statuses[class].load(Relaxed))
+                    .sum::<u64>();
+                let _ = writeln!(
+                    out,
+                    "restai_requests_total{{route=\"{path}\",status_class=\"{class}xx\"}} {n}"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "restai_active_requests{{route=\"{path}\"}} {}",
+                sum(|s| &s.active)
+            );
+            for (name, get) in [
+                (
+                    "completed",
+                    (|s: &Stripe| &s.completed) as fn(&Stripe) -> &AtomicU64,
+                ),
+                (
+                    "failed",
+                    (|s: &Stripe| &s.failed) as fn(&Stripe) -> &AtomicU64,
+                ),
+                (
+                    "cancelled",
+                    (|s: &Stripe| &s.cancelled) as fn(&Stripe) -> &AtomicU64,
+                ),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "restai_request_outcomes_total{{route=\"{path}\",outcome=\"{name}\"}} {}",
+                    sum(get)
+                );
+            }
+            let mut count = 0;
+            for i in 0..BUCKETS {
+                count += s
+                    .stripes
+                    .iter()
+                    .map(|s| s.latency[i].load(Relaxed))
+                    .sum::<u64>();
+                let le = if i == BUCKETS - 1 {
+                    "+Inf".to_string()
+                } else {
+                    format!("{}", (1u64 << i) as f64 / 1_000_000.0)
+                };
+                let _ = writeln!(
+                    out,
+                    "restai_request_duration_seconds_bucket{{route=\"{path}\",le=\"{le}\"}} {count}"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "restai_request_duration_seconds_count{{route=\"{path}\"}} {count}\nrestai_request_duration_seconds_sum{{route=\"{path}\"}} {}",
+                sum(|s| &s.sum_us) as f64 / 1_000_000.0
+            );
+            for (name, value) in [
+                ("restai_upstream_bytes_total", sum(|s| &s.bytes)),
+                ("restai_usage_unknown_total", sum(|s| &s.usage_unknown)),
+            ] {
+                let _ = writeln!(out, "{name}{{route=\"{path}\"}} {value}");
+            }
+            for (stage, count, total) in [
+                (
+                    "upstream_headers",
+                    sum(|s| &s.headers_count),
+                    sum(|s| &s.headers_us),
+                ),
+                (
+                    "first_upstream_byte",
+                    sum(|s| &s.first_byte_count),
+                    sum(|s| &s.first_byte_us),
+                ),
+                (
+                    "first_content",
+                    sum(|s| &s.first_content_count),
+                    sum(|s| &s.first_content_us),
+                ),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "restai_stage_duration_seconds_count{{route=\"{path}\",stage=\"{stage}\"}} {count}\nrestai_stage_duration_seconds_sum{{route=\"{path}\",stage=\"{stage}\"}} {}",
+                    total as f64 / 1_000_000.0
+                );
+            }
+            for (kind, value) in [("input", sum(|s| &s.input)), ("output", sum(|s| &s.output))] {
+                let _ = writeln!(
+                    out,
+                    "restai_tokens_total{{route=\"{path}\",kind=\"{kind}\"}} {value}"
+                );
+            }
+        }
+        out
+    }
+}
+pub(crate) struct Observation {
+    pub(crate) report: RequestReport,
+    pub(crate) usage_enabled: bool,
+    start: Instant,
+    series: Option<Arc<Series>>,
+    lane: usize,
+    observer: Option<Arc<dyn crate::Observer>>,
+    pub(crate) reporter: Option<Arc<crate::telemetry::FileReporter>>,
+}
+impl Observation {
+    pub(crate) fn new(
+        id: u64,
+        path: Arc<str>,
+        trace: Option<TraceContext>,
+        series: Option<Arc<Series>>,
+        lane: usize,
+        observer: Option<Arc<dyn crate::Observer>>,
+        usage_enabled: bool,
+    ) -> Self {
+        let lane = (lane ^ id as usize) % STRIPES;
+        if let Some(s) = &series {
+            s.stripes[lane % STRIPES].active.fetch_add(1, Relaxed);
+        }
+        Self {
+            report: RequestReport {
+                request_id: id,
+                route: path,
+                deployment: None,
+                client_model: None,
+                upstream_model: None,
+                metering_model: None,
+                tenant_id: None,
+                credential_id: None,
+                trace,
+                upstream_request_id: None,
+                status: 0,
+                phase: "cancelled",
+                error: None,
+                started_unix_nanos: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64,
+                duration_micros: 0,
+                upstream_headers_micros: None,
+                first_upstream_byte_micros: None,
+                first_content_micros: None,
+                request_bytes: 0,
+                upstream_bytes: 0,
+                input_tokens: None,
+                output_tokens: None,
+                usage_complete: false,
+            },
+            usage_enabled,
+            start: Instant::now(),
+            series,
+            lane: lane % STRIPES,
+            observer,
+            reporter: None,
+        }
+    }
+    pub(crate) fn exports_reports(&self) -> bool {
+        self.reporter.is_some() || self.observer.is_some()
+    }
+    fn elapsed(&self) -> u64 {
+        micros(self.start.elapsed())
+    }
+    pub(crate) fn headers(&mut self, id: Option<&http::HeaderValue>) {
+        self.report.upstream_headers_micros = Some(self.elapsed());
+        self.report.upstream_request_id = id
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| v.len() <= 256)
+            .map(Arc::from);
+    }
+    pub(crate) fn chunk(&mut self, len: usize, content: bool) {
+        self.report.upstream_bytes = self.report.upstream_bytes.saturating_add(len as u64);
+        if len > 0 && self.report.first_upstream_byte_micros.is_none() {
+            self.report.first_upstream_byte_micros = Some(self.elapsed());
+        }
+        if content && self.report.first_content_micros.is_none() {
+            self.report.first_content_micros = Some(self.elapsed());
+        }
+    }
+    pub(crate) fn usage(&mut self, record: &crate::billing::BillingRecord, complete: bool) {
+        self.report.usage_complete |=
+            complete && record.input_tokens.is_some() && record.output_tokens.is_some();
+        self.report.input_tokens = record.input_tokens;
+        self.report.output_tokens = record.output_tokens;
+    }
+    pub(crate) fn error(&mut self, e: &Error) {
+        self.report.status = e.status().as_u16();
+        self.report.error = Some(match e {
+            Error::Policy { reason, .. } => *reason,
+            Error::Busy => "capacity",
+            Error::Timeout(_) => "timeout",
+            Error::Invalid(_) | Error::Unsupported(_) | Error::Json(_) | Error::CompatJson(_) => {
+                "invalid_request"
+            }
+            _ => "upstream_failure",
+        });
+        self.report.phase = "failed";
+    }
+    pub(crate) fn finish(&mut self, phase: Phase) {
+        if phase == Phase::Completed && self.report.status == 0 {
+            self.report.status = 200;
+        }
+        self.report.phase = match phase {
+            Phase::Completed => "completed",
+            Phase::Failed => "failed",
+            _ => "cancelled",
+        };
+    }
+}
+fn micros(d: Duration) -> u64 {
+    d.as_micros().min(u128::from(u64::MAX)) as u64
+}
+impl Drop for Observation {
+    fn drop(&mut self) {
+        self.report.duration_micros = self.elapsed();
+        if let Some(series) = &self.series {
+            let s = &series.stripes[self.lane];
+            s.active.fetch_sub(1, Relaxed);
+            s.statuses[(usize::from(self.report.status) / 100).min(5)].fetch_add(1, Relaxed);
+            let outcome = match self.report.phase {
+                "completed" => &s.completed,
+                "failed" => &s.failed,
+                _ => &s.cancelled,
+            };
+            outcome.fetch_add(1, Relaxed);
+            let bucket = self
+                .report
+                .duration_micros
+                .max(1)
+                .checked_next_power_of_two()
+                .unwrap_or(u64::MAX)
+                .trailing_zeros() as usize;
+            s.latency[bucket.min(BUCKETS - 1)].fetch_add(1, Relaxed);
+            s.sum_us.fetch_add(self.report.duration_micros, Relaxed);
+            s.bytes.fetch_add(self.report.upstream_bytes, Relaxed);
+            for (value, count, sum) in [
+                (
+                    self.report.upstream_headers_micros,
+                    &s.headers_count,
+                    &s.headers_us,
+                ),
+                (
+                    self.report.first_upstream_byte_micros,
+                    &s.first_byte_count,
+                    &s.first_byte_us,
+                ),
+                (
+                    self.report.first_content_micros,
+                    &s.first_content_count,
+                    &s.first_content_us,
+                ),
+            ] {
+                if let Some(value) = value {
+                    count.fetch_add(1, Relaxed);
+                    sum.fetch_add(value, Relaxed);
+                }
+            }
+
+            if let (Some(i), Some(o), true) = (
+                self.report.input_tokens,
+                self.report.output_tokens,
+                self.report.usage_complete,
+            ) {
+                s.input.fetch_add(i, Relaxed);
+                s.output.fetch_add(o, Relaxed);
+            } else {
+                s.usage_unknown.fetch_add(1, Relaxed);
+            }
+        }
+        if let Some(reporter) = &self.reporter {
+            reporter.push(self.report.clone());
+        }
+        if let Some(observer) = &self.observer {
+            let report = self.report.clone();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.on_report(report)
+            }));
+        }
+    }
+}

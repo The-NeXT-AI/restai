@@ -1,0 +1,9 @@
+[workspace]
+members = ["src/kernel", "src/gateway_runtime", "src/core", "src/embed", "src/client_embed", "src/client_embed/ffi"]
+default-members = ["src/core"]
+resolver = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,4128 @@
+{
+  "schema_version": 1,
+  "statistics": "independent round medians, min, max; not pooled percentiles; all rounds retained",
+  "suites": {
+    "http": {
+      "raw_file": "gateway-v2-http-2026-10-17.json",
+      "raw_sha256": "0fa13c5d1ffc1349a6238e5192cd96c781779762520af0860fd78959144f0696",
+      "completed": true,
+      "records": 120,
+      "semantic_checks": 60,
+      "successful_requests": 5202146,
+      "errors": 0,
+      "groups": [
+        {
+          "case": "json_small_convert",
+          "concurrency": 1,
+          "kind": "direct",
+          "requests": 77065,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 12833.351113684314,
+              "min": 12761.774174093847,
+              "max": 12935.08834790833,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.074834,
+              "min": 0.07425,
+              "max": 0.075125,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.106708,
+              "min": 0.105125,
+              "max": 0.107875,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.125833,
+              "min": 0.122917,
+              "max": 0.131792,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.074625,
+              "min": 0.074,
+              "max": 0.074875,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.125542,
+              "min": 0.122666,
+              "max": 0.1315,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.7450441828701672,
+              "min": 0.7430521764074649,
+              "max": 0.7464395166892994,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.8697150250340466,
+              "min": 0.8696580381990775,
+              "max": 0.8740563973791692,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_convert",
+          "concurrency": 1,
+          "kind": "restai",
+          "requests": 40612,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 6768.859546164417,
+              "min": 6744.175241321389,
+              "max": 6791.548929090552,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.144375,
+              "min": 0.144083,
+              "max": 0.145042,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.19475,
+              "min": 0.193291,
+              "max": 0.194875,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.221292,
+              "min": 0.218458,
+              "max": 0.222875,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.144208,
+              "min": 0.143834,
+              "max": 0.144833,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.220541,
+              "min": 0.218125,
+              "max": 0.2225,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.0677553678347075,
+              "min": 0.06763364541783622,
+              "max": 0.06801576476402273,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 7.09375,
+              "min": 6.453125,
+              "max": 7.109375,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.3877243528721879,
+              "min": 0.38562913230882134,
+              "max": 0.39358360397354963,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.42978894025091885,
+              "min": 0.4292509906515794,
+              "max": 0.43237102830116275,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_convert",
+          "concurrency": 1,
+          "kind": "restai_before",
+          "requests": 40740,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 6768.466983225072,
+              "min": 6744.994826867446,
+              "max": 6855.249214417989,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.144708,
+              "min": 0.142959,
+              "max": 0.145541,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.193042,
+              "min": 0.192334,
+              "max": 0.1935,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.218833,
+              "min": 0.215542,
+              "max": 0.218833,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.1445,
+              "min": 0.142625,
+              "max": 0.145292,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.21825,
+              "min": 0.215208,
+              "max": 0.218708,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.06704462657720078,
+              "min": 0.06676496712956123,
+              "max": 0.06775776443554961,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 6.875,
+              "min": 6.296875,
+              "max": 6.921875,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.38893997974205213,
+              "min": 0.387397110506009,
+              "max": 0.392860166428559,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.43178970383726456,
+              "min": 0.4305732517857342,
+              "max": 0.43776352612231795,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_convert",
+          "concurrency": 1,
+          "kind": "restai_features",
+          "requests": 39501,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 6611.727540625643,
+              "min": 6506.959652310034,
+              "max": 6630.924987661077,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.147792,
+              "min": 0.147125,
+              "max": 0.148875,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.20025,
+              "min": 0.198791,
+              "max": 0.204542,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.232208,
+              "min": 0.224667,
+              "max": 0.253417,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.147542,
+              "min": 0.146916,
+              "max": 0.148666,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.23175,
+              "min": 0.224292,
+              "max": 0.25275,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.07181227629058277,
+              "min": 0.07122503204644849,
+              "max": 0.07214314893072096,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 6.578125,
+              "min": 6.5625,
+              "max": 6.59375,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.3806329333369275,
+              "min": 0.37685005390788767,
+              "max": 0.3833761005578638,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.42105973676172787,
+              "min": 0.4184782551388232,
+              "max": 0.4220759501799832,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_convert",
+          "concurrency": 1,
+          "kind": "restai_observed",
+          "requests": 39469,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 6552.022658941206,
+              "min": 6512.557282868468,
+              "max": 6668.3340001417355,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.148916,
+              "min": 0.146208,
+              "max": 0.14975,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.200916,
+              "min": 0.197166,
+              "max": 0.201791,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.228708,
+              "min": 0.222667,
+              "max": 0.233958,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.148625,
+              "min": 0.146,
+              "max": 0.149458,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.228209,
+              "min": 0.222417,
+              "max": 0.233458,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.07233441450432468,
+              "min": 0.07105443719698105,
+              "max": 0.07284439145364364,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 6.65625,
+              "min": 6.640625,
+              "max": 7.0625,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.3768945451572984,
+              "min": 0.3753204272389232,
+              "max": 0.380807363096259,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.4189236599994575,
+              "min": 0.41450030199499854,
+              "max": 0.41977146435562457,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_convert",
+          "concurrency": 32,
+          "kind": "direct",
+          "requests": 402187,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 67838.8726291701,
+              "min": 64835.77720968257,
+              "max": 68155.23842559832,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.416417,
+              "min": 0.413375,
+              "max": 0.425708,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.963958,
+              "min": 0.959125,
+              "max": 1.034542,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.263333,
+              "min": 1.262625,
+              "max": 1.426708,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.41625,
+              "min": 0.413208,
+              "max": 0.425541,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.263083,
+              "min": 1.262375,
+              "max": 1.426458,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.6470471977605239,
+              "min": 1.619658378759715,
+              "max": 1.6504099499529443,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.9337096912904737,
+              "min": 1.8998708836201181,
+              "max": 1.9362715831695747,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_convert",
+          "concurrency": 32,
+          "kind": "restai",
+          "requests": 199865,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 33371.54752358871,
+              "min": 32986.36724126387,
+              "max": 33486.249058236404,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.957792,
+              "min": 0.957459,
+              "max": 1.062542,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.367542,
+              "min": 1.351625,
+              "max": 1.497709,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.660709,
+              "min": 1.6435,
+              "max": 1.7635,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.9575,
+              "min": 0.957167,
+              "max": 1.06225,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.660417,
+              "min": 1.643166,
+              "max": 1.763333,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.05662254964121078,
+              "min": 0.05659821058981503,
+              "max": 0.056667450076345015,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 10.625,
+              "min": 10.28125,
+              "max": 10.640625,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.3541957930535415,
+              "min": 1.3401470073401676,
+              "max": 1.3663498605368112,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.4950084837962219,
+              "min": 1.4447099531719538,
+              "max": 1.5079242964606314,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_convert",
+          "concurrency": 32,
+          "kind": "restai_before",
+          "requests": 197162,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 33269.798289893006,
+              "min": 31302.060122000403,
+              "max": 33923.29346910142,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.930916,
+              "min": 0.924875,
+              "max": 0.980375,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.304333,
+              "min": 1.255583,
+              "max": 1.419708,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.718666,
+              "min": 1.580042,
+              "max": 1.847125,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.930625,
+              "min": 0.924541,
+              "max": 0.980042,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.718458,
+              "min": 1.579083,
+              "max": 1.847,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.05645867807375817,
+              "min": 0.05607189639938148,
+              "max": 0.056943353255347544,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 10.3125,
+              "min": 10.296875,
+              "max": 10.4375,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.340225976333982,
+              "min": 1.2690906601504193,
+              "max": 1.3612487511643598,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.449630928654927,
+              "min": 1.3901109972770362,
+              "max": 1.4857710609021182,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_convert",
+          "concurrency": 32,
+          "kind": "restai_features",
+          "requests": 191377,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 31622.766274874008,
+              "min": 31320.695574203382,
+              "max": 32665.71800166749,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.984083,
+              "min": 0.953041,
+              "max": 1.197708,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.456667,
+              "min": 1.281375,
+              "max": 1.700917,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.831125,
+              "min": 1.636083,
+              "max": 1.945375,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.983833,
+              "min": 0.952708,
+              "max": 1.197417,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.830792,
+              "min": 1.635667,
+              "max": 1.945042,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.059359190590111625,
+              "min": 0.058670925169651826,
+              "max": 0.05954226897637629,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 10.578125,
+              "min": 10.5,
+              "max": 10.765625,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.3191962415647343,
+              "min": 1.3035290106693942,
+              "max": 1.3549166894210565,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.477211030103408,
+              "min": 1.4469806687118365,
+              "max": 1.5046050850569677,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_convert",
+          "concurrency": 32,
+          "kind": "restai_observed",
+          "requests": 189737,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 32192.752573246282,
+              "min": 29899.45049452102,
+              "max": 32690.067590202747,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 1.044166,
+              "min": 0.955208,
+              "max": 1.325666,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.532459,
+              "min": 1.264167,
+              "max": 1.813958,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.792375,
+              "min": 1.610042,
+              "max": 2.091958,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 1.043875,
+              "min": 0.954916,
+              "max": 1.325458,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.792208,
+              "min": 1.609833,
+              "max": 2.091125,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.05924079799421747,
+              "min": 0.05873870738527833,
+              "max": 0.06011993795496444,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 10.703125,
+              "min": 10.53125,
+              "max": 10.8125,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.3340198514704527,
+              "min": 1.2562610776473684,
+              "max": 1.3498066643584017,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.450146958839025,
+              "min": 1.4254657569053237,
+              "max": 1.5055848945622186,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 1,
+          "kind": "direct",
+          "requests": 70578,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 12466.623517594819,
+              "min": 9703.944046489662,
+              "max": 13115.184399470158,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.075042,
+              "min": 0.072541,
+              "max": 0.079167,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.116459,
+              "min": 0.10675,
+              "max": 0.132792,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.164667,
+              "min": 0.129917,
+              "max": 0.284458,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.07475,
+              "min": 0.07225,
+              "max": 0.078917,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.164209,
+              "min": 0.1295,
+              "max": 0.284375,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.7443952079230062,
+              "min": 0.6036436246846079,
+              "max": 0.7446878883733646,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.8699555538550559,
+              "min": 0.7012838223978891,
+              "max": 0.8750405834137189,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 1,
+          "kind": "restai",
+          "requests": 41401,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 6862.840723761063,
+              "min": 6856.980727706472,
+              "max": 6979.59533004236,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.141334,
+              "min": 0.139667,
+              "max": 0.142416,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.193458,
+              "min": 0.189875,
+              "max": 0.198959,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.226583,
+              "min": 0.217375,
+              "max": 0.239209,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.141125,
+              "min": 0.139417,
+              "max": 0.142167,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.226333,
+              "min": 0.217041,
+              "max": 0.238459,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.06335178371946185,
+              "min": 0.062151578915950335,
+              "max": 0.06336169643942154,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 6.765625,
+              "min": 6.390625,
+              "max": 6.8125,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.4070849010341963,
+              "min": 0.4070269493483834,
+              "max": 0.4115199321525202,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.45778633229884136,
+              "min": 0.4555359276944221,
+              "max": 0.45913587976082737,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 1,
+          "kind": "restai_before",
+          "requests": 41834,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 6987.171459704378,
+              "min": 6893.436380475645,
+              "max": 7035.210005715643,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.139792,
+              "min": 0.138333,
+              "max": 0.140417,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.189584,
+              "min": 0.187833,
+              "max": 0.196792,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.219875,
+              "min": 0.219083,
+              "max": 0.235583,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.139542,
+              "min": 0.138084,
+              "max": 0.140209,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.219667,
+              "min": 0.218792,
+              "max": 0.23525,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.06190113297555158,
+              "min": 0.06146792389141557,
+              "max": 0.06251337914944029,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 6.203125,
+              "min": 6.140625,
+              "max": 6.5625,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.41146173619676646,
+              "min": 0.410154255663399,
+              "max": 0.412127196478106,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.4606567485988672,
+              "min": 0.46002584300804983,
+              "max": 0.4614478024936028,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 1,
+          "kind": "restai_features",
+          "requests": 41760,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 6992.886374220662,
+              "min": 6847.661896693851,
+              "max": 7037.787276244748,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.140166,
+              "min": 0.138334,
+              "max": 0.142167,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.188833,
+              "min": 0.187916,
+              "max": 0.196166,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.215375,
+              "min": 0.213666,
+              "max": 0.226917,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.139917,
+              "min": 0.138084,
+              "max": 0.141917,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.215167,
+              "min": 0.2135,
+              "max": 0.226541,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.06475924668144228,
+              "min": 0.0638896337998153,
+              "max": 0.0655373801353193,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 6.453125,
+              "min": 6.390625,
+              "max": 6.921875,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.3998324666052943,
+              "min": 0.39680507618789906,
+              "max": 0.4019895609485093,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.44760539948340056,
+              "min": 0.44593486921522635,
+              "max": 0.44946998172548075,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 1,
+          "kind": "restai_observed",
+          "requests": 40570,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 6750.508758727119,
+              "min": 6695.848828701409,
+              "max": 6837.425075496022,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.143125,
+              "min": 0.141833,
+              "max": 0.146125,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.199208,
+              "min": 0.197,
+              "max": 0.202667,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.232625,
+              "min": 0.228958,
+              "max": 0.240125,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.142958,
+              "min": 0.141625,
+              "max": 0.145875,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.232542,
+              "min": 0.22875,
+              "max": 0.239958,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.06642521169703254,
+              "min": 0.06564645033516148,
+              "max": 0.0673981557530053,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 6.53125,
+              "min": 6.5,
+              "max": 6.96875,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.3971803950399154,
+              "min": 0.39641119779276096,
+              "max": 0.3972390300185462,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.4458640540269244,
+              "min": 0.44192165742247796,
+              "max": 0.4459796284811302,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 32,
+          "kind": "direct",
+          "requests": 407135,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 67760.4714499618,
+              "min": 67392.30207348958,
+              "max": 68129.90928393451,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.415709,
+              "min": 0.412708,
+              "max": 0.417208,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.968875,
+              "min": 0.962416,
+              "max": 0.981125,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.265542,
+              "min": 1.264125,
+              "max": 1.272917,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.415542,
+              "min": 0.4125,
+              "max": 0.417,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.26525,
+              "min": 1.263958,
+              "max": 1.272625,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.6455914300786079,
+              "min": 1.6415876962886071,
+              "max": 1.649181569140849,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.9331048351774724,
+              "min": 1.927546863637752,
+              "max": 1.9359269288894398,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 32,
+          "kind": "restai",
+          "requests": 199218,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 33497.70834765674,
+              "min": 32460.059301647176,
+              "max": 33559.50209771915,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 1.030459,
+              "min": 0.941041,
+              "max": 1.04075,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.409791,
+              "min": 1.326292,
+              "max": 1.458084,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.710583,
+              "min": 1.642417,
+              "max": 1.826375,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 1.030209,
+              "min": 0.94075,
+              "max": 1.040458,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.710167,
+              "min": 1.64225,
+              "max": 1.826292,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.053742575736591566,
+              "min": 0.05242501798650392,
+              "max": 0.054003945203368424,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 10.796875,
+              "min": 10.59375,
+              "max": 11.03125,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.3485233422865452,
+              "min": 1.338546671769221,
+              "max": 1.3894481788253692,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.509900346352345,
+              "min": 1.5014450801177546,
+              "max": 1.5116355506181915,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 32,
+          "kind": "restai_before",
+          "requests": 198344,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 33169.56847027384,
+              "min": 32466.167803696597,
+              "max": 33450.127902946726,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.994583,
+              "min": 0.925709,
+              "max": 1.067459,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.404875,
+              "min": 1.274125,
+              "max": 1.481125,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.73525,
+              "min": 1.632792,
+              "max": 1.787125,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.994291,
+              "min": 0.925416,
+              "max": 1.067084,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.735125,
+              "min": 1.632416,
+              "max": 1.785833,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.05295938622140145,
+              "min": 0.052823672716318985,
+              "max": 0.054218711269393295,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 10.5625,
+              "min": 10.390625,
+              "max": 10.640625,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.3665219799246688,
+              "min": 1.3578966841198794,
+              "max": 1.3915157904400801,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.5143008330116352,
+              "min": 1.5121671537390857,
+              "max": 1.5504843475836019,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 32,
+          "kind": "restai_features",
+          "requests": 193932,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 32727.30157371257,
+              "min": 31113.612598891035,
+              "max": 33050.09584065628,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 1.008166,
+              "min": 0.986875,
+              "max": 1.177375,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.426917,
+              "min": 1.40125,
+              "max": 1.65625,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.756084,
+              "min": 1.680583,
+              "max": 1.994958,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 1.007959,
+              "min": 0.986541,
+              "max": 1.177084,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.755792,
+              "min": 1.680291,
+              "max": 1.99475,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.056334612478246254,
+              "min": 0.05575714307310878,
+              "max": 0.05641800742905466,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 10.828125,
+              "min": 10.71875,
+              "max": 11.0625,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.3938632140229281,
+              "min": 1.338762188781967,
+              "max": 1.404342144821964,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.5248696281467595,
+              "min": 1.484087546893412,
+              "max": 1.5251219243032483,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 32,
+          "kind": "restai_observed",
+          "requests": 177866,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 32009.005733163533,
+              "min": 23818.829917090832,
+              "max": 33036.42859965442,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 1.044667,
+              "min": 0.954833,
+              "max": 1.340459,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.457542,
+              "min": 1.402458,
+              "max": 1.772,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.770042,
+              "min": 1.722125,
+              "max": 2.036167,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 1.044417,
+              "min": 0.9545,
+              "max": 1.340209,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.769208,
+              "min": 1.72175,
+              "max": 2.036,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.055699332108213845,
+              "min": 0.04132434770753806,
+              "max": 0.05824875400591,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 10.765625,
+              "min": 10.71875,
+              "max": 11.59375,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.3859459729893688,
+              "min": 0.9117107436125934,
+              "max": 1.4020734386663785,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.503706374040608,
+              "min": 1.0855887099105888,
+              "max": 1.5301733610625072,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 1,
+          "kind": "direct",
+          "requests": 62783,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 10651.143186703246,
+              "min": 10081.197145715947,
+              "max": 10658.086556835331,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.082,
+              "min": 0.081959,
+              "max": 0.088333,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.113667,
+              "min": 0.1135,
+              "max": 0.115417,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.128875,
+              "min": 0.128625,
+              "max": 0.13725,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.070958,
+              "min": 0.070916,
+              "max": 0.07625,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.113458,
+              "min": 0.112625,
+              "max": 0.118833,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.6721726754136685,
+              "min": 0.6692686628331294,
+              "max": 0.7059924159288339,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.9353401661044355,
+              "min": 0.9331118031934864,
+              "max": 0.9913377187279228,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 1,
+          "kind": "restai",
+          "requests": 31137,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 5209.894825248215,
+              "min": 5121.13501158659,
+              "max": 5236.594163952294,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.182625,
+              "min": 0.18125,
+              "max": 0.185084,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.22275,
+              "min": 0.22225,
+              "max": 0.232125,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.245667,
+              "min": 0.244083,
+              "max": 0.25775,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.181458,
+              "min": 0.180042,
+              "max": 0.184083,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.245291,
+              "min": 0.243083,
+              "max": 0.255541,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.09195203534868841,
+              "min": 0.09148263557380178,
+              "max": 0.0941616429106056,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 6.78125,
+              "min": 6.78125,
+              "max": 6.890625,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.3263565991761471,
+              "min": 0.32508405598565815,
+              "max": 0.32811488575731257,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.44558124297923163,
+              "min": 0.4448670192470489,
+              "max": 0.4461034269844087,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 1,
+          "kind": "restai_before",
+          "requests": 31264,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 5227.735453061266,
+              "min": 5158.454649445949,
+              "max": 5245.045427647922,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.181125,
+              "min": 0.181125,
+              "max": 0.18225,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.226291,
+              "min": 0.223,
+              "max": 0.228083,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.261917,
+              "min": 0.245625,
+              "max": 0.266417,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.180166,
+              "min": 0.179792,
+              "max": 0.180959,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.259916,
+              "min": 0.244709,
+              "max": 0.264375,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.09161818174572811,
+              "min": 0.0915593484891812,
+              "max": 0.09270307502180868,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 6.75,
+              "min": 6.75,
+              "max": 7.140625,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.3251212185526873,
+              "min": 0.3218666703091733,
+              "max": 0.32775655987649926,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.44442298319331563,
+              "min": 0.4437940983841841,
+              "max": 0.44612092427368766,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 1,
+          "kind": "restai_features",
+          "requests": 30620,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 5095.090586543463,
+              "min": 5086.328125343152,
+              "max": 5127.552087814922,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.185292,
+              "min": 0.18475,
+              "max": 0.185417,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.229375,
+              "min": 0.227792,
+              "max": 0.231458,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.254916,
+              "min": 0.2495,
+              "max": 0.266375,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.184125,
+              "min": 0.183542,
+              "max": 0.184333,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.253375,
+              "min": 0.246792,
+              "max": 0.264042,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.09669116779710998,
+              "min": 0.09619677505850231,
+              "max": 0.09713564664900401,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 7.484375,
+              "min": 7.453125,
+              "max": 7.5,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.3165243041689917,
+              "min": 0.3152637088089841,
+              "max": 0.31738008807979384,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.4342933245771226,
+              "min": 0.43330268217962475,
+              "max": 0.43461953424520555,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 1,
+          "kind": "restai_observed",
+          "requests": 30604,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 5101.7095214141245,
+              "min": 5092.602565656873,
+              "max": 5106.884775912243,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.185709,
+              "min": 0.18525,
+              "max": 0.186041,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.227958,
+              "min": 0.227875,
+              "max": 0.229,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.251667,
+              "min": 0.250542,
+              "max": 0.253625,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.184458,
+              "min": 0.184042,
+              "max": 0.184875,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.249917,
+              "min": 0.249125,
+              "max": 0.252292,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.09761573074154067,
+              "min": 0.09723108396971478,
+              "max": 0.09772956275316867,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 6.953125,
+              "min": 6.859375,
+              "max": 7.453125,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.31570610781680813,
+              "min": 0.3135745708070984,
+              "max": 0.3162648598826004,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.43075728103884653,
+              "min": 0.4304194929901179,
+              "max": 0.43134983681171046,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 32,
+          "kind": "direct",
+          "requests": 314506,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 52314.34105866823,
+              "min": 52267.88210271515,
+              "max": 52481.13818655696,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.533,
+              "min": 0.529541,
+              "max": 0.533083,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.298709,
+              "min": 1.29575,
+              "max": 1.30475,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.642083,
+              "min": 1.638458,
+              "max": 1.651792,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.514209,
+              "min": 0.510459,
+              "max": 0.514417,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.5725,
+              "min": 1.56725,
+              "max": 1.586083,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.5834757818397422,
+              "min": 1.5819595479053168,
+              "max": 1.5836628450374057,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.9702834517155046,
+              "min": 1.968156033264852,
+              "max": 1.9715460112770176,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 32,
+          "kind": "restai",
+          "requests": 164399,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 27261.320135797043,
+              "min": 27121.53936992596,
+              "max": 27754.013189913534,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 1.22525,
+              "min": 1.123959,
+              "max": 1.27125,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.844709,
+              "min": 1.554208,
+              "max": 1.926834,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 2.132916,
+              "min": 1.845333,
+              "max": 2.194292,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 1.224833,
+              "min": 1.123583,
+              "max": 1.270959,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 2.132333,
+              "min": 1.844417,
+              "max": 2.193875,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.07171851215564108,
+              "min": 0.07087955587358162,
+              "max": 0.07199909340186939,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 10.859375,
+              "min": 10.5625,
+              "max": 11.03125,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.3282117404103138,
+              "min": 1.3198309700467925,
+              "max": 1.3471858588812147,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.528153187203304,
+              "min": 1.5263263372287967,
+              "max": 1.5298456378328376,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 32,
+          "kind": "restai_before",
+          "requests": 162179,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 27069.824393048664,
+              "min": 26270.295484404738,
+              "max": 27688.161203281667,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 1.259833,
+              "min": 1.125875,
+              "max": 1.303417,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.94075,
+              "min": 1.564459,
+              "max": 2.15375,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 2.205916,
+              "min": 1.900584,
+              "max": 2.454333,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 1.259375,
+              "min": 1.125459,
+              "max": 1.302667,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 2.205542,
+              "min": 1.899833,
+              "max": 2.454125,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.07203776092132218,
+              "min": 0.07090029716251903,
+              "max": 0.07336964814356985,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 10.578125,
+              "min": 10.5625,
+              "max": 10.640625,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.3151964667241292,
+              "min": 1.2773231952018245,
+              "max": 1.355965752623846,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.5360796272155393,
+              "min": 1.5023000640208866,
+              "max": 1.5437530206586916,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 32,
+          "kind": "restai_features",
+          "requests": 151455,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 25694.60885295954,
+              "min": 23131.416560862413,
+              "max": 26827.639269091622,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 1.308041,
+              "min": 1.153958,
+              "max": 1.632708,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 2.223291,
+              "min": 1.528125,
+              "max": 2.631375,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 2.517375,
+              "min": 1.861334,
+              "max": 2.976666,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 1.30775,
+              "min": 1.153542,
+              "max": 1.63225,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 2.517083,
+              "min": 1.860959,
+              "max": 2.976458,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.07532154567958836,
+              "min": 0.07333939942651795,
+              "max": 0.08044262218383358,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 11.046875,
+              "min": 10.9375,
+              "max": 11.328125,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.2517250653621652,
+              "min": 1.1416081039945751,
+              "max": 1.3197767899452173,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.4895814834955805,
+              "min": 1.447739969020375,
+              "max": 1.518712024634801,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 32,
+          "kind": "restai_observed",
+          "requests": 151412,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 26267.016946909567,
+              "min": 22983.60342647072,
+              "max": 26384.44158596512,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 1.199333,
+              "min": 1.197875,
+              "max": 1.640167,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.777458,
+              "min": 1.76425,
+              "max": 2.658875,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 2.058667,
+              "min": 2.049625,
+              "max": 3.003042,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 1.198708,
+              "min": 1.1975,
+              "max": 1.639708,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 2.058375,
+              "min": 2.049375,
+              "max": 3.002792,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.0748987006256775,
+              "min": 0.07458972775401002,
+              "max": 0.08127065807302422,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 11.140625,
+              "min": 10.6875,
+              "max": 11.265625,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.2991112222095238,
+              "min": 1.1216793144998871,
+              "max": 1.3060816436836105,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.4966430395605521,
+              "min": 1.4099915860816405,
+              "max": 1.5146537162628577,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 1,
+          "kind": "direct",
+          "requests": 64037,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 10701.199697583486,
+              "min": 10591.123353175753,
+              "max": 10725.061832961346,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.081709,
+              "min": 0.081625,
+              "max": 0.082375,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.113417,
+              "min": 0.113125,
+              "max": 0.116041,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.12875,
+              "min": 0.1285,
+              "max": 0.136166,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.070625,
+              "min": 0.0705,
+              "max": 0.071291,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.1125,
+              "min": 0.111875,
+              "max": 0.119292,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.6682349025629372,
+              "min": 0.6679620649104836,
+              "max": 0.6717811273087791,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.9330598803051201,
+              "min": 0.9296714385594662,
+              "max": 0.9341532853234306,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 1,
+          "kind": "restai",
+          "requests": 36006,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 5992.6398153802165,
+              "min": 5953.192666428596,
+              "max": 6056.16716213702,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.155666,
+              "min": 0.153959,
+              "max": 0.156709,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.199541,
+              "min": 0.196042,
+              "max": 0.201375,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.225166,
+              "min": 0.216958,
+              "max": 0.230292,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.154666,
+              "min": 0.153125,
+              "max": 0.1555,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.223875,
+              "min": 0.215708,
+              "max": 0.228625,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.06621288030480003,
+              "min": 0.06569870868763586,
+              "max": 0.06728529786400156,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 6.765625,
+              "min": 6.515625,
+              "max": 6.796875,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.3869700330263198,
+              "min": 0.3855037442025364,
+              "max": 0.3881182946007142,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.5274662969019579,
+              "min": 0.5247584093471175,
+              "max": 0.529302910306004,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 1,
+          "kind": "restai_before",
+          "requests": 35914,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 6000.949366989716,
+              "min": 5909.92378562286,
+              "max": 6045.63650610507,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.155459,
+              "min": 0.154458,
+              "max": 0.157625,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.198375,
+              "min": 0.196666,
+              "max": 0.20475,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.219792,
+              "min": 0.218333,
+              "max": 0.2315,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.154417,
+              "min": 0.153333,
+              "max": 0.156541,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.218458,
+              "min": 0.216792,
+              "max": 0.229667,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.06648164542020774,
+              "min": 0.06540485789502701,
+              "max": 0.06725343697123519,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 6.234375,
+              "min": 6.171875,
+              "max": 6.546875,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.3887195951784148,
+              "min": 0.38827580529521455,
+              "max": 0.39026541029221634,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.5285120406796567,
+              "min": 0.5273161997302882,
+              "max": 0.5300821288120051,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 1,
+          "kind": "restai_features",
+          "requests": 35212,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 5908.314136253902,
+              "min": 5761.422099811788,
+              "max": 5935.562252283894,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.158416,
+              "min": 0.157292,
+              "max": 0.160333,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.201125,
+              "min": 0.200334,
+              "max": 0.20925,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.223166,
+              "min": 0.222625,
+              "max": 0.242625,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.157375,
+              "min": 0.156292,
+              "max": 0.159125,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.221584,
+              "min": 0.22075,
+              "max": 0.239916,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.07003472751121265,
+              "min": 0.06936237926774481,
+              "max": 0.07138796320402671,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 6.53125,
+              "min": 6.40625,
+              "max": 6.859375,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.3785408400826347,
+              "min": 0.37540514883816006,
+              "max": 0.37885685097390465,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.5120368923434406,
+              "min": 0.5084841247861488,
+              "max": 0.5142205762325027,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 1,
+          "kind": "restai_observed",
+          "requests": 34218,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 5732.074869203176,
+              "min": 5638.525659028934,
+              "max": 5737.373060621033,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.163875,
+              "min": 0.163,
+              "max": 0.16525,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 0.206834,
+              "min": 0.2065,
+              "max": 0.216292,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 0.236542,
+              "min": 0.230167,
+              "max": 0.25575,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.162625,
+              "min": 0.161458,
+              "max": 0.163875,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.234875,
+              "min": 0.228375,
+              "max": 0.253125,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.0748584278238116,
+              "min": 0.07454601670297749,
+              "max": 0.0761754004847195,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 6.53125,
+              "min": 6.53125,
+              "max": 6.96875,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.36747821089550636,
+              "min": 0.3652340991825622,
+              "max": 0.3687235294918979,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.49718312541913706,
+              "min": 0.4969221964202261,
+              "max": 0.501372407135492,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 32,
+          "kind": "direct",
+          "requests": 312777,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 52322.080168553264,
+              "min": 51362.94083771509,
+              "max": 52503.11515337191,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 0.532334,
+              "min": 0.531083,
+              "max": 0.54125,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.299042,
+              "min": 1.293375,
+              "max": 1.323042,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.652875,
+              "min": 1.633834,
+              "max": 1.678417,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.513125,
+              "min": 0.512625,
+              "max": 0.521958,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.578666,
+              "min": 1.563875,
+              "max": 1.602667,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.581083612172629,
+              "min": 1.5799360954957817,
+              "max": 1.5837804701491758,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.9705012672222941,
+              "min": 1.9571403728379837,
+              "max": 1.9717136561043198,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 32,
+          "kind": "restai",
+          "requests": 176463,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 30869.94932881491,
+              "min": 26363.836802447426,
+              "max": 30919.955847543784,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 1.025833,
+              "min": 1.015291,
+              "max": 1.052667,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.356375,
+              "min": 1.327916,
+              "max": 1.821917,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.751083,
+              "min": 1.740667,
+              "max": 2.87125,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 1.02425,
+              "min": 1.013042,
+              "max": 1.049792,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.748583,
+              "min": 1.74025,
+              "max": 2.865542,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.05638323205105381,
+              "min": 0.055309318611375856,
+              "max": 0.05940461729424473,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 10.8125,
+              "min": 10.609375,
+              "max": 11.125,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.3996999810755495,
+              "min": 1.2376002137949624,
+              "max": 1.4126000169568,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.6225092363584326,
+              "min": 1.4293657053264535,
+              "max": 1.6263833628203856,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 32,
+          "kind": "restai_before",
+          "requests": 183560,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 30650.89572428811,
+              "min": 30241.817641541867,
+              "max": 30807.15980196218,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 1.026167,
+              "min": 1.020292,
+              "max": 1.072625,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.361375,
+              "min": 1.329542,
+              "max": 1.448583,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.800791,
+              "min": 1.750042,
+              "max": 1.822833,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 1.022833,
+              "min": 1.018208,
+              "max": 1.072,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.798583,
+              "min": 1.749834,
+              "max": 1.822625,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.05555684164720637,
+              "min": 0.055180276931266946,
+              "max": 0.05825077092935533,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 10.5625,
+              "min": 10.46875,
+              "max": 10.6875,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.3962967643568718,
+              "min": 1.390772415316876,
+              "max": 1.4363639041386935,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.6079195261194799,
+              "min": 1.605523446376144,
+              "max": 1.608342324873906,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 32,
+          "kind": "restai_features",
+          "requests": 181859,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 30588.328005878277,
+              "min": 29528.27826880346,
+              "max": 30735.365699527123,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 1.029083,
+              "min": 1.016625,
+              "max": 1.136792,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.387875,
+              "min": 1.323084,
+              "max": 1.614042,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.810416,
+              "min": 1.771667,
+              "max": 1.987417,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 1.027542,
+              "min": 1.0145,
+              "max": 1.136375,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.810291,
+              "min": 1.771208,
+              "max": 1.985833,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.05914118619837927,
+              "min": 0.059128215283108236,
+              "max": 0.05970447341471739,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 10.84375,
+              "min": 10.796875,
+              "max": 11.0,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.4282498301474587,
+              "min": 1.4084980635639146,
+              "max": 1.4386797138684837,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.6157807421036585,
+              "min": 1.6124276304032217,
+              "max": 1.6258787116169866,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 32,
+          "kind": "restai_observed",
+          "requests": 181388,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 30207.659874944085,
+              "min": 30033.669747763477,
+              "max": 30364.907977693092,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 1.09475,
+              "min": 1.023083,
+              "max": 1.145,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 1.540792,
+              "min": 1.3985,
+              "max": 1.612083,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 1.868833,
+              "min": 1.824625,
+              "max": 1.948583,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 1.09425,
+              "min": 1.02175,
+              "max": 1.144375,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.867834,
+              "min": 1.8245,
+              "max": 1.948458,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 0.061899252428153265,
+              "min": 0.06172352815383856,
+              "max": 0.06278269030412277,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 10.953125,
+              "min": 10.75,
+              "max": 11.0625,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 1.4211510944059869,
+              "min": 1.413501179392004,
+              "max": 1.441428233496031,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 1.609522583381108,
+              "min": 1.6077776969297861,
+              "max": 1.610668388118455,
+              "rounds": 3
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "case": "json_small_convert",
+          "concurrency": 1,
+          "baseline": "restai_before",
+          "current": "restai",
+          "percent_change_of_round_medians": {
+            "rps": 0.005799879652479412,
+            "latency_p50_ms": -0.23011858363047866,
+            "latency_p95_ms": 0.884781550128988,
+            "latency_p99_ms": 1.1236879264096222,
+            "text_ttft_p50_ms": -0.20207612456746293,
+            "text_ttft_p99_ms": 1.0497136311569344,
+            "gateway_cpu_ms_per_request": 1.0601017468391705,
+            "rss_peak_mib": 3.1818181818181746,
+            "mock_cpu_cores": -0.3125487049879583,
+            "loadgen_cpu_cores_including_startup": -0.46336528374001373
+          }
+        },
+        {
+          "case": "json_small_convert",
+          "concurrency": 1,
+          "baseline": "restai",
+          "current": "restai_features",
+          "percent_change_of_round_medians": {
+            "rps": -2.321395568442741,
+            "latency_p50_ms": 2.3667532467532393,
+            "latency_p95_ms": 2.8241335044929317,
+            "latency_p99_ms": 4.932848905518505,
+            "text_ttft_p50_ms": 2.3119383113280767,
+            "text_ttft_p99_ms": 5.082501666356842,
+            "gateway_cpu_ms_per_request": 5.987582365093647,
+            "rss_peak_mib": -7.268722466960353,
+            "mock_cpu_cores": -1.8289848142703846,
+            "loadgen_cpu_cores_including_startup": -2.0310442339662615
+          }
+        },
+        {
+          "case": "json_small_convert",
+          "concurrency": 1,
+          "baseline": "restai_features",
+          "current": "restai_observed",
+          "percent_change_of_round_medians": {
+            "rps": -0.9030148522845449,
+            "latency_p50_ms": 0.7605283100573734,
+            "latency_p95_ms": 0.33258426966291665,
+            "latency_p99_ms": -1.5072693447254149,
+            "text_ttft_p50_ms": 0.7340282766940875,
+            "text_ttft_p99_ms": -1.5279395900755222,
+            "gateway_cpu_ms_per_request": 0.7270876801469317,
+            "rss_peak_mib": 1.187648456057011,
+            "mock_cpu_cores": -0.9821504794278901,
+            "loadgen_cpu_cores_including_startup": -0.5073096702853608
+          }
+        },
+        {
+          "case": "json_small_convert",
+          "concurrency": 32,
+          "baseline": "restai_before",
+          "current": "restai",
+          "percent_change_of_round_medians": {
+            "rps": 0.3058306299579261,
+            "latency_p50_ms": 2.8870488851840514,
+            "latency_p95_ms": 4.8460784170913485,
+            "latency_p99_ms": -3.3722084453872925,
+            "text_ttft_p50_ms": 2.887844190732025,
+            "text_ttft_p99_ms": -3.3775047164376404,
+            "gateway_cpu_ms_per_request": 0.29025045049499987,
+            "rss_peak_mib": 3.0303030303030276,
+            "mock_cpu_cores": 1.0423478552305188,
+            "loadgen_cpu_cores_including_startup": 3.1302833186237056
+          }
+        },
+        {
+          "case": "json_small_convert",
+          "concurrency": 32,
+          "baseline": "restai",
+          "current": "restai_features",
+          "percent_change_of_round_medians": {
+            "rps": -5.240336090133601,
+            "latency_p50_ms": 2.744959239584377,
+            "latency_p95_ms": 6.517167297238391,
+            "latency_p99_ms": 10.261641262858202,
+            "text_ttft_p50_ms": 2.750182767624021,
+            "text_ttft_p99_ms": 10.26097661009253,
+            "gateway_cpu_ms_per_request": 4.833129144204196,
+            "rss_peak_mib": -0.4411764705882337,
+            "mock_cpu_cores": -2.584526673937426,
+            "loadgen_cpu_cores_including_startup": -1.1904583743646335
+          }
+        },
+        {
+          "case": "json_small_convert",
+          "concurrency": 32,
+          "baseline": "restai_features",
+          "current": "restai_observed",
+          "percent_change_of_round_medians": {
+            "rps": 1.8024555265589104,
+            "latency_p50_ms": 6.105480940123931,
+            "latency_p95_ms": 5.20311093750323,
+            "latency_p99_ms": -2.1161854051470974,
+            "text_ttft_p50_ms": 6.1028650187582745,
+            "text_ttft_p99_ms": -2.10750320080052,
+            "gateway_cpu_ms_per_request": -0.1994511628564566,
+            "rss_peak_mib": 1.1816838995568624,
+            "mock_cpu_cores": 1.1236849710954067,
+            "loadgen_cpu_cores_including_startup": -1.8321059559437858
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 1,
+          "baseline": "restai_before",
+          "current": "restai",
+          "percent_change_of_round_medians": {
+            "rps": -1.779414411974023,
+            "latency_p50_ms": 1.1030674144443031,
+            "latency_p95_ms": 2.0434213857709382,
+            "latency_p99_ms": 3.0508243320068296,
+            "text_ttft_p50_ms": 1.1344254776339824,
+            "text_ttft_p99_ms": 3.034593270723418,
+            "gateway_cpu_ms_per_request": 2.343496272488599,
+            "rss_peak_mib": 9.068010075566747,
+            "mock_cpu_cores": -1.0637283561349409,
+            "loadgen_cpu_cores_including_startup": -0.6231139148089038
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 1,
+          "baseline": "restai",
+          "current": "restai_features",
+          "percent_change_of_round_medians": {
+            "rps": 1.8949245027550354,
+            "latency_p50_ms": -0.826411196173582,
+            "latency_p95_ms": -2.39069979013532,
+            "latency_p99_ms": -4.946531734507886,
+            "text_ttft_p50_ms": -0.8559787422497744,
+            "text_ttft_p99_ms": -4.933438782678623,
+            "gateway_cpu_ms_per_request": 2.221662720994644,
+            "rss_peak_mib": -4.618937644341803,
+            "mock_cpu_cores": -1.7815532854392857,
+            "loadgen_cpu_cores_including_startup": -2.223948619067706
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 1,
+          "baseline": "restai_features",
+          "current": "restai_observed",
+          "percent_change_of_round_medians": {
+            "rps": -3.466059685841172,
+            "latency_p50_ms": 2.111068304724384,
+            "latency_p95_ms": 5.494272717162785,
+            "latency_p99_ms": 8.009286128845039,
+            "text_ttft_p50_ms": 2.173431391467795,
+            "text_ttft_p99_ms": 8.075123043961208,
+            "gateway_cpu_ms_per_request": 2.572551567477799,
+            "rss_peak_mib": 1.2106537530266248,
+            "mock_cpu_cores": -0.6632957017962626,
+            "loadgen_cpu_cores_including_startup": -0.3890358468610744
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 32,
+          "baseline": "restai_before",
+          "current": "restai",
+          "percent_change_of_round_medians": {
+            "rps": 0.9892799108224049,
+            "latency_p50_ms": 3.607139876712151,
+            "latency_p95_ms": 0.3499243704955912,
+            "latency_p99_ms": -1.4215242760409197,
+            "text_ttft_p50_ms": 3.6124233247610604,
+            "text_ttft_p99_ms": -1.4383978099560601,
+            "gateway_cpu_ms_per_request": 1.478849305231611,
+            "rss_peak_mib": 2.2189349112426093,
+            "mock_cpu_cores": -1.317112926285735,
+            "loadgen_cpu_cores_including_startup": -0.29059527429160514
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 32,
+          "baseline": "restai",
+          "current": "restai_features",
+          "percent_change_of_round_medians": {
+            "rps": -2.2998790423168214,
+            "latency_p50_ms": -2.1634048516243842,
+            "latency_p95_ms": 1.2147899936941098,
+            "latency_p99_ms": 2.6599703142145215,
+            "text_ttft_p50_ms": -2.1597559330194027,
+            "text_ttft_p99_ms": 2.6678681087870304,
+            "gateway_cpu_ms_per_request": 4.8230601271495255,
+            "rss_peak_mib": 0.28943560057888007,
+            "mock_cpu_cores": 3.3621866462841377,
+            "loadgen_cpu_cores_including_startup": 0.9914085939895179
+          }
+        },
+        {
+          "case": "json_small_raw",
+          "concurrency": 32,
+          "baseline": "restai_features",
+          "current": "restai_observed",
+          "percent_change_of_round_medians": {
+            "rps": -2.1947909115916597,
+            "latency_p50_ms": 3.620534713529322,
+            "latency_p95_ms": 2.1462355553967027,
+            "latency_p99_ms": 0.7948366934611206,
+            "text_ttft_p50_ms": 3.617012199900982,
+            "text_ttft_p99_ms": 0.7640996200005468,
+            "gateway_cpu_ms_per_request": -1.1276910270355045,
+            "rss_peak_mib": -0.5772005772005762,
+            "mock_cpu_cores": -0.5680070292341521,
+            "loadgen_cpu_cores_including_startup": -1.3878730165195918
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 1,
+          "baseline": "restai_before",
+          "current": "restai",
+          "percent_change_of_round_medians": {
+            "rps": -0.3412687572513562,
+            "latency_p50_ms": 0.8281573498964745,
+            "latency_p95_ms": -1.5647993070868838,
+            "latency_p99_ms": -6.204255546604465,
+            "text_ttft_p50_ms": 0.717116437063603,
+            "text_ttft_p99_ms": -5.626817895012226,
+            "gateway_cpu_ms_per_request": 0.36439666952445826,
+            "rss_peak_mib": 0.4629629629629539,
+            "mock_cpu_cores": 0.3799753916275517,
+            "loadgen_cpu_cores_including_startup": 0.2606210366515205
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 1,
+          "baseline": "restai",
+          "current": "restai_features",
+          "percent_change_of_round_medians": {
+            "rps": -2.2035807354188197,
+            "latency_p50_ms": 1.4603696098562713,
+            "latency_p95_ms": 2.974186307519644,
+            "latency_p99_ms": 3.7648524221812307,
+            "text_ttft_p50_ms": 1.4697615977250944,
+            "text_ttft_p99_ms": 3.2956773791129823,
+            "gateway_cpu_ms_per_request": 5.153917942599584,
+            "rss_peak_mib": 10.36866359447004,
+            "mock_cpu_cores": -3.012745883483292,
+            "loadgen_cpu_cores_including_startup": -2.533301969049706
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 1,
+          "baseline": "restai_features",
+          "current": "restai_observed",
+          "percent_change_of_round_medians": {
+            "rps": 0.12990809011603766,
+            "latency_p50_ms": 0.22505019104981372,
+            "latency_p95_ms": -0.6177656675749321,
+            "latency_p99_ms": -1.2745374947041421,
+            "text_ttft_p50_ms": 0.1808553971486715,
+            "text_ttft_p99_ms": -1.3647755303404119,
+            "gateway_cpu_ms_per_request": 0.956202066325984,
+            "rss_peak_mib": -7.098121085594988,
+            "mock_cpu_cores": -0.2584940054861429,
+            "loadgen_cpu_cores_including_startup": -0.8142062836722586
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 32,
+          "baseline": "restai_before",
+          "current": "restai",
+          "percent_change_of_round_medians": {
+            "rps": 0.7074140562121745,
+            "latency_p50_ms": -2.7450463672566205,
+            "latency_p95_ms": -4.94865387092619,
+            "latency_p99_ms": -3.30928285573886,
+            "text_ttft_p50_ms": -2.7427890818858436,
+            "text_ttft_p99_ms": -3.319320148970184,
+            "gateway_cpu_ms_per_request": -0.44316864044368076,
+            "rss_peak_mib": 2.6587887740029625,
+            "mock_cpu_cores": 0.9896068013779624,
+            "loadgen_cpu_cores_including_startup": -0.516017520953882
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 32,
+          "baseline": "restai",
+          "current": "restai_features",
+          "percent_change_of_round_medians": {
+            "rps": -5.747011791920675,
+            "latency_p50_ms": 6.757069985717212,
+            "latency_p95_ms": 20.52258648925116,
+            "latency_p99_ms": 18.025041773797,
+            "text_ttft_p50_ms": 6.769657577808563,
+            "text_ttft_p99_ms": 18.043617014790847,
+            "gateway_cpu_ms_per_request": 5.023854254154214,
+            "rss_peak_mib": 1.726618705035965,
+            "mock_cpu_cores": -5.7586206115389444,
+            "loadgen_cpu_cores_including_startup": -2.5240731119577253
+          }
+        },
+        {
+          "case": "sse_small_convert",
+          "concurrency": 32,
+          "baseline": "restai_features",
+          "current": "restai_observed",
+          "percent_change_of_round_medians": {
+            "rps": 2.227736165301053,
+            "latency_p50_ms": -8.31074866919309,
+            "latency_p95_ms": -20.05284058632002,
+            "latency_p99_ms": -18.221679328665775,
+            "text_ttft_p50_ms": -8.338138023322495,
+            "text_ttft_p99_ms": -18.223793176466575,
+            "gateway_cpu_ms_per_request": -0.5613865861298417,
+            "rss_peak_mib": 0.8486562942008558,
+            "mock_cpu_cores": 3.7856681278207294,
+            "loadgen_cpu_cores_including_startup": 0.4740630937758672
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 1,
+          "baseline": "restai_before",
+          "current": "restai",
+          "percent_change_of_round_medians": {
+            "rps": -0.13847061691952822,
+            "latency_p50_ms": 0.13315407921059563,
+            "latency_p95_ms": 0.5877756773787102,
+            "latency_p99_ms": 2.4450389459125033,
+            "text_ttft_p50_ms": 0.1612516756574811,
+            "text_ttft_p99_ms": 2.4796528394473993,
+            "gateway_cpu_ms_per_request": -0.4042696502304155,
+            "rss_peak_mib": 8.521303258145373,
+            "mock_cpu_cores": -0.4500833438283336,
+            "loadgen_cpu_cores_including_startup": -0.1978656486906205
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 1,
+          "baseline": "restai",
+          "current": "restai_features",
+          "percent_change_of_round_medians": {
+            "rps": -1.407154137812383,
+            "latency_p50_ms": 1.7666028548302126,
+            "latency_p95_ms": 0.7938218210793879,
+            "latency_p99_ms": -0.8882335698995436,
+            "text_ttft_p50_ms": 1.7515161703283155,
+            "text_ttft_p99_ms": -1.023338916806249,
+            "gateway_cpu_ms_per_request": 5.772060041519667,
+            "rss_peak_mib": -3.4642032332563466,
+            "mock_cpu_cores": -2.1782547030229082,
+            "loadgen_cpu_cores_including_startup": -2.925192500286933
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 1,
+          "baseline": "restai_features",
+          "current": "restai_observed",
+          "percent_change_of_round_medians": {
+            "rps": -2.9829027872656178,
+            "latency_p50_ms": 3.445990304009694,
+            "latency_p95_ms": 2.8385332504661243,
+            "latency_p99_ms": 5.993744566824688,
+            "text_ttft_p50_ms": 3.3359809372517812,
+            "text_ttft_p99_ms": 5.998176763665253,
+            "gateway_cpu_ms_per_request": 6.887583466112113,
+            "rss_peak_mib": 0.0,
+            "mock_cpu_cores": -2.922440068742227,
+            "loadgen_cpu_cores_including_startup": -2.900917325765784
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 32,
+          "baseline": "restai_before",
+          "current": "restai",
+          "percent_change_of_round_medians": {
+            "rps": 0.714672766816471,
+            "latency_p50_ms": -0.0325483084137379,
+            "latency_p95_ms": -0.3672757322559783,
+            "latency_p99_ms": -2.760342538362315,
+            "text_ttft_p50_ms": 0.13853678948567705,
+            "text_ttft_p99_ms": -2.7799662289702542,
+            "gateway_cpu_ms_per_request": 1.4874682925554605,
+            "rss_peak_mib": 2.3668639053254337,
+            "mock_cpu_cores": 0.24373161963497925,
+            "loadgen_cpu_cores_including_startup": 0.907365698466478
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 32,
+          "baseline": "restai",
+          "current": "restai_features",
+          "percent_change_of_round_medians": {
+            "rps": -0.9122830748340749,
+            "latency_p50_ms": 0.3168157000213556,
+            "latency_p95_ms": 2.322366602156478,
+            "latency_p99_ms": 3.3883602319250583,
+            "text_ttft_p50_ms": 0.32140590676104086,
+            "text_ttft_p99_ms": 3.5290289337137626,
+            "gateway_cpu_ms_per_request": 4.891443869035728,
+            "rss_peak_mib": 0.28901734104045396,
+            "mock_cpu_cores": 2.039712042431474,
+            "loadgen_cpu_cores_including_startup": -0.41469682292074594
+          }
+        },
+        {
+          "case": "sse_small_raw",
+          "concurrency": 32,
+          "baseline": "restai_features",
+          "current": "restai_observed",
+          "percent_change_of_round_medians": {
+            "rps": -1.2444881945199326,
+            "latency_p50_ms": 6.381117946754533,
+            "latency_p95_ms": 11.018067189048008,
+            "latency_p99_ms": 3.2267169534515805,
+            "text_ttft_p50_ms": 6.491997407405248,
+            "text_ttft_p99_ms": 3.17866022644977,
+            "gateway_cpu_ms_per_request": 4.663528764070635,
+            "rss_peak_mib": 1.008645533141217,
+            "mock_cpu_cores": -0.4970233912605426,
+            "loadgen_cpu_cores_including_startup": -0.38731484783033343
+          }
+        }
+      ]
+    },
+    "burst": {
+      "raw_file": "gateway-v2-burst-2026-10-17.json",
+      "raw_sha256": "8d8d06259dedb9a41e6f03d84ed6d82a9f9cb3ebfff623bbf8d9e6eed7b432ad",
+      "completed": true,
+      "records": 30,
+      "semantic_checks": 30,
+      "successful_requests": 5796,
+      "errors": 0,
+      "groups": [
+        {
+          "case": "sse_burst_convert",
+          "concurrency": 1,
+          "kind": "direct",
+          "requests": 832,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 138.3993260466448,
+              "min": 138.1723157175062,
+              "max": 138.68014001228747,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 1.840334,
+              "min": 1.832042,
+              "max": 1.848042,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 2.068167,
+              "min": 2.025083,
+              "max": 2.078875,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 2.224334,
+              "min": 2.210875,
+              "max": 2.248125,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.211041,
+              "min": 0.197083,
+              "max": 0.211291,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.395625,
+              "min": 0.329667,
+              "max": 0.437583,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.11640940237773936,
+              "min": 0.11565201864671111,
+              "max": 0.12063760870444053,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.8914225645180973,
+              "min": 0.8901868210400241,
+              "max": 0.8924195712106507,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_burst_convert",
+          "concurrency": 1,
+          "kind": "restai",
+          "requests": 394,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 65.63573261235094,
+              "min": 63.566977774464235,
+              "max": 66.68241250748078,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 9.899083,
+              "min": 9.862917,
+              "max": 9.954417,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 10.103,
+              "min": 10.090708,
+              "max": 10.398375,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 12.993833,
+              "min": 10.169333,
+              "max": 15.39375,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.529792,
+              "min": 0.489083,
+              "max": 0.596292,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.195333,
+              "min": 1.015917,
+              "max": 3.683875,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 9.609285447761193,
+              "min": 9.600514973958333,
+              "max": 9.68754577020202,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 9.640625,
+              "min": 9.3125,
+              "max": 10.09375,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.043214744178087475,
+              "min": 0.042694081912299994,
+              "max": 0.045424194947834624,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.43620897297701455,
+              "min": 0.4197193455854131,
+              "max": 0.4362548581735706,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_burst_convert",
+          "concurrency": 1,
+          "kind": "restai_before",
+          "requests": 400,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 66.4660220378061,
+              "min": 66.39362771493104,
+              "max": 66.95437059643852,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 9.875833,
+              "min": 9.82725,
+              "max": 9.925584,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 10.340292,
+              "min": 10.041917,
+              "max": 10.369875,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 10.401208,
+              "min": 10.148625,
+              "max": 10.578625,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.544542,
+              "min": 0.493,
+              "max": 0.576,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.005375,
+              "min": 0.956083,
+              "max": 1.087084,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 9.601490601503757,
+              "min": 9.539288557213931,
+              "max": 9.61240006265664,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 9.078125,
+              "min": 9.03125,
+              "max": 9.4375,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.044923888715364256,
+              "min": 0.043355723907490366,
+              "max": 0.0457770959088979,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.4390265661071935,
+              "min": 0.43808544476938965,
+              "max": 0.439246263356149,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_burst_convert",
+          "concurrency": 1,
+          "kind": "restai_features",
+          "requests": 400,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 66.40735208157646,
+              "min": 66.35684340495924,
+              "max": 66.72052855604392,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 9.927375,
+              "min": 9.890083,
+              "max": 9.95025,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 10.216667,
+              "min": 10.0855,
+              "max": 10.272833,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 10.32975,
+              "min": 10.150417,
+              "max": 10.535084,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.546208,
+              "min": 0.515958,
+              "max": 0.571625,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.12975,
+              "min": 1.009708,
+              "max": 1.16125,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 9.626322055137845,
+              "min": 9.582043221393034,
+              "max": 9.630134085213033,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 9.8125,
+              "min": 9.3125,
+              "max": 10.1875,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.044735699468166884,
+              "min": 0.04377484438950342,
+              "max": 0.04625269475931015,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.4372968003585482,
+              "min": 0.43610906440129127,
+              "max": 0.43786386344759476,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_burst_convert",
+          "concurrency": 1,
+          "kind": "restai_observed",
+          "requests": 391,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 64.75632331524751,
+              "min": 64.67169147435524,
+              "max": 65.0569540110654,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 10.277708,
+              "min": 10.232792,
+              "max": 10.298792,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 10.531625,
+              "min": 10.4995,
+              "max": 10.702167,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 10.691167,
+              "min": 10.597042,
+              "max": 10.828625,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.549334,
+              "min": 0.505709,
+              "max": 0.557917,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.040334,
+              "min": 1.008209,
+              "max": 1.232458,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 9.986611217948719,
+              "min": 9.95211354961832,
+              "max": 10.004258653846152,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 9.75,
+              "min": 9.234375,
+              "max": 9.765625,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.04353590483901141,
+              "min": 0.04187110255769396,
+              "max": 0.043582458457389596,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.42784631312681726,
+              "min": 0.4267416800196613,
+              "max": 0.42803307234486876,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_burst_raw",
+          "concurrency": 1,
+          "kind": "direct",
+          "requests": 820,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 137.32886536849475,
+              "min": 133.41827296916432,
+              "max": 138.79649539867626,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 1.868417,
+              "min": 1.837,
+              "max": 1.911458,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 2.113417,
+              "min": 2.027333,
+              "max": 2.184959,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 2.258375,
+              "min": 2.115834,
+              "max": 2.705084,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.223917,
+              "min": 0.202416,
+              "max": 0.274084,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.413792,
+              "min": 0.337042,
+              "max": 0.620542,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.12246609518812407,
+              "min": 0.11174226670541396,
+              "max": 0.12264537204428712,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.8896580757672166,
+              "min": 0.8735803774200567,
+              "max": 0.890985683489256,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_burst_raw",
+          "concurrency": 1,
+          "kind": "restai",
+          "requests": 640,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 106.48833907802758,
+              "min": 105.58297364982658,
+              "max": 106.86482486632455,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 3.889333,
+              "min": 3.875833,
+              "max": 3.943084,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 4.776917,
+              "min": 4.772,
+              "max": 4.810125,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 4.90675,
+              "min": 4.861,
+              "max": 4.910667,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.514542,
+              "min": 0.490042,
+              "max": 0.631792,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.114958,
+              "min": 1.108791,
+              "max": 1.279083,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 1.941072429906542,
+              "min": 1.9347377336448597,
+              "max": 2.0025984669811323,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 9.65625,
+              "min": 9.296875,
+              "max": 9.8125,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.10480736488243518,
+              "min": 0.10454592210797581,
+              "max": 0.11179593400964538,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.7301909283806286,
+              "min": 0.7285046415589866,
+              "max": 0.7306827469717487,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_burst_raw",
+          "concurrency": 1,
+          "kind": "restai_before",
+          "requests": 637,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 105.98392356359444,
+              "min": 105.20341185633725,
+              "max": 106.77929611100977,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 3.878167,
+              "min": 3.872542,
+              "max": 3.924917,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 4.804875,
+              "min": 4.782875,
+              "max": 4.84325,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 5.083459,
+              "min": 4.966875,
+              "max": 5.10725,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.549917,
+              "min": 0.510375,
+              "max": 0.556958,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.165792,
+              "min": 1.141167,
+              "max": 1.248084,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 1.9504427330173773,
+              "min": 1.9431898364485978,
+              "max": 1.972321147798742,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 8.84375,
+              "min": 8.75,
+              "max": 10.03125,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.10776573661816001,
+              "min": 0.10763730026854917,
+              "max": 0.10833000758654095,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.7295973292051262,
+              "min": 0.7222578197826913,
+              "max": 0.730810974737933,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_burst_raw",
+          "concurrency": 1,
+          "kind": "restai_features",
+          "requests": 633,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 105.7036883553952,
+              "min": 103.19060659676849,
+              "max": 106.53162258873408,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 3.89925,
+              "min": 3.897875,
+              "max": 3.953125,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 4.787042,
+              "min": 4.7685,
+              "max": 4.825084,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 5.022542,
+              "min": 4.998375,
+              "max": 5.513458,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.609583,
+              "min": 0.599875,
+              "max": 0.646125,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.436166,
+              "min": 1.395417,
+              "max": 1.474875,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 1.9822404595015573,
+              "min": 1.9807887185534585,
+              "max": 2.0264639694041864,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 9.625,
+              "min": 9.1875,
+              "max": 9.671875,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.1115003583756594,
+              "min": 0.10937726547747284,
+              "max": 0.12717477945901068,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.7279678394414106,
+              "min": 0.7156552715533046,
+              "max": 0.7395310743506203,
+              "rounds": 3
+            }
+          }
+        },
+        {
+          "case": "sse_burst_raw",
+          "concurrency": 1,
+          "kind": "restai_observed",
+          "requests": 649,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 108.10872969627572,
+              "min": 103.63209528400387,
+              "max": 111.53618836046658,
+              "rounds": 3
+            },
+            "latency_p50_ms": {
+              "median": 3.667083,
+              "min": 3.584458,
+              "max": 3.796,
+              "rounds": 3
+            },
+            "latency_p95_ms": {
+              "median": 4.012333,
+              "min": 3.852208,
+              "max": 4.5915,
+              "rounds": 3
+            },
+            "latency_p99_ms": {
+              "median": 4.30825,
+              "min": 4.024042,
+              "max": 5.279458,
+              "rounds": 3
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.552792,
+              "min": 0.490542,
+              "max": 0.616209,
+              "rounds": 3
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.235042,
+              "min": 1.146541,
+              "max": 1.4255,
+              "rounds": 3
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 2.9829218509984634,
+              "min": 2.916844866071428,
+              "max": 3.1095506810897433,
+              "rounds": 3
+            },
+            "rss_peak_mib": {
+              "median": 9.859375,
+              "min": 9.203125,
+              "max": 9.984375,
+              "rounds": 3
+            },
+            "mock_cpu_cores": {
+              "median": 0.09761967117297728,
+              "min": 0.09595000189591604,
+              "max": 0.1045389176370078,
+              "rounds": 3
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.716236774735891,
+              "min": 0.7006854936263351,
+              "max": 0.7316176441151819,
+              "rounds": 3
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "case": "sse_burst_convert",
+          "concurrency": 1,
+          "baseline": "restai_before",
+          "current": "restai",
+          "percent_change_of_round_medians": {
+            "rps": -1.2491937985740886,
+            "latency_p50_ms": 0.23542317898650467,
+            "latency_p95_ms": -2.294828811410743,
+            "latency_p99_ms": 24.926191265476085,
+            "text_ttft_p50_ms": -2.7086983189542613,
+            "text_ttft_p99_ms": 18.894243441501946,
+            "gateway_cpu_ms_per_request": 0.08118370970664479,
+            "rss_peak_mib": 6.196213425129082,
+            "mock_cpu_cores": -3.804533815195399,
+            "loadgen_cpu_cores_including_startup": -0.6417819211175013
+          }
+        },
+        {
+          "case": "sse_burst_convert",
+          "concurrency": 1,
+          "baseline": "restai",
+          "current": "restai_features",
+          "percent_change_of_round_medians": {
+            "rps": 1.1756088315228563,
+            "latency_p50_ms": 0.28580425075737104,
+            "latency_p95_ms": 1.1250816589131851,
+            "latency_p99_ms": -20.502672306162463,
+            "text_ttft_p50_ms": 3.098574534911802,
+            "text_ttft_p99_ms": -5.486588256159575,
+            "gateway_cpu_ms_per_request": 0.17729317616035356,
+            "rss_peak_mib": 1.7828200972447306,
+            "mock_cpu_cores": 3.519528621554646,
+            "loadgen_cpu_cores_including_startup": 0.24938216518324285
+          }
+        },
+        {
+          "case": "sse_burst_convert",
+          "concurrency": 1,
+          "baseline": "restai_features",
+          "current": "restai_observed",
+          "percent_change_of_round_medians": {
+            "rps": -2.4862138220791974,
+            "latency_p50_ms": 3.5289590652111125,
+            "latency_p95_ms": 3.0827861963201864,
+            "latency_p99_ms": 3.498797163532519,
+            "text_ttft_p50_ms": 0.5723094498798931,
+            "text_ttft_p99_ms": -7.914671387475103,
+            "gateway_cpu_ms_per_request": 3.742749938628709,
+            "rss_peak_mib": -0.6369426751592355,
+            "mock_cpu_cores": -2.6819623777409096,
+            "loadgen_cpu_cores_including_startup": -2.161115110831424
+          }
+        },
+        {
+          "case": "sse_burst_raw",
+          "concurrency": 1,
+          "baseline": "restai_before",
+          "current": "restai",
+          "percent_change_of_round_medians": {
+            "rps": 0.47593587543535154,
+            "latency_p50_ms": 0.2879195248683297,
+            "latency_p95_ms": -0.5818673742813307,
+            "latency_p99_ms": -3.476156687798615,
+            "text_ttft_p50_ms": -6.432788948150348,
+            "text_ttft_p99_ms": -4.3604691059811795,
+            "gateway_cpu_ms_per_request": -0.48041928902671227,
+            "rss_peak_mib": 9.18727915194346,
+            "mock_cpu_cores": -2.745187690042017,
+            "loadgen_cpu_cores_including_startup": 0.08135983394417234
+          }
+        },
+        {
+          "case": "sse_burst_raw",
+          "concurrency": 1,
+          "baseline": "restai",
+          "current": "restai_features",
+          "percent_change_of_round_medians": {
+            "rps": -0.7368419203697352,
+            "latency_p50_ms": 0.2549794527750615,
+            "latency_p95_ms": 0.21195679137819834,
+            "latency_p99_ms": 2.359851225352827,
+            "text_ttft_p50_ms": 18.47098973456005,
+            "text_ttft_p99_ms": 28.808977557899063,
+            "gateway_cpu_ms_per_request": 2.1208909549551125,
+            "rss_peak_mib": -0.3236245954692518,
+            "mock_cpu_cores": 6.38599539329312,
+            "loadgen_cpu_cores_including_startup": -0.30445310299159756
+          }
+        },
+        {
+          "case": "sse_burst_raw",
+          "concurrency": 1,
+          "baseline": "restai_features",
+          "current": "restai_observed",
+          "percent_change_of_round_medians": {
+            "rps": 2.275267191050445,
+            "latency_p50_ms": -5.954145027889979,
+            "latency_p95_ms": -16.183459430688085,
+            "latency_p99_ms": -14.221722784996116,
+            "text_ttft_p50_ms": -9.316368730755297,
+            "text_ttft_p99_ms": -14.004230708706377,
+            "gateway_cpu_ms_per_request": 50.48234116604257,
+            "rss_peak_mib": 2.4350649350649345,
+            "mock_cpu_cores": -12.449006805804386,
+            "loadgen_cpu_cores_including_startup": -1.6114811767675374
+          }
+        }
+      ]
+    },
+    "burst-confirmation": {
+      "raw_file": "gateway-v2-burst-confirmation-2026-10-17.json",
+      "raw_sha256": "7977f08035e1250e6a07484a403ae7fe9a4b9d0f9a78ccae831cbe9bc2675075",
+      "completed": true,
+      "records": 15,
+      "semantic_checks": 15,
+      "successful_requests": 5417,
+      "errors": 0,
+      "groups": [
+        {
+          "case": "sse_burst_convert",
+          "concurrency": 1,
+          "kind": "direct",
+          "requests": 2770,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 138.3063437686444,
+              "min": 138.07809422251296,
+              "max": 138.62989885356507,
+              "rounds": 5
+            },
+            "latency_p50_ms": {
+              "median": 1.846708,
+              "min": 1.830417,
+              "max": 1.859708,
+              "rounds": 5
+            },
+            "latency_p95_ms": {
+              "median": 2.0515,
+              "min": 2.029583,
+              "max": 2.060792,
+              "rounds": 5
+            },
+            "latency_p99_ms": {
+              "median": 2.157291,
+              "min": 2.1375,
+              "max": 2.213917,
+              "rounds": 5
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.210916,
+              "min": 0.205583,
+              "max": 0.217709,
+              "rounds": 5
+            },
+            "text_ttft_p99_ms": {
+              "median": 0.346542,
+              "min": 0.316292,
+              "max": 0.3565,
+              "rounds": 5
+            },
+            "mock_cpu_cores": {
+              "median": 0.11791382851839066,
+              "min": 0.11714335114330168,
+              "max": 0.12003885160973944,
+              "rounds": 5
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.8907744190193521,
+              "min": 0.8892386400569792,
+              "max": 0.8928649720119035,
+              "rounds": 5
+            }
+          }
+        },
+        {
+          "case": "sse_burst_convert",
+          "concurrency": 1,
+          "kind": "restai",
+          "requests": 1327,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 66.2291785231527,
+              "min": 66.15806509878709,
+              "max": 66.2973338734798,
+              "rounds": 5
+            },
+            "latency_p50_ms": {
+              "median": 9.95175,
+              "min": 9.9355,
+              "max": 9.966208,
+              "rounds": 5
+            },
+            "latency_p95_ms": {
+              "median": 10.2315,
+              "min": 10.222208,
+              "max": 10.299083,
+              "rounds": 5
+            },
+            "latency_p99_ms": {
+              "median": 10.522666,
+              "min": 10.422458,
+              "max": 10.89475,
+              "rounds": 5
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.581125,
+              "min": 0.558667,
+              "max": 0.591459,
+              "rounds": 5
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.143459,
+              "min": 1.059709,
+              "max": 1.199209,
+              "rounds": 5
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 9.637209905660375,
+              "min": 9.621171226415093,
+              "max": 9.661819811320756,
+              "rounds": 5
+            },
+            "rss_peak_mib": {
+              "median": 9.6875,
+              "min": 9.265625,
+              "max": 10.0625,
+              "rounds": 5
+            },
+            "mock_cpu_cores": {
+              "median": 0.04658919679371874,
+              "min": 0.04575185400922008,
+              "max": 0.04746868335499711,
+              "rounds": 5
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.4374537837317054,
+              "min": 0.4369598142878944,
+              "max": 0.4380992680520886,
+              "rounds": 5
+            }
+          }
+        },
+        {
+          "case": "sse_burst_convert",
+          "concurrency": 1,
+          "kind": "restai_before",
+          "requests": 1320,
+          "errors": 0,
+          "metrics": {
+            "rps": {
+              "median": 66.29214375096585,
+              "min": 64.38768910119613,
+              "max": 66.48275465599394,
+              "rounds": 5
+            },
+            "latency_p50_ms": {
+              "median": 9.927,
+              "min": 9.899834,
+              "max": 9.99725,
+              "rounds": 5
+            },
+            "latency_p95_ms": {
+              "median": 10.2555,
+              "min": 10.208959,
+              "max": 10.471292,
+              "rounds": 5
+            },
+            "latency_p99_ms": {
+              "median": 10.765,
+              "min": 10.47925,
+              "max": 14.5605,
+              "rounds": 5
+            },
+            "text_ttft_p50_ms": {
+              "median": 0.566167,
+              "min": 0.550542,
+              "max": 0.600042,
+              "rounds": 5
+            },
+            "text_ttft_p99_ms": {
+              "median": 1.13725,
+              "min": 1.118666,
+              "max": 1.231417,
+              "rounds": 5
+            },
+            "gateway_cpu_ms_per_request": {
+              "median": 9.621970864661652,
+              "min": 9.592388314536338,
+              "max": 9.718318959948318,
+              "rounds": 5
+            },
+            "rss_peak_mib": {
+              "median": 9.46875,
+              "min": 8.859375,
+              "max": 9.875,
+              "rounds": 5
+            },
+            "mock_cpu_cores": {
+              "median": 0.04524003622990558,
+              "min": 0.04471525356328921,
+              "max": 0.047387408437408095,
+              "rounds": 5
+            },
+            "loadgen_cpu_cores_including_startup": {
+              "median": 0.43705612875538086,
+              "min": 0.42476009457748926,
+              "max": 0.4394377453743859,
+              "rounds": 5
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "case": "sse_burst_convert",
+          "concurrency": 1,
+          "baseline": "restai_before",
+          "current": "restai",
+          "percent_change_of_round_medians": {
+            "rps": -0.09498143256565506,
+            "latency_p50_ms": 0.24932003626474408,
+            "latency_p95_ms": -0.23402076934326832,
+            "latency_p99_ms": -2.2511286576869627,
+            "text_ttft_p50_ms": 2.6419766605966233,
+            "text_ttft_p99_ms": 0.5459661464057852,
+            "gateway_cpu_ms_per_request": 0.1583775425333167,
+            "rss_peak_mib": 2.310231023102305,
+            "mock_cpu_cores": 2.982226974701918,
+            "loadgen_cpu_cores_including_startup": 0.09098487589156434
+          }
+        }
+      ]
+    }
+  }
+}

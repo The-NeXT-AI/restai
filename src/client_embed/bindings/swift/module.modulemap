@@ -1,0 +1,4 @@
+module CRestaiClient {
+  header "../../ffi/include/restai_client_embed.h"
+  export *
+}

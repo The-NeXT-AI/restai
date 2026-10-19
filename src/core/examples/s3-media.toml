@@ -1,0 +1,57 @@
+# S3-compatible example; endpoints are local-only, no provider/cloud calls on --check.
+listen = "127.0.0.1:8080"
+workers = 1
+gateway_api_key_env = "RESTAI_GATEWAY_KEY"
+
+[media_storage]
+endpoint = "http://127.0.0.1:9000"
+# public_endpoint = "https://s3-public.example.com"
+allow_http = true # Local tests only; use HTTPS in production.
+region = "us-east-1"
+bucket = "private-ai-media"
+path_style = true
+prefix = "restai"
+access_key_id_secret = "RESTAI_S3_ACCESS_KEY_ID"
+secret_access_key_secret = "RESTAI_S3_SECRET_ACCESS_KEY"
+# session_token_secret = "RESTAI_S3_SESSION_TOKEN"
+upload_ttl_secs = 900
+download_ttl_secs = 900
+reference_ttl_secs = 86400
+max_audio_bytes = 67108864
+max_video_bytes = 68719476736
+part_bytes = 8388608
+max_inflight = 8
+io_timeout_secs = 300
+audio_routes = ["/v1/audio/transcriptions", "/v1/audio/translations"]
+video_routes = ["/v1/videos/{id}/content"]
+
+[[routes]]
+path = "/v1/media/audio/uploads"
+client_protocol = "s3-audio-upload"
+upstream_protocol = "s3-audio-upload"
+# Not dispatched; ticket issuance is local.
+upstream_url = "http://127.0.0.1:9000"
+upstream_model = "media-audio"
+
+[[routes]]
+path = "/v1/audio/transcriptions"
+client_protocol = "openai-transcriptions"
+upstream_protocol = "openai-transcriptions"
+upstream_url = "http://127.0.0.1:9090/v1/audio/transcriptions"
+upstream_model = "mock-transcription"
+
+[[routes]]
+path = "/v1/audio/translations"
+client_protocol = "openai-translations"
+upstream_protocol = "openai-translations"
+upstream_url = "http://127.0.0.1:9090/v1/audio/translations"
+upstream_model = "mock-translation"
+
+# Host/single-principal authorization must verify provider resource ownership.
+# This explicitly opts the route into JSON containing an S3 download_url.
+[[routes]]
+path = "/v1/videos/{id}/content"
+client_protocol = "openai-video-content"
+upstream_protocol = "openai-video-content"
+upstream_url = "http://127.0.0.1:9090/v1/videos/{id}/content"
+upstream_model = "mock-video"

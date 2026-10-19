@@ -1,0 +1,448 @@
+--- a/src/core/tests/gateway.rs
++++ b/src/core/tests/gateway.rs
+@@ -1730,7 +1730,7 @@
+     (headers, chunks)
+ }
+ #[tokio::test]
+-async fn converted_sse_uses_one_wire_chunk_per_complete_event() {
++async fn converted_sse_coalesces_ready_events_into_complete_bounded_wire_chunks() {
+     let upstream = mock(|_| async {
+         Response::builder()
+             .header("content-type", "text/event-stream")
+@@ -1752,12 +1752,16 @@
+         assert!(chunk.starts_with(b"data: "));
+         assert!(chunk.ends_with(b"\n\n"));
+         let decoded = decoder.push_bytes(chunk.clone()).unwrap();
+-        assert_eq!(decoded.len(), 1, "one complete event per HTTP chunk");
++        assert!(!decoded.is_empty(), "each batch contains complete events");
++        assert!(chunk.len() <= 64 * 1024);
+         events.extend(decoded);
+     }
+     decoder.finish().unwrap();
+     assert_eq!(events.len(), 5); // role, text, finish, usage, [DONE]
+-    assert_eq!(chunks.len(), events.len());
++    assert!(
++        chunks.len() < events.len(),
++        "ready events should share HTTP chunks"
++    );
+     assert_eq!(events.last().unwrap().data, "[DONE]");
+ }
+ #[tokio::test]
+@@ -2426,3 +2430,55 @@
+     assert_eq!(response.status(), StatusCode::OK);
+     assert_eq!(response.bytes().await.unwrap(), Bytes::from_static(b"{}"));
+ }
++
++#[tokio::test]
++async fn converted_sse_batch_is_sent_before_more_upstream_data_arrives() {
++    let release = Arc::new(tokio::sync::Semaphore::new(0));
++    let gate = release.clone();
++    let upstream = mock(move |_| {
++        let gate = gate.clone();
++        async move {
++            Response::builder().header("content-type", "text/event-stream")
++                .body(stream(async_stream::try_stream! {
++                    let events = anthropic_events();
++                    let first: Vec<u8> = events[..3].iter().flat_map(|event| event.iter().copied()).collect();
++                    yield Frame::data(Bytes::from(first));
++                    let _permit = gate.acquire().await.unwrap();
++                    for event in &events[3..] { yield Frame::data(event.clone()); }
++                })).unwrap()
++        }
++    }).await;
++    let server = gateway(
++        config(&upstream.url, "openai", "anthropic"),
++        Registry::builtins(),
++    )
++    .await;
++    let response = timeout(
++        Duration::from_secs(1),
++        client()
++            .post(format!("{}/v1/chat/completions", server.url))
++            .json(&chat(true))
++            .send(),
++    )
++    .await
++    .unwrap()
++    .unwrap();
++    let mut body = response.bytes_stream();
++    let mut output = Vec::new();
++    timeout(Duration::from_secs(1), async {
++        loop {
++            output.extend_from_slice(&body.next().await.unwrap().unwrap());
++            if String::from_utf8_lossy(&output).contains("你好") {
++                break;
++            }
++        }
++    })
++    .await
++    .expect("ready text must arrive without waiting to fill a target-sized batch");
++    // The upstream cannot release its remaining events until after the first text arrives.
++    release.add_permits(1);
++    while let Some(chunk) = body.next().await {
++        output.extend_from_slice(&chunk.unwrap());
++    }
++    assert!(output.ends_with(b"data: [DONE]\n\n"));
++}
+--- a/src/gateway_runtime/src/engine/body.rs
++++ b/src/gateway_runtime/src/engine/body.rs
+@@ -3,9 +3,10 @@
+ use crate::{
+     Result,
+     buffer::{BufferChain, PooledBytes},
++    sse::Event,
+     state::Phase,
+ };
+-use bytes::{Buf, Bytes};
++use bytes::{Buf, Bytes, BytesMut};
+ use futures_util::Stream;
+ use http_body::Frame;
+ use http_body_util::{BodyExt, Full, StreamBody};
+@@ -64,6 +65,76 @@
+         }
+     }
+ }
++// Coalesce only events already produced by the current parser/filter batch.
++// This iterator never polls upstream, waits for more events, or creates a queue.
++// A single oversized event keeps its scatter/gather representation; its existing
++// protocol/event limits still apply, without an extra large payload copy.
++const MAX_SSE_BATCH_BYTES: usize = 64 * 1024;
++
++pub(super) struct EventBatches<'a> {
++    events: std::vec::Drain<'a, Event>,
++    failed: bool,
++}
++
++pub(super) fn event_batches(events: &mut Vec<Event>) -> EventBatches<'_> {
++    EventBatches {
++        events: events.drain(..),
++        failed: false,
++    }
++}
++
++impl EventBatches<'_> {
++    fn encode_next(&mut self) -> Result<Output> {
++        if self.events.len() == 1 {
++            return self
++                .events
++                .next()
++                .expect("nonempty batch")
++                .encode()
++                .map(Into::into);
++        }
++        let mut count = 0;
++        let mut len = 0usize;
++        for event in self.events.as_slice() {
++            let event_len = event.encoded_len()?;
++            if count != 0 && event_len > MAX_SSE_BATCH_BYTES.saturating_sub(len) {
++                break;
++            }
++            len = len.saturating_add(event_len);
++            count += 1;
++            if len >= MAX_SSE_BATCH_BYTES {
++                break;
++            }
++        }
++        if count == 1 {
++            return self
++                .events
++                .next()
++                .expect("nonempty batch")
++                .encode()
++                .map(Into::into);
++        }
++        let mut bytes = BytesMut::with_capacity(len);
++        for event in self.events.by_ref().take(count) {
++            event.encode_into(&mut bytes)?;
++        }
++        Ok(bytes.freeze().into())
++    }
++}
++
++impl Iterator for EventBatches<'_> {
++    type Item = Result<Output>;
++
++    fn next(&mut self) -> Option<Self::Item> {
++        if self.failed || self.events.len() == 0 {
++            return None;
++        }
++        let output = self.encode_next();
++        self.failed = output.is_err();
++        Some(output)
++    }
++}
++
+ pub(crate) fn frames(s: impl Stream<Item = Result<Frame<Output>>> + Send + 'static) -> WireBody {
+     StreamBody::new(Box::pin(s) as Frames).boxed_unsync()
+ }
+@@ -266,3 +337,105 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod event_batch_tests {
++    use super::*;
++
++    fn flatten(output: &mut Output) -> Bytes {
++        output.copy_to_bytes(output.remaining())
++    }
++
++    #[test]
++    fn ready_events_are_coalesced_with_bounded_frames_and_identical_bytes() {
++        let mut events: Vec<_> = (0..1024)
++            .map(|index| Event::data(Bytes::from(format!("{index}:{}\n你好", "x".repeat(256)))))
++            .collect();
++        let capacity = events.capacity();
++        let expected: Vec<u8> = events
++            .iter()
++            .flat_map(|event| event.encode().unwrap().into_iter().flatten())
++            .collect();
++        let mut actual = Vec::new();
++        let mut count = 0;
++        for output in event_batches(&mut events) {
++            let mut output = output.unwrap();
++            assert!(output.remaining() <= MAX_SSE_BATCH_BYTES);
++            let bytes = flatten(&mut output);
++            assert!(bytes.starts_with(b"data: "));
++            assert!(bytes.ends_with(b"\n\n"));
++            actual.extend_from_slice(&bytes);
++            count += 1;
++        }
++        assert_eq!(actual, expected);
++        assert!(
++            count < 16,
++            "a ready batch should not emit one frame per event"
++        );
++        assert!(events.is_empty());
++        assert_eq!(events.capacity(), capacity);
++    }
++
++    #[test]
++    fn single_and_oversized_events_preserve_shared_payloads() {
++        for with_tail in [false, true] {
++            let payload = Bytes::from(vec![b'x'; MAX_SSE_BATCH_BYTES * 2]);
++            let pointer = payload.as_ptr();
++            let mut events = vec![Event::data(payload)];
++            if with_tail {
++                events.push(Event::data("tail"));
++            }
++            let mut batches = event_batches(&mut events);
++            let mut output = batches.next().unwrap().unwrap();
++            output.advance(b"data: ".len());
++            assert_eq!(
++                output.chunk().as_ptr(),
++                pointer,
++                "do not copy a single large event"
++            );
++            if with_tail {
++                let mut tail = batches.next().unwrap().unwrap();
++                assert_eq!(flatten(&mut tail), "data: tail\n\n");
++            }
++            assert!(batches.next().is_none());
++        }
++    }
++
++    #[test]
++    fn exact_size_boundary_does_not_split_sse_events() {
++        let mut events = vec![
++            Event::data(Bytes::from(vec![b'x'; MAX_SSE_BATCH_BYTES - 8])),
++            Event::data("a"),
++            Event::data("b"),
++        ];
++        let lengths: Vec<_> = event_batches(&mut events)
++            .map(|output| output.unwrap().remaining())
++            .collect();
++        assert_eq!(lengths, [MAX_SSE_BATCH_BYTES, 18]);
++    }
++
++    #[test]
++    fn cancellation_discards_unconsumed_events_and_errors_are_terminal() {
++        let mut events = vec![
++            Event::data(Bytes::from(vec![b'x'; MAX_SSE_BATCH_BYTES])),
++            Event::data("pending"),
++        ];
++        let mut batches = event_batches(&mut events);
++        assert!(batches.next().unwrap().is_ok());
++        drop(batches);
++        assert!(events.is_empty());
++
++        let mut events = vec![
++            Event::data("ready"),
++            Event {
++                id: Some("bad\nid".into()),
++                ..Event::default()
++            },
++        ];
++        let mut batches = event_batches(&mut events);
++        assert!(batches.next().unwrap().is_err());
++        assert!(batches.next().is_none());
++        drop(batches);
++        assert!(events.is_empty());
++    }
++}
+--- a/src/gateway_runtime/src/engine/mod.rs
++++ b/src/gateway_runtime/src/engine/mod.rs
+@@ -7,7 +7,7 @@
+ pub use limits::Resources;
+ use limits::{BodyLease, Scope, ScopePermit};
+ 
+-use body::{WireBody, frames, full, json_body};
++use body::{WireBody, event_batches, frames, full, json_body};
+ 
+ use crate::{
+     Error, Result,
+@@ -905,7 +905,7 @@
+                             plugin::filter_events_async(&mut life.filters,&mut life.ctx,out,c.max_event_bytes).await
+                         }.await;
+                         match finished {
+-                            Ok(events)=>{for event in events{yield Frame::data(event.encode()?.into());}life.ctx.state.advance(Phase::Completed)?;}
++                            Ok(mut events)=>{for output in event_batches(&mut events){yield Frame::data(output?);}life.ctx.state.advance(Phase::Completed)?;}
+                             Err(error)=>{life.ctx.state.advance(Phase::Failed)?;let packet=stream_error(&error);if !transform {Err::<(),Error>(error)?;}yield Frame::data(packet.into());}
+                         }
+                         break;
+@@ -932,7 +932,7 @@
+                         Ok::<(),Error>(())
+                     }.await;
+                     match transformed{
+-                        Ok(())=>{for event in pending.drain(..){yield Frame::data(event.encode()?.into());}}
++                        Ok(())=>{for output in event_batches(&mut pending){yield Frame::data(output?);}}
+                         Err(error)=>{life.ctx.state.advance(Phase::Failed)?;let packet=stream_error(&error);if !transform {Err::<(),Error>(error)?;}yield Frame::data(packet.into());return;}
+                     }
+                 }
+--- a/src/kernel/src/codec/sse.rs
++++ b/src/kernel/src/codec/sse.rs
+@@ -70,6 +70,45 @@
+                 .saturating_add(6 * memchr::memchr_iter(b'\n', &self.data).count());
+         }
+         Ok(n)
++    }
++    /// Append the same wire representation as `encode` to a contiguous batch.
++    /// Validation finishes before modifying `out`. This deliberately copies the
++    /// payload once so many already-ready events can share one HTTP data frame.
++    pub fn encode_into(&self, out: &mut BytesMut) -> Result<()> {
++        let len = self.encoded_len()?;
++        out.reserve(len);
++        for comment in &self.comments {
++            out.extend_from_slice(b":");
++            out.extend_from_slice(comment.as_bytes());
++            out.extend_from_slice(b"\n");
++        }
++        for (field, value) in [("event", &self.event), ("id", &self.id)] {
++            if let Some(value) = value {
++                out.extend_from_slice(field.as_bytes());
++                out.extend_from_slice(b": ");
++                out.extend_from_slice(value.as_bytes());
++                out.extend_from_slice(b"\n");
++            }
++        }
++        if let Some(retry) = self.retry {
++            out.extend_from_slice(b"retry: ");
++            out.extend_from_slice(retry.to_string().as_bytes());
++            out.extend_from_slice(b"\n");
++        }
++        if self.data_present || !self.data.is_empty() {
++            let mut start = 0;
++            for end in memchr::memchr_iter(b'\n', &self.data) {
++                out.extend_from_slice(b"data: ");
++                out.extend_from_slice(&self.data[start..end]);
++                out.extend_from_slice(b"\n");
++                start = end + 1;
++            }
++            out.extend_from_slice(b"data: ");
++            out.extend_from_slice(&self.data[start..]);
++            out.extend_from_slice(b"\n");
++        }
++        out.extend_from_slice(b"\n");
++        Ok(())
+     }
+     /// The payload is sliced, not concatenated into a second large allocation.
+     pub fn encode(&self) -> Result<BufferChain> {
+@@ -348,3 +387,87 @@
+         assert_eq!(e[0].id, None);
+     }
+ }
++
++#[cfg(test)]
++mod contiguous_encoding_tests {
++    use super::*;
++
++    #[test]
++    fn contiguous_encoding_matches_shared_chains_and_encoded_length() {
++        let payloads = ["", "hello", "\n", "one\ntwo\n", "你好🌏\nnext", "a\nb\nc"];
++        for payload in payloads {
++            for metadata in [false, true] {
++                for present in [false, true] {
++                    let event = Event {
++                        data: Bytes::copy_from_slice(payload.as_bytes()),
++                        data_present: present,
++                        event: metadata.then(|| "delta".into()),
++                        id: metadata.then(|| "7".into()),
++                        retry: metadata.then_some(u64::MAX),
++                        comments: if metadata {
++                            vec!["".into(), "keepalive".into()]
++                        } else {
++                            Vec::new()
++                        },
++                    };
++                    let expected: Vec<u8> = event.encode().unwrap().into_iter().flatten().collect();
++                    let mut output = BytesMut::from(&b"prefix:"[..]);
++                    event.encode_into(&mut output).unwrap();
++                    assert_eq!(&output[..7], b"prefix:");
++                    assert_eq!(&output[7..], expected);
++                    assert_eq!(output.len() - 7, event.encoded_len().unwrap());
++                }
++            }
++        }
++        // Exercise metadata lengths and payload newline positions, not just fixed fixtures.
++        for index in 0..256 {
++            let event = Event {
++                id: Some(index.to_string()),
++                retry: Some(index),
++                comments: vec![format!("case {index}")],
++                ..Event::data(Bytes::from(format!(
++                    "{}\n{}",
++                    "x".repeat(index as usize),
++                    "你".repeat(index as usize % 19)
++                )))
++            };
++            let mut output = BytesMut::new();
++            event.encode_into(&mut output).unwrap();
++            assert_eq!(output.len(), event.encoded_len().unwrap());
++            assert_eq!(
++                output.as_ref(),
++                event
++                    .encode()
++                    .unwrap()
++                    .into_iter()
++                    .flatten()
++                    .collect::<Vec<_>>()
++            );
++        }
++    }
++
++    #[test]
++    fn invalid_event_does_not_partially_modify_a_batch() {
++        for event in [
++            Event {
++                comments: vec!["bad\ncomment".into()],
++                ..Event::default()
++            },
++            Event {
++                event: Some("bad\revent".into()),
++                ..Event::default()
++            },
++            Event {
++                id: Some("bad\0id".into()),
++                ..Event::default()
++            },
++            Event::data("bad\rdata"),
++        ] {
++            let mut output = BytesMut::from(&b"previous event\n\n"[..]);
++            let original = output.clone();
++            assert!(event.encode_into(&mut output).is_err());
++            assert_eq!(output, original);
++            assert!(event.encode().is_err());
++        }
++    }
++}

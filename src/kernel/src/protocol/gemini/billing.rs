@@ -1,0 +1,47 @@
+//! Google GenerateContent UsageMetadata (official API reference, checked 2026-10-17).
+//! Billable input includes tool-use prompts; output includes thinking. The total
+//! is prompt + tool-use prompt + thoughts + candidates, not text candidates alone.
+use crate::{Result, billing::BillingRecord, json::Ref};
+pub(crate) fn token_counts(usage: Ref<'_>) -> Result<(Option<u64>, Option<u64>)> {
+    let add = |base: &str, extra: &str| -> Result<Option<u64>> {
+        let extra = crate::billing::count(usage, extra)?.unwrap_or(0);
+        let base = crate::billing::count(usage, base)?;
+        if extra > 0 && base.is_none() {
+            return Err(crate::Error::Protocol(
+                "incomplete Gemini billable counter".into(),
+            ));
+        }
+        base.map(|n| {
+            n.checked_add(extra)
+                .ok_or(crate::Error::Limit("provider usage overflow"))
+        })
+        .transpose()
+    };
+    let input = add("promptTokenCount", "toolUsePromptTokenCount")?;
+    let output = add("candidatesTokenCount", "thoughtsTokenCount")?;
+    if let (Some(i), Some(o), Some(total)) = (
+        input,
+        output,
+        crate::billing::count(usage, "totalTokenCount")?,
+    ) && i.checked_add(o) != Some(total)
+    {
+        return Err(crate::Error::Protocol(
+            "inconsistent Gemini total usage".into(),
+        ));
+    }
+    Ok((input, output))
+}
+pub(crate) fn observe(previous: &mut BillingRecord, data: &[u8]) -> Result<()> {
+    crate::json::with_slice(data, |v| observe_ref(previous, v))
+}
+pub(crate) fn observe_ref(previous: &mut BillingRecord, v: Ref<'_>) -> Result<()> {
+    let usage = v.at("usageMetadata");
+    let (input_tokens, output_tokens) = token_counts(usage)?;
+    previous.merge(BillingRecord {
+        input_tokens,
+        output_tokens,
+        cached_input_tokens: crate::billing::count(usage, "cachedContentTokenCount")?,
+        ..Default::default()
+    });
+    Ok(())
+}

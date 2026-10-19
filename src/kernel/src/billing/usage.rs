@@ -1,0 +1,181 @@
+//! Upstream usage observation, independent of client usage visibility and filters.
+//! Values are cumulative snapshots, never an instruction to debit an account.
+use crate::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+#[cfg(any(
+    feature = "protocol-openai",
+    feature = "protocol-anthropic",
+    feature = "protocol-gemini"
+))]
+pub(crate) fn count(value: crate::json::Ref<'_>, key: &str) -> Result<Option<u64>> {
+    match value.get(key) {
+        None => Ok(None),
+        Some(v) if v.is_null() => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| crate::Error::Protocol("invalid provider token counter".into())),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BillingRecord {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    /// Decimal text, not floating-point money. The gateway does not price tokens.
+    pub amount: Option<String>,
+    pub currency: Option<String>,
+    pub metadata: Map<String, Value>,
+}
+impl BillingRecord {
+    pub fn total_tokens(&self) -> Option<u64> {
+        self.input_tokens?.checked_add(self.output_tokens?)
+    }
+    /// Partial cumulative snapshot: absent fields retain their previous values.
+    /// Repeated identical usage events do not double-count tokens.
+    pub fn merge(&mut self, update: Self) {
+        macro_rules! replace { ($($field:ident),*) => {$(if update.$field.is_some() { self.$field = update.$field; })*}; }
+        replace!(
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+            cache_creation_input_tokens,
+            amount,
+            currency
+        );
+        self.metadata.extend(update.metadata);
+    }
+    /// Observe an already parsed provider object; no second JSON parse for fused codecs.
+    pub fn observe_ref(&mut self, protocol: &str, value: crate::json::Ref<'_>) -> Result<()> {
+        let _ = value;
+        match protocol {
+            #[cfg(feature = "protocol-openai")]
+            "openai" => crate::protocol::openai::observe_billing_ref(self, value),
+            #[cfg(feature = "protocol-openai")]
+            "openai-responses" => crate::protocol::responses::observe_billing_ref(self, value),
+            #[cfg(feature = "protocol-anthropic")]
+            "anthropic" => crate::protocol::anthropic::observe_billing_ref(self, value),
+            #[cfg(feature = "protocol-gemini")]
+            "gemini" => crate::protocol::gemini::observe_billing_ref(self, value),
+            #[cfg(feature = "protocol-gemini")]
+            "gemini-interactions" => {
+                crate::protocol::interactions::observe_billing_ref(self, value)
+            }
+            _ => Ok(()),
+        }
+    }
+    pub fn observe(&mut self, protocol: &str, data: &[u8]) -> Result<()> {
+        // Billing is opt-in. Avoid JSON parsing for ordinary text deltas. Escapes
+        // fall back to parsing so escaped usage keys cannot disappear silently.
+        if data.is_empty()
+            || data == b"[DONE]"
+            || ![
+                "openai",
+                "openai-responses",
+                "anthropic",
+                "gemini",
+                "gemini-interactions",
+            ]
+            .contains(&protocol)
+        {
+            return Ok(());
+        }
+        if memchr::memmem::find(data, b"usage").is_none() && memchr::memchr(b'\\', data).is_none() {
+            return Ok(());
+        }
+        match protocol {
+            #[cfg(feature = "protocol-openai")]
+            "openai" => crate::protocol::openai::observe_billing(self, data),
+            #[cfg(feature = "protocol-openai")]
+            "openai-responses" => crate::json::with_slice(data, |v| {
+                crate::protocol::responses::observe_billing_ref(self, v)
+            }),
+            #[cfg(feature = "protocol-anthropic")]
+            "anthropic" => crate::protocol::anthropic::observe_billing(self, data),
+            #[cfg(feature = "protocol-gemini")]
+            "gemini" => crate::protocol::gemini::observe_billing(self, data),
+            #[cfg(feature = "protocol-gemini")]
+            "gemini-interactions" => crate::json::with_slice(data, |v| {
+                crate::protocol::interactions::observe_billing_ref(self, v)
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BillingInput<'a> {
+    pub protocol: &'a str,
+    /// "response" (full upstream JSON) or "sse" (one upstream SSE event).
+    pub source: &'a str,
+    pub data: &'a [u8],
+    pub event: Option<&'a str>,
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "protocol-anthropic",
+        all(feature = "protocol-openai", feature = "protocol-gemini")
+    )
+))]
+mod tests {
+    use super::*;
+    #[test]
+    #[cfg(feature = "protocol-anthropic")]
+    fn partial_snapshots_and_duplicates_do_not_accumulate() {
+        let mut b = BillingRecord::default();
+        b.observe("anthropic", br#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":0}}}"#).unwrap();
+        for _ in 0..2 {
+            b.observe("anthropic", br#"{"usage":{"output_tokens":5}}"#)
+                .unwrap();
+        }
+        assert_eq!(b.input_tokens, Some(9));
+        assert_eq!(b.output_tokens, Some(5));
+        assert_eq!(b.total_tokens(), Some(14));
+        assert_eq!(b.cached_input_tokens, Some(4));
+    }
+    #[test]
+    #[cfg(feature = "protocol-anthropic")]
+    fn anthropic_partial_input_snapshots_preserve_cached_totals() {
+        let mut b = BillingRecord::default();
+        b.observe(
+            "anthropic",
+            br#"{"usage":{"input_tokens":3,"cache_read_input_tokens":4}}"#,
+        )
+        .unwrap();
+        b.observe(
+            "anthropic",
+            br#"{"usage":{"input_tokens":3,"output_tokens":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(b.input_tokens, Some(7));
+        b.observe(
+            "anthropic",
+            br#"{"usage":{"cache_creation_input_tokens":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(b.input_tokens, Some(9));
+        assert_eq!(b.total_tokens(), Some(11));
+    }
+
+    #[test]
+    #[cfg(all(feature = "protocol-openai", feature = "protocol-gemini"))]
+    fn escaped_usage_and_provider_metadata_are_observed() {
+        let mut b = BillingRecord::default();
+        b.observe(
+            "openai",
+            br#"{"us\u0061ge":{"prompt_tokens":2,"completion_tokens":3}}"#,
+        )
+        .unwrap();
+        assert_eq!(b.total_tokens(), Some(5));
+        b.observe("gemini", br#"{"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":4,"cachedContentTokenCount":2}}"#).unwrap();
+        assert_eq!(b.total_tokens(), Some(11));
+        assert_eq!(b.cached_input_tokens, Some(2));
+    }
+}

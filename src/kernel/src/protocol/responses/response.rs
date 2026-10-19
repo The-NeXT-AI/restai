@@ -1,0 +1,141 @@
+use super::super::{Completion, Content, StopReason, Usage, media};
+use crate::{Error, Result, billing::BillingRecord, json::Ref};
+use serde_json::{Value, json};
+pub(super) fn usage(b: &mut BillingRecord, v: Ref<'_>) -> Result<()> {
+    if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+        let input = crate::billing::count(u, "input_tokens")?;
+        let output = crate::billing::count(u, "output_tokens")?;
+        if let (Some(i), Some(o), Some(total)) =
+            (input, output, crate::billing::count(u, "total_tokens")?)
+            && i.checked_add(o) != Some(total)
+        {
+            return Err(Error::Protocol("Responses total usage mismatch".into()));
+        }
+        let cached = crate::billing::count(u.at("input_tokens_details"), "cached_tokens")?;
+        if let (Some(i), Some(c)) = (input, cached)
+            && c > i
+        {
+            return Err(Error::Protocol(
+                "Responses cached tokens exceed input".into(),
+            ));
+        }
+        b.merge(BillingRecord {
+            input_tokens: input,
+            output_tokens: output,
+            cached_input_tokens: cached,
+            ..Default::default()
+        });
+    }
+    Ok(())
+}
+pub(super) fn decode(v: Ref<'_>) -> Result<Completion> {
+    if v.at("object") != "response" {
+        return Err(Error::Protocol("expected Responses object".into()));
+    }
+    let reason = match v.at("status").as_str() {
+        Some("completed") => StopReason::Stop,
+        Some("incomplete") => match v.at("incomplete_details").at("reason").as_str() {
+            Some("max_output_tokens") => StopReason::Length,
+            Some("content_filter") => StopReason::ContentFilter,
+            _ => return Err(Error::Unsupported("Responses incomplete reason".into())),
+        },
+        _ => return Err(Error::Protocol("Responses object is not final".into())),
+    };
+    let mut c = Completion {
+        id: v.at("id").as_str().unwrap_or("restai").into(),
+        model: v.at("model").as_str().unwrap_or_default().into(),
+        content: Vec::new(),
+        reason,
+        usage: Usage::default(),
+    };
+    for item in v
+        .at("output")
+        .as_array()
+        .ok_or_else(|| Error::Protocol("Responses output must be array".into()))?
+    {
+        match item.at("type").as_str() {
+            Some("message") => {
+                for p in item
+                    .at("content")
+                    .as_array()
+                    .ok_or_else(|| Error::Protocol("message content must be array".into()))?
+                {
+                    c.content.push(media::decode_openai(p)?);
+                }
+            }
+            Some("function_call") => {
+                c.content.push(Content::ToolCall {
+                    id: item
+                        .at("call_id")
+                        .as_str()
+                        .ok_or_else(|| Error::Protocol("missing call_id".into()))?
+                        .into(),
+                    name: item
+                        .at("name")
+                        .as_str()
+                        .ok_or_else(|| Error::Protocol("missing function name".into()))?
+                        .into(),
+                    arguments: crate::json::from_str(
+                        item.at("arguments")
+                            .as_str()
+                            .ok_or_else(|| Error::Protocol("missing arguments".into()))?,
+                    )?,
+                });
+                if c.reason == StopReason::Stop {
+                    c.reason = StopReason::ToolCalls;
+                }
+            }
+            _ => {
+                return Err(Error::Unsupported(
+                    "Responses reasoning/provider-tool output requires native Responses endpoint"
+                        .into(),
+                ));
+            }
+        }
+    }
+    let mut b = BillingRecord::default();
+    usage(&mut b, v)?;
+    c.usage = Usage {
+        input: b.input_tokens.unwrap_or(0),
+        output: b.output_tokens.unwrap_or(0),
+    };
+    super::super::response_support::validate(c)
+}
+pub(super) fn encode(c: &Completion) -> Result<Value> {
+    let mut output = Vec::new();
+    let mut parts = Vec::new();
+    let flush = |output: &mut Vec<Value>, parts: &mut Vec<Value>| {
+        if !parts.is_empty() {
+            let index = output.len();
+            output.push(json!({"id":format!("msg_{}_{index}",c.id),"type":"message","status":"completed","role":"assistant","content":std::mem::take(parts)}));
+        }
+    };
+    for p in &c.content {
+        match p {
+            Content::Text(t) => parts.push(json!({"type":"output_text","text":t,"annotations":[]})),
+            Content::Refusal(t) => parts.push(json!({"type":"refusal","refusal":t})),
+            Content::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                flush(&mut output, &mut parts);
+                output.push(json!({"id":format!("fc_{id}"),"type":"function_call","status":"completed","call_id":id,"name":name,"arguments":crate::json::to_string(arguments)?}));
+            }
+            _ => {
+                return Err(Error::Unsupported(
+                    "content has no Responses output mapping".into(),
+                ));
+            }
+        }
+    }
+    flush(&mut output, &mut parts);
+    let incomplete = match c.reason {
+        StopReason::Length => Some("max_output_tokens"),
+        StopReason::ContentFilter => Some("content_filter"),
+        _ => None,
+    };
+    Ok(
+        json!({"id":c.id,"object":"response","created_at":crate::clock::now(),"model":c.model,"status":if incomplete.is_some(){"incomplete"}else{"completed"},"error":null,"incomplete_details":incomplete.map(|reason|json!({"reason":reason})),"output":output,"parallel_tool_calls":true,"tool_choice":"auto","tools":[],"usage":{"input_tokens":c.usage.input,"output_tokens":c.usage.output,"total_tokens":c.usage.total()}}),
+    )
+}

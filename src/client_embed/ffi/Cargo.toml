@@ -1,0 +1,21 @@
+[package]
+name = "restai-client-embed-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Versioned C ABI for the transport-free restai client engine"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["protocols"]
+protocols = ["protocol-openai", "protocol-anthropic", "protocol-gemini"]
+protocol-openai = ["restai-client-embed/protocol-openai"]
+protocol-anthropic = ["restai-client-embed/protocol-anthropic"]
+protocol-gemini = ["restai-client-embed/protocol-gemini"]
+
+[dependencies]
+restai-client-embed = { path = "..", default-features = false }
+serde_json = "1.0"

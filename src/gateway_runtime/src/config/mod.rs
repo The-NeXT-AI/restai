@@ -1,0 +1,541 @@
+use crate::{Error, Result, plugin::Registry};
+use serde::Deserialize;
+use std::{collections::HashSet, net::SocketAddr, path::Path};
+
+/// Default CLI configuration, relative to the current working directory.
+pub const DEFAULT_CONFIG_PATH: &str = "restai.toml";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub listen: SocketAddr,
+    pub workers: usize,
+    pub max_connections: usize,
+    pub max_inflight: usize,
+    /// Independent admission for request bodies, before upstream slots are acquired.
+    pub max_reading: usize,
+    /// None divides the global capacity among configured routes/origins.
+    pub max_route_inflight: Option<usize>,
+    pub max_upstream_inflight: Option<usize>,
+    /// Encoded request/non-streaming response payloads, shared across workers.
+    pub max_buffered_body_bytes: usize,
+    pub json_offload_threshold_bytes: usize,
+    pub upstream_drain_timeout_ms: u64,
+    pub upstream_drain_max_bytes: usize,
+    pub max_request_bytes: usize,
+    pub max_response_bytes: usize,
+    pub max_event_bytes: usize,
+    pub buffer_size: usize,
+    pub cached_buffers: usize,
+    pub header_timeout_secs: u64,
+    pub body_timeout_secs: u64,
+    pub downstream_write_timeout_secs: u64,
+    pub connect_timeout_secs: u64,
+    /// Additional PEM trust anchors for private HTTPS upstreams; verification stays enabled.
+    pub upstream_ca_file: Option<std::path::PathBuf>,
+    /// Independent HTTPS pools per worker. Opt in only when the upstream permits it.
+    pub upstream_pool_shards: usize,
+    /// Opt-in HTTPS adaptive pool ceiling per origin and worker (1..=16).
+    /// None preserves fixed round-robin sharding; this is not a hard socket cap.
+    pub upstream_pool_max_shards: Option<usize>,
+    /// Expansion target for entire outstanding exchanges, not peer SETTINGS.
+    pub upstream_pool_target_requests: usize,
+    /// Concurrent DNS/TCP/TLS establishments per worker, shared across pool shards.
+    pub upstream_max_connecting: usize,
+    pub upstream_header_timeout_secs: u64,
+    pub stream_idle_timeout_secs: u64,
+    pub max_stream_secs: u64,
+    pub heartbeat_secs: u64,
+    pub shutdown_timeout_secs: u64,
+    pub gateway_api_key_env: Option<String>,
+    /// Explicitly trust an external authentication boundary for a non-loopback listener.
+    /// Listener-only: embedded gateways select AuthPolicy instead.
+    pub allow_unauthenticated: bool,
+    pub portal: Option<std::sync::Arc<crate::portal::PortalConfig>>,
+    pub access: Option<std::sync::Arc<crate::access::AccessConfig>>,
+    pub media_storage: Option<std::sync::Arc<crate::storage::S3Config>>,
+    pub routing: crate::routing::RoutingConfig,
+    pub observability: crate::telemetry::ObservabilityConfig,
+    pub routes: Vec<Route>,
+    pub javascript: Vec<crate::javascript::ScriptConfig>,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:8080".parse().expect("literal"),
+            workers: 1,
+            max_connections: 1024,
+            max_inflight: 256,
+            max_reading: 256,
+            max_route_inflight: None,
+            max_upstream_inflight: None,
+            max_buffered_body_bytes: 128 * 1024 * 1024,
+            json_offload_threshold_bytes: 64 * 1024,
+            upstream_drain_timeout_ms: 200,
+            upstream_drain_max_bytes: 64 * 1024,
+            max_request_bytes: 2 * 1024 * 1024,
+            max_response_bytes: 8 * 1024 * 1024,
+            max_event_bytes: 1024 * 1024,
+            buffer_size: 16 * 1024,
+            cached_buffers: 128,
+            header_timeout_secs: 15,
+            body_timeout_secs: 30,
+            downstream_write_timeout_secs: 30,
+            connect_timeout_secs: 10,
+            upstream_ca_file: None,
+            upstream_pool_shards: 1,
+            upstream_pool_max_shards: None,
+            upstream_pool_target_requests: 100,
+            upstream_max_connecting: 16,
+            upstream_header_timeout_secs: 60,
+            stream_idle_timeout_secs: 90,
+            max_stream_secs: 900,
+            heartbeat_secs: 15,
+            shutdown_timeout_secs: 30,
+            gateway_api_key_env: None,
+            allow_unauthenticated: false,
+            portal: None,
+            access: None,
+            media_storage: None,
+            routing: Default::default(),
+            observability: Default::default(),
+            routes: Vec::new(),
+            javascript: Vec::new(),
+        }
+    }
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub path: String,
+    pub client_protocol: String,
+    pub upstream_protocol: String,
+    pub upstream_url: String,
+    pub upstream_model: Option<String>,
+    pub api_key_env: Option<String>,
+    /// Gemini carries stream selection in its URL rather than in JSON.
+    pub stream: Option<bool>,
+    #[serde(default)]
+    pub filters: Vec<String>,
+}
+impl Config {
+    pub(crate) fn validate_pool(&self) -> Result<()> {
+        if !(1..=16).contains(&self.upstream_pool_shards) {
+            return Err(Error::Config("upstream_pool_shards must be 1..=16".into()));
+        }
+        if self
+            .upstream_pool_max_shards
+            .is_some_and(|max| !(self.upstream_pool_shards..=16).contains(&max))
+        {
+            return Err(Error::Config(
+                "upstream_pool_max_shards must be upstream_pool_shards..=16".into(),
+            ));
+        }
+        if !(1..=65536).contains(&self.upstream_pool_target_requests) {
+            return Err(Error::Config(
+                "upstream_pool_target_requests must be 1..=65536".into(),
+            ));
+        }
+        if !(1..=256).contains(&self.upstream_max_connecting) {
+            return Err(Error::Config(
+                "upstream_max_connecting must be 1..=256".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let mut c: Self = toml::from_str(&std::fs::read_to_string(path)?)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        c.resolve_paths(path);
+        Ok(c)
+    }
+    pub(crate) fn resolve_paths(&mut self, path: &Path) {
+        if let Some(portal) = self.portal.as_mut() {
+            let portal = std::sync::Arc::make_mut(portal);
+            if portal.journal.is_relative() {
+                portal.journal = path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(&portal.journal);
+            }
+        }
+        if let Some(ca) = self.upstream_ca_file.as_mut()
+            && ca.is_relative()
+        {
+            *ca = path.parent().unwrap_or_else(|| Path::new(".")).join(&*ca);
+        }
+        if let Some(file) = self.observability.report_file.as_mut()
+            && file.is_relative()
+        {
+            *file = path.parent().unwrap_or_else(|| Path::new(".")).join(&*file);
+        }
+        if let Some(a) = self
+            .access
+            .as_mut()
+            .and_then(|a| std::sync::Arc::make_mut(a).accounting.as_mut())
+            && a.journal.is_relative()
+        {
+            a.journal = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(&a.journal);
+        }
+    }
+    /// Validate the real bound address too, when a host supplies its own listener.
+    pub fn validate_listener(&self, address: SocketAddr) -> Result<()> {
+        if !address.ip().to_canonical().is_loopback()
+            && self.portal.is_none()
+            && self.access.is_none()
+            && self.gateway_api_key_env.is_none()
+            && !self.allow_unauthenticated
+        {
+            return Err(Error::Config(
+                "non-loopback listener requires access or gateway_api_key_env; set allow_unauthenticated = true only behind a trusted authentication boundary".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub fn validate(&self, registry: &Registry) -> Result<()> {
+        self.validate_listener(self.listen)?;
+        if let Some(portal) = &self.portal {
+            portal.validate()?;
+            if self.access.is_some() || self.gateway_api_key_env.is_some() {
+                return Err(Error::Config(
+                    "portal, access and legacy auth are mutually exclusive".into(),
+                ));
+            }
+            if self
+                .observability
+                .report_file
+                .as_ref()
+                .is_some_and(|p| p == &portal.journal)
+            {
+                return Err(Error::Config("portal WAL cannot be telemetry sink".into()));
+            }
+        }
+        if let Some(tools) = registry.server_tools() {
+            tools.validate(self, registry)?;
+        }
+
+        if let Some(a) = &self.access {
+            if self.gateway_api_key_env.is_some() {
+                return Err(Error::Config(
+                    "access and legacy gateway key are mutually exclusive".into(),
+                ));
+            }
+            a.validate()?;
+            if a.tenants
+                .iter()
+                .filter_map(|t| t.rate.as_ref())
+                .chain(a.keys.iter().filter_map(|k| k.rate.as_ref()))
+                .any(|r| usize::from(r.worker_slices) > self.workers)
+            {
+                return Err(Error::Config(
+                    "worker_slices cannot exceed configured worker count".into(),
+                ));
+            }
+        }
+        self.validate_pool()?;
+        if let Some(storage) = &self.media_storage {
+            storage.validate(self, registry)?;
+        }
+        for route in &self.routes {
+            if registry
+                .adapter(&route.client_protocol)?
+                .operation()
+                .is_some_and(|s| s.operation == crate::protocol::operations::Operation::AudioUpload)
+                && self.media_storage.is_none()
+            {
+                return Err(Error::Config(
+                    "s3-audio-upload requires media_storage configuration".into(),
+                ));
+            }
+        }
+        self.routing.validate(self, registry)?;
+        self.observability.validate(self)?;
+        if self.javascript.len() > 64 {
+            return Err(Error::Config("too many JavaScript modules".into()));
+        }
+        for script in &self.javascript {
+            script.validate()?;
+        }
+        for (name, n) in [
+            ("workers", self.workers),
+            ("max_connections", self.max_connections),
+            ("max_inflight", self.max_inflight),
+            ("max_reading", self.max_reading),
+            ("max_buffered_body_bytes", self.max_buffered_body_bytes),
+            (
+                "json_offload_threshold_bytes",
+                self.json_offload_threshold_bytes,
+            ),
+            ("upstream_drain_max_bytes", self.upstream_drain_max_bytes),
+            ("max_request_bytes", self.max_request_bytes),
+            ("max_response_bytes", self.max_response_bytes),
+            ("max_event_bytes", self.max_event_bytes),
+            ("buffer_size", self.buffer_size),
+        ] {
+            if n == 0 {
+                return Err(Error::Config(format!("{name} must be positive")));
+            }
+        }
+        if self.workers > 256
+            || self.max_connections > tokio::sync::Semaphore::MAX_PERMITS
+            || self.max_inflight > tokio::sync::Semaphore::MAX_PERMITS
+            || self.max_reading > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            return Err(Error::Config("worker/admission limit too large".into()));
+        }
+        if [self.max_route_inflight, self.max_upstream_inflight]
+            .into_iter()
+            .flatten()
+            .any(|n| n == 0 || n > self.max_inflight)
+        {
+            return Err(Error::Config(
+                "route/upstream limits must be 1..=max_inflight".into(),
+            ));
+        }
+        if !(1..=1000).contains(&self.upstream_drain_timeout_ms) {
+            return Err(Error::Config(
+                "upstream_drain_timeout_ms must be 1..=1000".into(),
+            ));
+        }
+        for n in [
+            self.header_timeout_secs,
+            self.body_timeout_secs,
+            self.downstream_write_timeout_secs,
+            self.connect_timeout_secs,
+            self.upstream_header_timeout_secs,
+            self.stream_idle_timeout_secs,
+            self.max_stream_secs,
+            self.heartbeat_secs,
+            self.shutdown_timeout_secs,
+        ] {
+            if n == 0 || n > 31_536_000 {
+                return Err(Error::Config(
+                    "timeouts/heartbeat must be 1..=31536000 seconds".into(),
+                ));
+            }
+        }
+        if self.heartbeat_secs >= self.stream_idle_timeout_secs {
+            return Err(Error::Config(
+                "heartbeat must be shorter than upstream idle timeout".into(),
+            ));
+        }
+        if self.routes.len() > 1024 {
+            return Err(Error::Config("at most 1024 entry routes supported".into()));
+        }
+        if self.routes.is_empty() {
+            return Err(Error::Config("at least one route is required".into()));
+        }
+        let mut paths = HashSet::new();
+        for r in &self.routes {
+            if !r.path.starts_with('/')
+                || r.path.contains(['?', '#'])
+                || matches!(r.path.as_str(), "/healthz" | "/readyz")
+                || !paths.insert(&r.path)
+            {
+                return Err(Error::Config(format!("invalid/duplicate route {}", r.path)));
+            }
+            if r.upstream_model
+                .as_ref()
+                .is_some_and(|m| m.is_empty() || m.len() > 256)
+            {
+                return Err(Error::Config(
+                    "upstream_model must have 1..=256 bytes".into(),
+                ));
+            }
+            registry
+                .adapter(&r.client_protocol)?
+                .validate_client_path(&r.path)?;
+            let upstream = registry.adapter(&r.upstream_protocol)?;
+            let client = registry.adapter(&r.client_protocol)?;
+            match (client.operation(), upstream.operation()) {
+                (Some(source), Some(target)) => {
+                    if !source.can_convert(target) {
+                        return Err(Error::Config(
+                            "endpoint operations have no safe conversion mapping".into(),
+                        ));
+                    }
+                    if r.upstream_model.is_none()
+                        || r.stream.is_some()
+                        || !r.filters.is_empty()
+                        || self.routing.models.iter().any(|m| m.path == r.path)
+                    {
+                        return Err(Error::Config("operation routes require fixed model, no chat filters/stream override/model fallback".into()));
+                    }
+                    if (source.resource()
+                        || source.operation == crate::protocol::operations::Operation::VideoList)
+                        && self.access.is_some()
+                    {
+                        return Err(Error::Config("provider resource IDs need host-owned tenant authorization; shared tenant access cannot expose resource operations without an ownership repository".into()));
+                    }
+                    crate::protocol::operations::validate_template(&r.path, source.resource())?;
+                    let operation_url = reqwest::Url::parse(&r.upstream_url)
+                        .map_err(|_| Error::Config("invalid operation URL".into()))?;
+                    crate::protocol::operations::validate_template(
+                        &operation_url.path().replace("%7Bid%7D", "{id}"),
+                        target.resource(),
+                    )?;
+                    if source.resource() != r.path.contains("{id}")
+                        || target.resource() != r.upstream_url.contains("{id}")
+                    {
+                        return Err(Error::Config(
+                            "resource operations require matching {id} route/upstream templates"
+                                .into(),
+                        ));
+                    }
+                }
+                (None, None) => {
+                    if r.path.contains(['{', '}']) {
+                        return Err(Error::Config(
+                            "chat route cannot contain resource template".into(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(Error::Config(
+                        "chat and media/resource endpoints cannot be mixed".into(),
+                    ));
+                }
+            }
+            let strict = self.access.as_ref().is_some_and(|a| {
+                a.accounting.is_some() || a.tenants.iter().any(|t| t.tokens_per_minute.is_some())
+            });
+            let cap = upstream.metering_capabilities();
+            if (strict && !cap.bounded_text_tools)
+                || ((strict || (self.observability.usage && upstream.operation().is_none()))
+                    && !cap.trusted_usage)
+            {
+                return Err(Error::Config(
+                    "route lacks required bounded-request/trusted-usage capabilities".into(),
+                ));
+            }
+
+            registry.validate_modules(&r.filters)?;
+            let u =
+                reqwest::Url::parse(&r.upstream_url).map_err(|e| Error::Config(e.to_string()))?;
+            if !["http", "https"].contains(&u.scheme())
+                || u.host_str().is_none()
+                || !u.username().is_empty()
+                || u.password().is_some()
+                || u.fragment().is_some()
+            {
+                return Err(Error::Config(
+                    "upstream URL must be absolute http(s), without credentials or fragment".into(),
+                ));
+            }
+            upstream.upstream_urls(u, r.upstream_model.as_deref())?;
+        }
+        Ok(())
+    }
+    pub fn validate_secrets(&self) -> Result<()> {
+        for name in self
+            .gateway_api_key_env
+            .iter()
+            .chain(self.routes.iter().filter_map(|r| r.api_key_env.as_ref()))
+            .chain(
+                self.routing
+                    .deployments
+                    .iter()
+                    .filter_map(|d| d.api_key_env.as_ref()),
+            )
+            .chain(self.observability.metrics_key_env.iter())
+        {
+            secret(name)?;
+        }
+        if let Some(a) = &self.access {
+            for reference in a.secret_refs() {
+                secret(reference)?;
+            }
+        }
+        if let Some(storage) = &self.media_storage {
+            for reference in storage.secret_refs() {
+                secret(reference)?;
+            }
+        }
+        Ok(())
+    }
+}
+pub(crate) fn secret(name: &str) -> Result<String> {
+    let value = std::env::var(name)
+        .map_err(|_| Error::Config(format!("missing environment variable {name}")))?;
+    if value.is_empty() || http::HeaderValue::from_str(&value).is_err() {
+        return Err(Error::Config(format!("invalid secret in {name}")));
+    }
+    Ok(value)
+}
+
+pub(crate) mod policy;
+pub(crate) mod secrets;
+
+#[cfg(all(test, feature = "protocol-openai"))]
+mod listener_tests {
+    use super::*;
+    fn config() -> Config {
+        toml::from_str(
+            r#"
+[[routes]]
+path = "/chat"
+client_protocol = "openai"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:1"
+"#,
+        )
+        .unwrap()
+    }
+    #[test]
+    fn non_loopback_listeners_require_authentication_or_explicit_opt_out() {
+        assert!(!Config::default().allow_unauthenticated);
+        for address in ["0.0.0.0:8080", "[::]:8080", "192.168.1.2:8080"] {
+            let mut c = config();
+            c.listen = address.parse().unwrap();
+            let error = c.validate(&Registry::builtins()).unwrap_err();
+            assert!(error.to_string().contains("allow_unauthenticated"));
+            c.gateway_api_key_env = Some("GATEWAY_KEY".into());
+            assert!(c.validate(&Registry::builtins()).is_ok());
+            c.gateway_api_key_env = None;
+            c.allow_unauthenticated = true;
+            assert!(c.validate(&Registry::builtins()).is_ok());
+        }
+        let parsed: Config =
+            toml::from_str("listen = '0.0.0.0:8080'\nallow_unauthenticated = true").unwrap();
+        assert!(parsed.allow_unauthenticated);
+    }
+    #[test]
+    fn ipv4_mapped_loopback_is_local_but_mapped_public_addresses_require_auth() {
+        for local in ["127.0.0.1:8080", "[::1]:8080", "[::ffff:127.0.0.1]:8080"] {
+            let mut c = config();
+            c.listen = local.parse().unwrap();
+            assert!(c.validate(&Registry::builtins()).is_ok());
+        }
+        let mut c = config();
+        c.listen = "[::ffff:192.168.1.2]:8080".parse().unwrap();
+        assert!(c.validate(&Registry::builtins()).is_err());
+    }
+    #[test]
+    fn native_access_authentication_satisfies_public_listener_requirement() {
+        let mut c = config();
+        c.listen = "0.0.0.0:8080".parse().unwrap();
+        c.access = Some(std::sync::Arc::new(
+            toml::from_str(
+                r#"
+pepper_secret = "pepper"
+[[tenants]]
+id = 1
+max_reading = 8
+max_inflight = 8
+[[keys]]
+id = 7
+tenant_id = 1
+secret_ref = "key"
+routes = ["/chat"]
+models = ["m"]
+"#,
+            )
+            .unwrap(),
+        ));
+        assert!(c.validate(&Registry::builtins()).is_ok());
+    }
+}

@@ -1,0 +1,333 @@
+{
+  "protocol": "anthropic",
+  "model": "fixture-model",
+  "path": "/v1/messages",
+  "request": {
+    "model": "fixture-model",
+    "max_tokens": 64,
+    "stream": true,
+    "temperature": 0.25,
+    "top_p": 0.8,
+    "system": [
+      {
+        "type": "text",
+        "text": "Be precise"
+      }
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "天气？"
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "name": "weather",
+        "description": "weather lookup",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string"
+            },
+            "days": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "city"
+          ]
+        }
+      }
+    ],
+    "tool_choice": {
+      "type": "auto"
+    }
+  },
+  "response": {
+    "id": "fixture_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "fixture-model",
+    "content": [
+      {
+        "type": "text",
+        "text": "你好🌍\n\"\\世界"
+      }
+    ],
+    "stop_reason": "end_turn",
+    "stop_sequence": null,
+    "usage": {
+      "input_tokens": 11,
+      "output_tokens": 7
+    }
+  },
+  "tool_response": {
+    "id": "fixture_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "fixture-model",
+    "content": [
+      {
+        "type": "text",
+        "text": "你好🌍\n\"\\世界"
+      },
+      {
+        "type": "tool_use",
+        "id": "call_weather",
+        "name": "weather",
+        "input": {
+          "city": "上海",
+          "days": 2
+        }
+      },
+      {
+        "type": "tool_use",
+        "id": "call_clock",
+        "name": "clock",
+        "input": {}
+      }
+    ],
+    "stop_reason": "tool_use",
+    "stop_sequence": null,
+    "usage": {
+      "input_tokens": 11,
+      "output_tokens": 7
+    }
+  },
+  "events": [
+    {
+      "event": "message_start",
+      "data": {
+        "type": "message_start",
+        "message": {
+          "id": "fixture_1",
+          "type": "message",
+          "role": "assistant",
+          "model": "fixture-model",
+          "content": [],
+          "stop_reason": null,
+          "usage": {
+            "input_tokens": 11,
+            "output_tokens": 0
+          }
+        }
+      }
+    },
+    {
+      "event": "ping",
+      "data": {
+        "type": "ping"
+      }
+    },
+    {
+      "event": "content_block_start",
+      "data": {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {
+          "type": "text",
+          "text": ""
+        }
+      }
+    },
+    {
+      "event": "content_block_delta",
+      "data": {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {
+          "type": "text_delta",
+          "text": "你好🌍\n\"\\世界"
+        }
+      }
+    },
+    {
+      "event": "content_block_stop",
+      "data": {
+        "type": "content_block_stop",
+        "index": 0
+      }
+    },
+    {
+      "event": "message_delta",
+      "data": {
+        "type": "message_delta",
+        "delta": {
+          "stop_reason": "end_turn",
+          "stop_sequence": null
+        },
+        "usage": {
+          "output_tokens": 7
+        }
+      }
+    },
+    {
+      "event": "message_stop",
+      "data": {
+        "type": "message_stop"
+      }
+    }
+  ],
+  "tool_events": [
+    {
+      "event": "message_start",
+      "data": {
+        "type": "message_start",
+        "message": {
+          "id": "fixture_1",
+          "type": "message",
+          "role": "assistant",
+          "model": "fixture-model",
+          "content": [],
+          "stop_reason": null,
+          "usage": {
+            "input_tokens": 11,
+            "output_tokens": 0
+          }
+        }
+      }
+    },
+    {
+      "event": "ping",
+      "data": {
+        "type": "ping"
+      }
+    },
+    {
+      "event": "content_block_start",
+      "data": {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {
+          "type": "text",
+          "text": ""
+        }
+      }
+    },
+    {
+      "event": "content_block_delta",
+      "data": {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {
+          "type": "text_delta",
+          "text": "你好🌍\n\"\\世界"
+        }
+      }
+    },
+    {
+      "event": "content_block_stop",
+      "data": {
+        "type": "content_block_stop",
+        "index": 0
+      }
+    },
+    {
+      "event": "content_block_start",
+      "data": {
+        "type": "content_block_start",
+        "index": 1,
+        "content_block": {
+          "type": "tool_use",
+          "id": "call_weather",
+          "name": "weather",
+          "input": {}
+        }
+      }
+    },
+    {
+      "event": "content_block_delta",
+      "data": {
+        "type": "content_block_delta",
+        "index": 1,
+        "delta": {
+          "type": "input_json_delta",
+          "partial_json": "{\"city\":\"上海\",\"days\":2}"
+        }
+      }
+    },
+    {
+      "event": "content_block_stop",
+      "data": {
+        "type": "content_block_stop",
+        "index": 1
+      }
+    },
+    {
+      "event": "content_block_start",
+      "data": {
+        "type": "content_block_start",
+        "index": 2,
+        "content_block": {
+          "type": "tool_use",
+          "id": "call_clock",
+          "name": "clock",
+          "input": {}
+        }
+      }
+    },
+    {
+      "event": "content_block_delta",
+      "data": {
+        "type": "content_block_delta",
+        "index": 2,
+        "delta": {
+          "type": "input_json_delta",
+          "partial_json": "{}"
+        }
+      }
+    },
+    {
+      "event": "content_block_stop",
+      "data": {
+        "type": "content_block_stop",
+        "index": 2
+      }
+    },
+    {
+      "event": "message_delta",
+      "data": {
+        "type": "message_delta",
+        "delta": {
+          "stop_reason": "tool_use",
+          "stop_sequence": null
+        },
+        "usage": {
+          "output_tokens": 7
+        }
+      }
+    },
+    {
+      "event": "message_stop",
+      "data": {
+        "type": "message_stop"
+      }
+    }
+  ],
+  "expected": {
+    "text": "你好🌍\n\"\\世界",
+    "input": 11,
+    "output": 7,
+    "calls": [
+      {
+        "id": "call_weather",
+        "name": "weather",
+        "arguments": {
+          "city": "上海",
+          "days": 2
+        }
+      },
+      {
+        "id": "call_clock",
+        "name": "clock",
+        "arguments": {}
+      }
+    ]
+  }
+}

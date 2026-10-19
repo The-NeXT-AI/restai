@@ -1,0 +1,37 @@
+# Start the existing mock_upstream example on 127.0.0.1:9090.
+# Portal: create a USD price for mock-model, create/credit an account, issue a Key
+# allowing mock-model and /v1/chat/completions. No local key/user table is required.
+listen = "127.0.0.1:8080"
+workers = 2
+max_inflight = 256
+
+[portal]
+url = "http://127.0.0.1:3000"
+service_token_env = "RESTAI_PORTAL_TOKEN"
+node_id = "portal-local-1"
+# Relative to this config directory; each process MUST have a unique WAL path.
+journal = "../../../target/portal-usage.jsonl"
+cache_capacity = 100000
+cache_max_bytes = 67108864
+cache_ttl_ms = 5000
+max_resolving = 64
+max_pending = 4096
+batch_records = 256
+flush_interval_ms = 2
+max_journal_bytes = 67108864
+max_grants = 4096
+grant_max_bytes = 67108864
+grant_amount = "1"
+grant_tokens = 1000000
+# Opt in to per-call intent + terminal fsync. Default is false (fast escrow).
+durable_request = true
+# Optional: bind the actual configured upstream endpoint to a Portal audit source.
+# [portal.supplier_routes]
+# "http://127.0.0.1:9090/v1/messages" = "local-supplier"
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "anthropic"
+upstream_url = "http://127.0.0.1:9090/v1/messages"
+upstream_model = "mock-model"

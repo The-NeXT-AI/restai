@@ -1,0 +1,8 @@
+listen = "127.0.0.1:8080"
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "gemini"
+# Replace this model path with one available to your account.
+upstream_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+api_key_env = "GEMINI_API_KEY"

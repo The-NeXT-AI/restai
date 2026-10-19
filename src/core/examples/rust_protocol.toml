@@ -1,0 +1,6 @@
+listen = "127.0.0.1:8080"
+[[routes]]
+path = "/custom"
+client_protocol = "private_wrapper"
+upstream_protocol = "anthropic"
+upstream_url = "http://127.0.0.1:9090/v1/messages"
