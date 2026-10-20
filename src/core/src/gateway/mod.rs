@@ -8,7 +8,7 @@ use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use restai_gateway_runtime::native::{self, PreparedGateway, WireBody, full};
 pub use restai_gateway_runtime::state;
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet, time::timeout};
 use tokio_util::sync::CancellationToken;
 pub type Body<D = Bytes> = UnsyncBoxBody<D, Error>;
@@ -30,6 +30,51 @@ pub struct Gateway {
     pub(crate) resources: Arc<Resources>,
 }
 pub(crate) type GatewaySnapshots = Arc<arc_swap::ArcSwap<Vec<Arc<Gateway>>>>;
+pub(crate) type AcceptedConnection = (
+    std::net::TcpStream,
+    SocketAddr,
+    tokio::sync::OwnedSemaphorePermit,
+);
+enum Connections {
+    Listener(TcpListener),
+    Dispatched {
+        address: SocketAddr,
+        receiver: tokio::sync::mpsc::Receiver<AcceptedConnection>,
+    },
+}
+impl Connections {
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        match self {
+            Self::Listener(listener) => listener.local_addr(),
+            Self::Dispatched { address, .. } => Ok(*address),
+        }
+    }
+    async fn accept(
+        &mut self,
+    ) -> std::io::Result<(
+        tokio::net::TcpStream,
+        SocketAddr,
+        Option<tokio::sync::OwnedSemaphorePermit>,
+    )> {
+        match self {
+            Self::Listener(listener) => listener
+                .accept()
+                .await
+                .map(|(socket, peer)| (socket, peer, None)),
+            Self::Dispatched { receiver, .. } => {
+                let (socket, peer, permit) = receiver.recv().await.ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "connection dispatcher stopped",
+                    )
+                })?;
+                // The acceptor deregistered this socket before handing it off.
+                // Only its destination worker registers and drives HTTP I/O.
+                Ok((tokio::net::TcpStream::from_std(socket)?, peer, Some(permit)))
+            }
+        }
+    }
+}
 #[derive(Clone)]
 enum GatewaySource {
     Fixed(Arc<Gateway>),
@@ -114,6 +159,9 @@ impl Gateway {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
+    pub(crate) fn reserve_connection(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.resources.connections.clone().try_acquire_owned().ok()
+    }
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -122,7 +170,12 @@ impl Gateway {
         listener: TcpListener,
         stop: CancellationToken,
     ) -> Result<()> {
-        Self::serve_source(GatewaySource::Fixed(self), listener, stop).await
+        Self::serve_source(
+            GatewaySource::Fixed(self),
+            Connections::Listener(listener),
+            stop,
+        )
+        .await
     }
     pub(crate) async fn serve_reloading(
         snapshots: GatewaySnapshots,
@@ -132,14 +185,28 @@ impl Gateway {
     ) -> Result<()> {
         Self::serve_source(
             GatewaySource::Reloading { snapshots, worker },
-            listener,
+            Connections::Listener(listener),
+            stop,
+        )
+        .await
+    }
+    pub(crate) async fn serve_dispatched(
+        snapshots: GatewaySnapshots,
+        worker: usize,
+        address: SocketAddr,
+        receiver: tokio::sync::mpsc::Receiver<AcceptedConnection>,
+        stop: CancellationToken,
+    ) -> Result<()> {
+        Self::serve_source(
+            GatewaySource::Reloading { snapshots, worker },
+            Connections::Dispatched { address, receiver },
             stop,
         )
         .await
     }
     async fn serve_source(
         source: GatewaySource,
-        listener: TcpListener,
+        mut listener: Connections,
         stop: CancellationToken,
     ) -> Result<()> {
         source
@@ -157,9 +224,9 @@ impl Gateway {
                     }
                 }
                 accepted = listener.accept() => {
-                    let (socket, peer) = accepted?;
+                    let (socket, peer, permit) = accepted?;
                     let gateway = source.current();
-                    let Ok(permit) = gateway.resources.connections.clone().try_acquire_owned() else {
+                    let Some(permit) = permit.or_else(|| gateway.reserve_connection()) else {
                         drop(socket);
                         continue;
                     };

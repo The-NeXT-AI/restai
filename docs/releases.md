@@ -52,6 +52,8 @@ MAJOR.MINOR.(PATCH + github.run_number)
 
 共 **20 个产物压缩包**，外加 `release-manifest.json` 与统一 `SHA256SUMS`。每个包内有 `build-info.json`，记录版本、提交 SHA、target 和 `rustc -Vv`。未包含未跟踪文件、本地 .env、账本、target、用户 `.orig` 备份或大体积 benchmark archives。
 
+Windows 使用单一 async acceptor，将已注销 reactor 的非阻塞连接通过有界队列分发到各 current-thread worker；不把共享监听句柄同时放进多个 worker reactor。Unix 保留共享 listener 的 worker 拓扑。
+
 Linux 为 GNU/glibc 构建，不是 musl 静态包；以 Ubuntu 22.04 / glibc 2.35 环境构建。macOS 最低 deployment target 为 11.0。Windows 使用 MSVC。二进制尚未做 Apple notarization 或 Windows Authenticode 签名；运行策略/SmartScreen/Gatekeeper 仍由部署者处理。
 
 ## Embed 使用边界
