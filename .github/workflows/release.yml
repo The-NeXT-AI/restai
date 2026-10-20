@@ -72,11 +72,13 @@ jobs:
       - name: Stamp all local packages and lock entries
         run: python scripts/release.py stamp --version "$RELEASE_VERSION"
       - name: Build CLI, gateway Embed and native client C ABI
-        run: cargo build --locked --release --target "$RELEASE_TARGET" -p restai -p restai-embed -p restai-client-embed-ffi --all-features
+        run: |
+          cargo build --locked --release --target "$RELEASE_TARGET" -p restai -p restai-embed -p restai-client-embed-ffi --all-features --message-format=json-render-diagnostics |
+            tee "$RUNNER_TEMP/release-build.jsonl"
       - name: Test native Embed API and client ABI on the actual architecture
         run: cargo test --locked --release --target "$RELEASE_TARGET" -p restai-gateway-runtime -p restai-client-embed-ffi --all-features --test public_api --test abi
       - name: Package platform-specific CLI, Rust Embed and C libraries
-        run: python scripts/release.py native --version "$RELEASE_VERSION" --target "$RELEASE_TARGET"
+        run: python scripts/release.py native --version "$RELEASE_VERSION" --target "$RELEASE_TARGET" --build-messages "$RUNNER_TEMP/release-build.jsonl"
       - name: Smoke-test extracted release archives
         run: python scripts/release.py smoke-native --version "$RELEASE_VERSION" --target "$RELEASE_TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -112,6 +114,8 @@ jobs:
           key: release-wasm
       - name: Stamp release version
         run: python scripts/release.py stamp --version "$RELEASE_VERSION"
+      - name: Fetch locked workspace dependencies before offline boundary checks
+        run: cargo fetch --locked
       - name: Install matching wasm-bindgen CLI
         run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
       - name: Build and test release baseline WASM

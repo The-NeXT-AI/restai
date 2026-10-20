@@ -6,7 +6,7 @@
 
 - Linux/macOS/Windows 的 fmt、Clippy、全 workspace 测试、无默认 feature 测试、release 内核契约及 HTTP smoke；
 - CLI 协议 feature 矩阵与 kernel 契约矩阵；
-- baseline / SIMD 的实际 WASM ABI 与 JavaScript 测试；
+- baseline / SIMD 的实际 WASM ABI 与 JavaScript 测试；release job 先显式 fetch 已锁定的 workspace 依赖，再进行离线共享边界检查，不依赖 CI 缓存恰好存在；
 - 固定版本、校验 SHA256 后执行的 actionlint。
 
 Rust 工具链固定为 **1.95.0**，CI 与 release job 显式使用相同版本，仓库及 source SDK 的 `rust-toolchain.toml` 也同步固定。升级时应同时修改工具链文件与两个工作流，并重新验证全部矩阵；不跟随 `stable` 自动漂移，也不放宽 `-D warnings`。
@@ -39,7 +39,7 @@ MAJOR.MINOR.(PATCH + github.run_number)
 每个平台发布三份独立的包，Unix 使用 `.tar.gz`，Windows 使用 `.zip`：
 
 1. **`restai-v<VERSION>-<TARGET>`**：Release 优化的 CLI 二进制（Windows 为 `.exe`）、默认配置、README、LICENSE。
-2. **`restai-embed-v<VERSION>-<TARGET>`**：网关 Rust Embed 的 `librestai_embed.rlib`、传递依赖 rlib/rmeta、所需的过程宏动态库和编译器说明。全部 gateway/embed features 启用；它不是稳定 C ABI，不是可被任意语言直接加载的网关 `.so`。
+2. **`restai-embed-v<VERSION>-<TARGET>`**：网关 Rust Embed 的 `librestai_embed.rlib`、传递依赖 rlib/rmeta、所需的过程宏动态库、目标架构的原生链接库和编译器说明。全部 gateway/embed features 启用；它不是稳定 C ABI，不是可被任意语言直接加载的网关 `.so`。
 3. **`restai-client-embed-v<VERSION>-<TARGET>`**：客户端转换/用量引擎的 C ABI v1 动态库、静态库、C 头文件及已有语言 bindings 源码：
    - Linux：`.so` + `.a`；
    - macOS：`.dylib` + `.a`；
@@ -67,7 +67,7 @@ source SDK 解压后，以 path dependency 接入，例如：
 restai-embed = { path = "../restai-sdk-v0.1.42-source/src/embed", features = ["protocols", "axum"] }
 ```
 
-预编译 rlib 仅适合同一 `rustc -Vv`、target、依赖身份与 feature 配置；不能把一个 rlib 当作通用的 Cargo 替代。独立 rustc 链接时需同时提供 `lib/deps`，并匹配 `-C lto=thin -C opt-level=3`。CI 会解压这个包，使用包内依赖编译并运行一个真正调用 Embed API 的 Rust 程序。
+预编译 rlib 仅适合同一 `rustc -Vv`、target、依赖身份与 feature 配置；不能把一个 rlib 当作通用的 Cargo 替代。独立 rustc 链接时需同时提供 `-L dependency=<SDK>/lib/deps` 和 `-L native=<SDK>/lib/native`，并匹配 `-C lto=thin -C opt-level=3`。原生库依据本次成功 Cargo 构建的 `build-script-executed.linked_paths` 收集，保留例如 Windows 的 `windows.0.52.0.lib`，不借用本机 Cargo registry 的链接路径，也不混入宿主架构的 build-script 产物。Windows 宿主仍需匹配 target 的 MSVC/Windows SDK 系统库。CI 会解压这个包，使用包内依赖编译并运行一个真正调用 Embed API 的 Rust 程序。
 
 ### 客户端 C ABI
 
@@ -99,7 +99,8 @@ python3 -B -m unittest discover -s scripts -p 'test_release.py'
 actionlint
 # 不发布，只构建和测试本机 target 的包：
 cargo build --locked --release --target aarch64-apple-darwin \
-  -p restai -p restai-embed -p restai-client-embed-ffi --all-features
+  -p restai -p restai-embed -p restai-client-embed-ffi --all-features \
+  --message-format=json-render-diagnostics > target/release-build.jsonl
 python3 scripts/release.py native --version 0.1.0 --target aarch64-apple-darwin
 python3 scripts/release.py smoke-native --version 0.1.0 --target aarch64-apple-darwin
 ```

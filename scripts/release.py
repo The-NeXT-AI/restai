@@ -131,9 +131,64 @@ def build_info(root, version, target, component):
                         "run_id": os.environ.get("GITHUB_RUN_ID"), "run_number": os.environ.get("GITHUB_RUN_NUMBER")}, indent=2) + "\n").encode()
 
 
-def package_native(root, output, version, target):
+def native_link_dependencies(root, target, messages):
+    """Package the target's Cargo-reported native archives, never host artifacts."""
+    target_build = (root / "target" / target / "release/build").resolve()
+    libraries = {}
+    finished = False
+    with messages.open(encoding="utf-8") as source:
+        for line in source:
+            if not line.strip():
+                continue
+            message = json.loads(line)
+            if message.get("reason") == "build-finished":
+                finished = message.get("success") is True
+            if message.get("reason") != "build-script-executed":
+                continue
+            # With --target, target build scripts use this target's OUT_DIR;
+            # proc-macro/host build scripts live under target/release instead.
+            if not Path(message["out_dir"]).resolve().is_relative_to(target_build):
+                continue
+            for value in message.get("linked_paths", []):
+                kind, separator, directory = value.partition("=")
+                if separator and kind not in ("native", "all"):
+                    continue
+                directory = Path(directory if separator else value)
+                if not directory.is_absolute():
+                    directory = root / directory
+                if not directory.is_dir():
+                    raise ValueError(f"missing Cargo native link directory: {directory}")
+                for library in sorted(directory.iterdir()):
+                    if library.suffix.lower() not in (".lib", ".a"):
+                        continue
+                    if library.is_symlink() or not library.is_file():
+                        raise ValueError(f"unsafe native link library: {library}")
+                    # Windows library lookups are case-insensitive. Do not let
+                    # flattening mix architectures or conflicting libraries.
+                    key = library.name.casefold() if "windows" in target else library.name
+                    previous = libraries.get(key)
+                    if previous and digest(previous) != digest(library):
+                        raise ValueError(f"conflicting native link library: {library.name}")
+                    libraries.setdefault(key, library)
+    if not finished:
+        raise ValueError("native packaging requires successful Cargo build messages")
+    return sorted(libraries.values(), key=lambda path: path.name)
+
+
+def embed_link_command(sdk, source, probe, target):
+    """Only archive-relative dependencies; no build-tree/registry search paths."""
+    return ["rustc", "--edition=2024", "--target", target, str(source),
+            "-C", "lto=thin", "-C", "opt-level=3",
+            "--extern", f"restai_embed={sdk / 'lib/librestai_embed.rlib'}",
+            "-L", f"dependency={sdk / 'lib/deps'}",
+            "-L", f"native={sdk / 'lib/native'}", "-o", str(probe)]
+
+
+def package_native(root, output, version, target, build_messages=None):
     native_libraries(target)
     build = root / "target" / target / "release"
+    native_dependencies = native_link_dependencies(
+        root, target, build_messages or root / "target/release-build.jsonl")
     names = []
     for component in COMPONENTS:
         name = asset_name(component, version, target)
@@ -166,11 +221,15 @@ def package_native(root, output, version, target):
                 for suffix in ("*.dylib", "*.so", "*.dll"):
                     for path in sorted(host_deps.glob(suffix)):
                         files[f"{prefix}/lib/deps/{path.name}"] = path
+            for library in native_dependencies:
+                files[f"{prefix}/lib/native/{library.name}"] = library
             files[f"{prefix}/README.md"] = root / "src/embed/README.md"
             files[f"{prefix}/RUST-SDK.txt"] = (
                 "These are compiler-, target- and feature-specific Rust rlibs, NOT a C ABI.\n"
                 "The build-info.json records rustc -Vv; all features are enabled.\n"
-                "Link these prebuilt rlibs with -C lto=thin -C opt-level=3.\n"
+                "Link these prebuilt rlibs with -C lto=thin -C opt-level=3,\n"
+                "-L dependency=<SDK>/lib/deps and -L native=<SDK>/lib/native.\n"
+                "Native archives come from this target's Cargo build-script link paths.\n"
                 "For normal Cargo integration use the matching restai-sdk source archive.\n"
                 "The separate restai-client-embed archive has the stable C ABI, not a gateway HTTP ABI.\n"
             ).encode()
@@ -344,10 +403,7 @@ def smoke_native(output, version, target):
             'assert!(registry.adapter("openai").is_ok()); }\n'
         )
         probe = temp / ("embed_probe.exe" if "windows" in target else "embed_probe")
-        subprocess.run(["rustc", "--edition=2024", "--target", target, str(source),
-                        "-C", "lto=thin", "-C", "opt-level=3",
-                        "--extern", f"restai_embed={sdk / 'lib/librestai_embed.rlib'}",
-                        "-L", f"dependency={sdk / 'lib/deps'}", "-o", str(probe)], check=True)
+        subprocess.run(embed_link_command(sdk, source, probe, target), check=True)
         subprocess.run([str(probe)], check=True)
     print(f"PASS: extracted CLI, Rust Embed linkage and native client ABI for {target}")
 
@@ -365,6 +421,8 @@ def main():
             p.add_argument("--output", type=Path, default=ROOT / "target/release-dist")
         if command in ("native", "smoke-native"):
             p.add_argument("--target", choices=TARGETS, required=True)
+        if command == "native":
+            p.add_argument("--build-messages", type=Path, default=ROOT / "target/release-build.jsonl")
         if command == "verify":
             p.add_argument("--commit", required=True)
     args = parser.parse_args()
@@ -379,7 +437,7 @@ def main():
     elif args.command == "stamp":
         stamp_version(ROOT, args.version)
     elif args.command == "native":
-        package_native(ROOT, args.output, args.version, args.target)
+        package_native(ROOT, args.output, args.version, args.target, args.build_messages)
     elif args.command == "wasm":
         package_wasm(ROOT, args.output, args.version)
     elif args.command == "source":

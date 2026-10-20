@@ -111,6 +111,7 @@ class Archives(Temporary):
             self.write(f"{base}/{library}")
         self.write(f"{base}/librestai_embed.rlib")
         self.write(f"{base}/deps/libdependency.rlib")
+        self.write("target/release-build.jsonl", json.dumps({"reason": "build-finished", "success": True}) + "\n")
 
     def test_every_platform_has_cli_gateway_embed_and_real_c_abi_libraries(self):
         for target in release.TARGETS:
@@ -125,6 +126,60 @@ class Archives(Temporary):
             if "windows" in target:
                 with zipfile.ZipFile(ffi) as packed:
                     self.assertTrue(any(n.endswith("/restai_client_embed_ffi.dll.lib") for n in packed.namelist()))
+
+    def test_both_windows_archives_ship_native_import_libraries_not_host_libraries(self):
+        for target in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):
+            self.native_fixture(target)
+            native = self.write(f"registry/{target}/lib/windows.0.52.0.lib", target)
+            self.write(f"registry/{target}/lib/not-a-library.txt", "ignored")
+            host = self.write("target/host-only/native/windows.0.52.0.lib", "WRONG HOST ARCH")
+            messages = self.write("target/release-build.jsonl", "\n".join(map(json.dumps, [
+                {"reason": "build-script-executed",
+                 "out_dir": str(self.root / f"target/{target}/release/build/windows-targets/out"),
+                 "linked_paths": [f"native={native.parent}"]},
+                {"reason": "build-script-executed",
+                 "out_dir": str(self.root / "target/release/build/host-macro/out"),
+                 "linked_paths": [f"native={host.parent}"]},
+                {"reason": "build-finished", "success": True},
+            ])) + "\n")
+            with patch.object(release, "build_info", return_value=b"{}"):
+                paths = release.package_native(self.root, self.output, VERSION, target, messages)
+            with zipfile.ZipFile(paths[1]) as packed:
+                prefix = paths[1].name.removesuffix(".zip")
+                self.assertEqual(packed.read(f"{prefix}/lib/native/windows.0.52.0.lib"), target.encode())
+                self.assertEqual([name for name in packed.namelist() if "/lib/native/" in name],
+                                 [f"{prefix}/lib/native/windows.0.52.0.lib"])
+
+    def test_native_link_collection_fails_on_incomplete_or_conflicting_builds(self):
+        target = "aarch64-pc-windows-msvc"
+        first = self.write("registry/one/windows.0.52.0.lib", "ARM64")
+        second = self.write("registry/two/windows.0.52.0.lib", "X64")
+        script = {"reason": "build-script-executed",
+                  "out_dir": str(self.root / f"target/{target}/release/build/windows/out"),
+                  "linked_paths": [f"native={first.parent}", f"native={second.parent}"]}
+        for end in ([], [{"reason": "build-finished", "success": False}]):
+            messages = self.write("messages.jsonl", "\n".join(map(json.dumps, end)))
+            with self.assertRaisesRegex(ValueError, "successful Cargo build"):
+                release.native_link_dependencies(self.root, target, messages)
+        messages = self.write("messages.jsonl", "\n".join(map(json.dumps, [script, {"reason": "build-finished", "success": True}])))
+        with self.assertRaisesRegex(ValueError, "conflicting native link library"):
+            release.native_link_dependencies(self.root, target, messages)
+        second.write_bytes(first.read_bytes())
+        self.assertEqual(len(release.native_link_dependencies(self.root, target, messages)), 1)
+        first.unlink()
+        second.unlink()
+        first.parent.rmdir()
+        with self.assertRaisesRegex(ValueError, "missing Cargo native link directory"):
+            release.native_link_dependencies(self.root, target, messages)
+
+    def test_extracted_embed_probe_links_only_packaged_rust_and_native_dependencies(self):
+        sdk = self.root / "extracted-sdk"
+        for target in release.TARGETS:
+            command = release.embed_link_command(sdk, self.root / "probe.rs", self.root / "probe", target)
+            paths = [command[index + 1] for index, value in enumerate(command) if value == "-L"]
+            self.assertEqual(paths, [f"dependency={sdk / 'lib/deps'}", f"native={sdk / 'lib/native'}"])
+            self.assertNotIn(str(self.root / "target"), " ".join(command))
+            self.assertIn("lto=thin", command)
 
     def test_missing_static_library_never_silently_produces_partial_sdk(self):
         target = release.TARGETS[0]
@@ -289,6 +344,10 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn("smoke-native", workflow)
         self.assertNotIn("workflow_run:", workflow)
         self.assertNotIn("pull_request_target:", workflow)
+        self.assertIn("--message-format=json-render-diagnostics", workflow)
+        self.assertIn('--build-messages "$RUNNER_TEMP/release-build.jsonl"', workflow)
+        wasm = workflow.split("  wasm-and-source:\n", 1)[1].split("  publish:\n", 1)[0]
+        self.assertLess(wasm.index("cargo fetch --locked"), wasm.index("bash src/client_embed/scripts/build.sh"))
 
     def test_publish_is_gated_by_all_ci_jobs_and_only_main(self):
         workflow = (release.ROOT / ".github/workflows/ci.yml").read_text()
