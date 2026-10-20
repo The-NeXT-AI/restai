@@ -1,0 +1,103 @@
+# GitHub CI 与 main 自动发布
+
+## 触发与发布门禁
+
+`.github/workflows/ci.yml` 对分支 push、pull request 和手动 `workflow_dispatch` 运行检查。只有 `refs/heads/main` 的 push / 手动运行，且以下所有 job 成功后，才调用 `.github/workflows/release.yml`：
+
+- Linux/macOS/Windows 的 fmt、Clippy、全 workspace 测试、无默认 feature 测试、release 内核契约及 HTTP smoke；
+- CLI 协议 feature 矩阵与 kernel 契约矩阵；
+- baseline / SIMD 的实际 WASM ABI 与 JavaScript 测试；
+- 固定版本、校验 SHA256 后执行的 actionlint。
+
+每次 main 更新分别构建、分别发布，不用会取消或替换待执行更新的全局 concurrency group。PR、非 main 分支和失败的 CI 不会创建版本或 Release。手动重跑同一 workflow run 不会生成第二个版本。
+
+## 自动版本规则
+
+读取 `src/core/Cargo.toml` 的 `MAJOR.MINOR.PATCH`，发布版本为：
+
+```text
+MAJOR.MINOR.(PATCH + github.run_number)
+```
+
+例如基线 `0.1.0`、CI run number `42`，发布 tag 为 `v0.1.42`，CLI `--version` 为 `restai 0.1.42`。run number 也包含其他 CI 运行，因此版本不保证连续。主/次版本由维护者按兼容性调整 manifest 基线。已有 tag 指向别的提交时失败，不强制移动或覆盖。
+
+仅在临时 release checkout 内同步六个 Rust package、Cargo.lock 中的本地包和 JS bindings package.json；不写回 main、不额外提交、不触发版本机器人循环。tag 指向经 CI 校验的原始提交；GitHub 自动生成的 source zip/tar 仍是该提交的版本基线。需与二进制版本一致的源码时，使用单独附带的 **restai-sdk source 包**。
+
+## 平台与产物
+
+| 系统 | 架构 | Rust target | GitHub runner |
+|---|---|---|---|
+| Linux | x64 | `x86_64-unknown-linux-gnu` | `ubuntu-22.04` |
+| Linux | ARM64 | `aarch64-unknown-linux-gnu` | `ubuntu-22.04-arm` |
+| macOS | Intel x64 | `x86_64-apple-darwin` | `macos-15-intel` |
+| macOS | Apple Silicon ARM64 | `aarch64-apple-darwin` | `macos-15` |
+| Windows | x64 | `x86_64-pc-windows-msvc` | `windows-2022` |
+| Windows | ARM64 | `aarch64-pc-windows-msvc` | `windows-11-arm` |
+
+每个平台发布三份独立的包，Unix 使用 `.tar.gz`，Windows 使用 `.zip`：
+
+1. **`restai-v<VERSION>-<TARGET>`**：Release 优化的 CLI 二进制（Windows 为 `.exe`）、默认配置、README、LICENSE。
+2. **`restai-embed-v<VERSION>-<TARGET>`**：网关 Rust Embed 的 `librestai_embed.rlib`、传递依赖 rlib/rmeta、所需的过程宏动态库和编译器说明。全部 gateway/embed features 启用；它不是稳定 C ABI，不是可被任意语言直接加载的网关 `.so`。
+3. **`restai-client-embed-v<VERSION>-<TARGET>`**：客户端转换/用量引擎的 C ABI v1 动态库、静态库、C 头文件及已有语言 bindings 源码：
+   - Linux：`.so` + `.a`；
+   - macOS：`.dylib` + `.a`；
+   - Windows：`.dll` + `.lib` + `.dll.lib` 导入库。
+
+另有两个跨平台包：
+
+- **`restai-client-embed-v<VERSION>-wasm32-unknown-unknown.tar.gz`**：baseline / simd 两组 Node 和 Web 生成物、TypeScript 声明和 JS adapters；baseline 是不具备 SIMD 的宿主回退，不会自动替宿主选择。
+- **`restai-sdk-v<VERSION>-source.tar.gz`**：保留 workspace/path dependencies 的 Rust SDK 源码，包含 kernel、gateway runtime、gateway Embed 和客户端 Embed / FFI。普通 Cargo 项目应优先使用这个包，以宿主自己的工具链、features 与依赖图重新编译。
+
+共 **20 个产物压缩包**，外加 `release-manifest.json` 与统一 `SHA256SUMS`。每个包内有 `build-info.json`，记录版本、提交 SHA、target 和 `rustc -Vv`。未包含未跟踪文件、本地 .env、账本、target、用户 `.orig` 备份或大体积 benchmark archives。
+
+Linux 为 GNU/glibc 构建，不是 musl 静态包；以 Ubuntu 22.04 / glibc 2.35 环境构建。macOS 最低 deployment target 为 11.0。Windows 使用 MSVC。二进制尚未做 Apple notarization 或 Windows Authenticode 签名；运行策略/SmartScreen/Gatekeeper 仍由部署者处理。
+
+## Embed 使用边界
+
+### Rust 网关 Embed
+
+source SDK 解压后，以 path dependency 接入，例如：
+
+```toml
+[dependencies]
+restai-embed = { path = "../restai-sdk-v0.1.42-source/src/embed", features = ["protocols", "axum"] }
+```
+
+预编译 rlib 仅适合同一 `rustc -Vv`、target、依赖身份与 feature 配置；不能把一个 rlib 当作通用的 Cargo 替代。独立 rustc 链接时需同时提供 `lib/deps`，并匹配 `-C lto=thin -C opt-level=3`。CI 会解压这个包，使用包内依赖编译并运行一个真正调用 Embed API 的 Rust 程序。
+
+### 客户端 C ABI
+
+将 `include/restai_client_embed.h` 和相同架构的 `lib` 交给宿主构建系统。动态加载时配置 rpath / loader path；所有返回 buffer 必须由 `restai_client_buffer_free` 释放。现有 bindings 的开发路径不等于安装路径，应按宿主项目设置 include/library 搜索路径。原生包不等于 iOS XCFramework、Android AAR 或 NuGet 包。
+
+## 完整性、安全与失败恢复
+
+- release jobs 在实际目标架构构建；必须通过提取后 CLI `--version` / 配置校验、原生 C ABI 转换以及 Rust Embed 链接测试。
+- publish job 必须收齐六个平台三个组件及 WASM/source SDK，核对每包 SHA256 和内置提交/版本/组件/target；任何缺失、错版本、错提交都不发布。
+- 只有 publish job 获取 `contents: write`；build jobs 为只读。使用当前 workflow run 的 artifact，不从其他 workflow 或不受信 PR 下载产物；第三方 Actions 固定完整 commit SHA。
+- 先创建 Release draft，上传全部附件，确认完整后才公开。网络/上传失败保留 draft，重跑替换本流程的 draft assets；有无关附件时拒绝删除。已公开版本不修改、不覆盖。标准 Release draft 不是私人存储保险箱，不要向任何 artifact 上传秘密。
+- `make_latest = legacy` 让 Latest 按语义版本决定，避免较旧 main 更新因构建较慢而最后完成时覆盖新版本。
+- 无需额外 PAT 或发布 secret，使用当前仓库的 `GITHUB_TOKEN`。仓库/组织必须允许 GitHub Actions、这些 hosted runner 和 `contents: write`；tag 保护策略需要允许本流程创建版本 tag。发布只在配置提交并 push 到 main 后实际发生；本地验证不创建远端 tag/Release。
+
+下载后可核验：
+
+```sh
+# 在所有 Release 附件所在目录
+sha256sum --check SHA256SUMS
+# macOS 如无 sha256sum 可用：
+shasum -a 256 --check SHA256SUMS
+```
+
+## 本地维护与验证
+
+```sh
+python3 -B -m unittest discover -s scripts -p 'test_release.py'
+# 已安装 actionlint 时：
+actionlint
+# 不发布，只构建和测试本机 target 的包：
+cargo build --locked --release --target aarch64-apple-darwin \
+  -p restai -p restai-embed -p restai-client-embed-ffi --all-features
+python3 scripts/release.py native --version 0.1.0 --target aarch64-apple-darwin
+python3 scripts/release.py smoke-native --version 0.1.0 --target aarch64-apple-darwin
+```
+
+`stamp` 会修改本地 manifest/lock，只应在临时 checkout 或工作副本执行；日常验证不需要调用它。`publish_release.py` 是唯一会写远端的脚本，不应在本机验证时携带真实 token 运行。

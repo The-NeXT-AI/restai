@@ -18,9 +18,9 @@ pub use integrations::native;
 pub use integrations::tower;
 pub use observability as telemetry;
 
-pub use config::Route;
 pub use config::policy::{AuthPolicy, GatewayConfig, InstanceLimits};
 pub use config::secrets::{EnvSecrets, MapSecrets, SecretProvider};
+pub use config::{ByokConfig, ByokPrice, Route};
 pub use gateway::body::{BytesBody, GatewayBody, GatewayData};
 pub use integrations::control::{
     Builder, Capabilities, EmbeddedGateway, GatewayControl, InstanceStatus, ReloadReport,

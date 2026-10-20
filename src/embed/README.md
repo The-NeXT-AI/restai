@@ -122,3 +122,7 @@ bash src/embed/scripts/check.sh
 多模态：`Registry::builtins()` 可注册 Responses 和已编译的媒体 endpoint 适配器；单独手工注册 `openai::Adapter` 不会自动注册其他端点。完整能力、宿主资源归属责任与媒体计费限制见 [多模态矩阵](../../docs/multimodal.md)。
 
 S3 音视频链路通过 `GatewayConfig.media_storage` 与同一 `SecretProvider` 配置。`storage::S3Config` 已经 re-export；不要求宿主引入 AWS runtime，也不在 kernel/WASM 创建 S3 客户端。见 [接入文档](../../docs/s3-media.md)。
+
+## 请求级 BYOK
+
+`GatewayConfig.byok: Option<Arc<ByokConfig>>` 与 CLI 共用请求引擎。将入口路径加入 `ByokConfig.routes`，配置凭据来源 `header` 与 `prices: Vec<ByokPrice>`，并启用 observability 的 enabled/usage；通过 `Observer::on_report` 或 `ReportQueue` 接收包含 `byok`、缓存 Token、`estimated_cost`、`cost_currency` 的请求报告。Key 只用于当前请求，不通过 SecretProvider 托管或跨请求缓存。独立网关认证时改用 `x-restai-upstream-key`，不要复用 Authorization。价格缺失或用量不完整时金额为空；记录为 best-effort，不是供应商结算账本。完整配置、安全边界与示例见 [BYOK](../../docs/byok.md)。

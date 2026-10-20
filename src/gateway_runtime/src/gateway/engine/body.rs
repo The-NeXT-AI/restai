@@ -336,6 +336,7 @@ mod tests {
             ctx.state.advance(phase).unwrap();
         }
         let life = Lifecycle {
+            byok: None,
             upstream_complete: false,
             server_tool_run: false,
             server_tool_resources: None,

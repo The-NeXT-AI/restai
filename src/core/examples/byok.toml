@@ -1,0 +1,30 @@
+# Request-scoped BYOK: the caller supplies the ANTHROPIC key in Authorization.
+# No provider secret is read from the gateway environment.
+listen = "127.0.0.1:8080"
+
+[observability]
+enabled = true
+usage = true
+report_file = "byok-requests.jsonl"
+
+[byok]
+routes = ["/v1/chat/completions"]
+header = "authorization"
+
+# EXAMPLE prices only: replace the model/rates with your provider contract.
+[[byok.prices]]
+protocol = "anthropic"
+model = "your-anthropic-model"
+[byok.prices.pricing]
+currency = "USD"
+input_per_million = "3"
+output_per_million = "15"
+cached_input_per_million = "0.3"
+cache_creation_per_million = "3.75"
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "anthropic"
+upstream_url = "https://api.anthropic.com/v1/messages"
+upstream_model = "your-anthropic-model"

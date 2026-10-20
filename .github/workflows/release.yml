@@ -1,0 +1,166 @@
+name: release
+
+# Called only after every CI gate succeeds; no separate workflow_run trust boundary.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+      - name: Select unique release version without committing to main
+        id: release
+        run: python scripts/release.py version --run-number "$GITHUB_RUN_NUMBER" --github-output "$GITHUB_OUTPUT"
+
+  native:
+    name: Native / ${{ matrix.target }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      RELEASE_TARGET: ${{ matrix.target }}
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Stamp all local packages and lock entries
+        run: python scripts/release.py stamp --version "$RELEASE_VERSION"
+      - name: Build CLI, gateway Embed and native client C ABI
+        run: cargo build --locked --release --target "$RELEASE_TARGET" -p restai -p restai-embed -p restai-client-embed-ffi --all-features
+      - name: Test native Embed API and client ABI on the actual architecture
+        run: cargo test --locked --release --target "$RELEASE_TARGET" -p restai-gateway-runtime -p restai-client-embed-ffi --all-features --test public_api --test abi
+      - name: Package platform-specific CLI, Rust Embed and C libraries
+        run: python scripts/release.py native --version "$RELEASE_VERSION" --target "$RELEASE_TARGET"
+      - name: Smoke-test extracted release archives
+        run: python scripts/release.py smoke-native --version "$RELEASE_VERSION" --target "$RELEASE_TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-native-${{ matrix.target }}
+          path: target/release-dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  wasm-and-source:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      CLIENT_EMBED_PROFILE: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: release-wasm
+      - name: Stamp release version
+        run: python scripts/release.py stamp --version "$RELEASE_VERSION"
+      - name: Install matching wasm-bindgen CLI
+        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
+      - name: Build and test release baseline WASM
+        env:
+          RESTAI_WASM_ARTIFACT: ${{ github.workspace }}/target/client_embed/release
+        run: |
+          bash src/client_embed/scripts/build.sh
+          node --test src/client_embed/tests/js.test.mjs src/client_embed/tests/conformance.test.mjs
+      - name: Build and test release SIMD WASM
+        env:
+          CLIENT_EMBED_SIMD: '1'
+          RESTAI_WASM_ARTIFACT: ${{ github.workspace }}/target/client_embed/release/simd
+        run: |
+          bash src/client_embed/scripts/build.sh
+          node --test src/client_embed/tests/js.test.mjs src/client_embed/tests/conformance.test.mjs
+      - name: Package baseline + SIMD WASM/JS and Cargo source SDK
+        run: |
+          python scripts/release.py wasm --version "$RELEASE_VERSION"
+          python scripts/release.py source --version "$RELEASE_VERSION"
+      - name: Validate extracted Cargo source SDK
+        run: python scripts/release.py smoke-source --version "$RELEASE_VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-wasm-and-source
+          path: target/release-dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [version, native, wasm-and-source]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: target/release-dist
+      - name: Require every platform, component and checksum
+        run: python scripts/release.py verify --version "$RELEASE_VERSION" --commit "$GITHUB_SHA"
+      - name: Upload to draft then publish atomically
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/publish_release.py --version "$RELEASE_VERSION" --commit "$GITHUB_SHA" --output target/release-dist

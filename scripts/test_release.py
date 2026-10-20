@@ -1,0 +1,302 @@
+"""Release contract tests: no GitHub access, no real publication, no platform toolchains."""
+import io
+import json
+from pathlib import Path
+import tarfile
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import release
+import publish_release
+
+VERSION = "0.1.42"
+COMMIT = "a" * 40
+
+
+class Temporary(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="restai-release-test-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.output = self.root / "dist"
+        self.output.mkdir()
+
+    def write(self, path, text="fixture"):
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+        return file
+
+    def info(self, component, target, commit=COMMIT):
+        return json.dumps({"version": VERSION, "tag": f"v{VERSION}", "commit": commit,
+                           "target": target, "component": component}).encode()
+
+    def assets(self):
+        for name, (component, target) in release.asset_specs(VERSION).items():
+            prefix = name.removesuffix(release.extension(target))
+            release.archive(self.output / name, {f"{prefix}/build-info.json": self.info(component, target)})
+
+
+class Versions(Temporary):
+    def test_main_builds_have_unique_numeric_versions_and_reruns_are_idempotent(self):
+        self.assertEqual(release.release_version("0.1.0", 42), VERSION)
+        self.assertEqual(release.release_version("1.2.3", 42), "1.2.45")
+        self.assertEqual(release.release_version("0.1.0", 42), release.release_version("0.1.0", 42))
+        self.assertNotEqual(release.release_version("0.1.0", 43), VERSION)
+        for number in (0, -1):
+            with self.assertRaises(ValueError):
+                release.release_version("0.1.0", number)
+        for version in ("v0.1.0", "1.02.0", "0.1.0-dev", "0.1", "1.2.3\nmalicious"):
+            with self.assertRaises(ValueError):
+                release.checked_version(version)
+
+    def workspace(self):
+        self.write("Cargo.toml", '[workspace]\nmembers=["src/core","src/embed"]\n')
+        for directory, name in (("core", "restai"), ("embed", "restai-embed")):
+            self.write(f"src/{directory}/Cargo.toml", f'[package]\nname="{name}"\nversion = "0.1.0"\n[dependencies]\nexternal = "1"\n')
+        self.write("Cargo.lock", 'version = 4\n\n[[package]]\nname = "restai"\nversion = "0.1.0"\n\n[[package]]\nname = "restai-embed"\nversion = "0.1.0"\n\n[[package]]\nname = "external"\nversion = "0.1.0"\n')
+        self.write("src/client_embed/bindings/js/package.json", '{"name":"@restai/client-embed","version":"0.1.0"}')
+
+    def test_stamp_keeps_manifest_lock_and_js_binding_versions_consistent(self):
+        self.workspace()
+        release.stamp_version(self.root, VERSION)
+        for member in ("core", "embed"):
+            self.assertEqual(tomllib.loads((self.root / f"src/{member}/Cargo.toml").read_text())["package"]["version"], VERSION)
+        packages = tomllib.loads((self.root / "Cargo.lock").read_text())["package"]
+        self.assertEqual([p["version"] for p in packages], [VERSION, VERSION, "0.1.0"])
+        self.assertEqual(json.loads((self.root / "src/client_embed/bindings/js/package.json").read_text())["version"], VERSION)
+        release.stamp_version(self.root, VERSION)  # rerun does not increment again
+
+    def test_incomplete_lock_does_not_partially_stamp_workspace(self):
+        self.workspace()
+        lock = self.root / "Cargo.lock"
+        lock.write_text(lock.read_text().replace('name = "restai-embed"', 'name = "missing"'))
+        before = (self.root / "src/core/Cargo.toml").read_text()
+        with self.assertRaises(ValueError):
+            release.stamp_version(self.root, VERSION)
+        self.assertEqual((self.root / "src/core/Cargo.toml").read_text(), before)
+
+
+class Archives(Temporary):
+    def test_reproducible_tar_zip_and_executable_permissions(self):
+        executable = self.write("program", "#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+        for suffix in (".tar.gz", ".zip"):
+            archive = self.output / ("sample" + suffix)
+            release.archive(archive, {"sample/program": executable, "sample/info.txt": b"test"})
+            original = archive.read_bytes()
+            release.archive(archive, {"sample/info.txt": b"test", "sample/program": executable})
+            self.assertEqual(original, archive.read_bytes())
+            self.assertEqual(archive.with_name(archive.name + ".sha256").read_text(), f"{release.digest(archive)}  {archive.name}\n")
+        with tarfile.open(self.output / "sample.tar.gz") as packed:
+            self.assertEqual(packed.getmember("sample/program").mode, 0o755 if executable.stat().st_mode & 0o111 else 0o644)
+
+    def test_unsafe_member_names_and_missing_inputs_fail_closed(self):
+        for name in ("../escape", "/absolute", "sample/../../escape", "sample\\escape"):
+            with self.assertRaises(ValueError):
+                release.archive(self.output / "bad.zip", {name: b"data"})
+        with self.assertRaises(ValueError):
+            release.archive(self.output / "missing.tar.gz", {"file": self.root / "missing"})
+
+    def native_fixture(self, target):
+        for file in ("LICENSE", "README.md", "restai.toml", "src/embed/README.md", "src/client_embed/README.md", "src/client_embed/ffi/include/restai_client_embed.h", "src/client_embed/bindings/dotnet/RestaiClient.cs"):
+            self.write(file)
+        base = f"target/{target}/release"
+        binary = self.write(f"{base}/restai.exe" if "windows" in target else f"{base}/restai")
+        binary.chmod(0o755)
+        for library in release.native_libraries(target):
+            self.write(f"{base}/{library}")
+        self.write(f"{base}/librestai_embed.rlib")
+        self.write(f"{base}/deps/libdependency.rlib")
+
+    def test_every_platform_has_cli_gateway_embed_and_real_c_abi_libraries(self):
+        for target in release.TARGETS:
+            self.native_fixture(target)
+            with patch.object(release, "build_info", side_effect=lambda root, v, t, c: self.info(c, t)):
+                paths = release.package_native(self.root, self.output, VERSION, target)
+            self.assertEqual(len(paths), 3)
+            for component, path in zip(release.COMPONENTS, paths):
+                self.assertEqual(release.archive_metadata(path)["component"], component)
+                self.assertTrue(path.with_name(path.name + ".sha256").is_file())
+            ffi = paths[2]
+            if "windows" in target:
+                with zipfile.ZipFile(ffi) as packed:
+                    self.assertTrue(any(n.endswith("/restai_client_embed_ffi.dll.lib") for n in packed.namelist()))
+
+    def test_missing_static_library_never_silently_produces_partial_sdk(self):
+        target = release.TARGETS[0]
+        self.native_fixture(target)
+        (self.root / f"target/{target}/release/librestai_client_embed_ffi.a").unlink()
+        with patch.object(release, "build_info", return_value=b"{}"), self.assertRaises(ValueError):
+            release.package_native(self.root, self.output, VERSION, target)
+
+    def test_wasm_archive_requires_both_host_loaders_and_baseline_simd(self):
+        self.write("LICENSE")
+        self.write("src/client_embed/README.md")
+        self.write("src/client_embed/bindings/js/index.mjs")
+        for flavor in ("", "/simd"):
+            for host in ("node", "web"):
+                for name in ("restai_client_embed.js", "restai_client_embed_bg.wasm", "restai_client_embed.d.ts"):
+                    self.write(f"target/client_embed/release{flavor}/{host}/{name}")
+        with patch.object(release, "build_info", return_value=b"{}"):
+            archive = release.package_wasm(self.root, self.output, VERSION)
+            with tarfile.open(archive) as packed:
+                self.assertTrue(any("/baseline/node/" in n for n in packed.getnames()))
+                self.assertTrue(any("/simd/web/" in n for n in packed.getnames()))
+            (self.root / "target/client_embed/release/simd/web/restai_client_embed_bg.wasm").unlink()
+            with self.assertRaises(ValueError):
+                release.package_wasm(self.root, self.output, VERSION)
+
+    def test_source_sdk_keeps_workspace_paths_but_excludes_backups_benchmarks_and_untracked_files(self):
+        tracked = ["Cargo.toml", "Cargo.lock", "src/embed/Cargo.toml", "src/gateway_runtime/Cargo.toml", "src/kernel/Cargo.toml", "src/gateway_runtime/src/config.rs.orig", "docs/benchmarks/large.tar.gz"]
+        for path in tracked:
+            self.write(path)
+        self.write(".env", "SECRET")
+        with patch.object(release.subprocess, "check_output", return_value="\0".join(tracked).encode()), patch.object(release, "build_info", return_value=b"{}"):
+            archive = release.package_source(self.root, self.output, VERSION)
+        with tarfile.open(archive) as packed:
+            names = packed.getnames()
+            self.assertTrue(any(n.endswith("/src/embed/Cargo.toml") for n in names))
+            self.assertFalse(any(n.endswith(".orig") or "/benchmarks/" in n or ".env" in n for n in names))
+
+
+class Verification(Temporary):
+    def test_exact_six_platform_inventory_checksums_and_provenance_are_required(self):
+        self.assets()
+        files = release.verify_release(self.output, VERSION, COMMIT)
+        self.assertEqual(len(files), 22)
+        manifest = json.loads((self.output / "release-manifest.json").read_text())
+        self.assertEqual(len(manifest["assets"]), 20)
+        self.assertEqual(len((self.output / "SHA256SUMS").read_text().splitlines()), 21)
+        missing = self.output / release.expected_assets(VERSION)[0]
+        missing.unlink()
+        with self.assertRaisesRegex(ValueError, "missing="):
+            release.verify_release(self.output, VERSION, COMMIT)
+
+    def test_corrupt_asset_or_wrong_commit_cannot_be_published(self):
+        self.assets()
+        path = self.output / release.expected_assets(VERSION)[0]
+        path.write_bytes(path.read_bytes() + b"corruption")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            release.verify_release(self.output, VERSION, COMMIT)
+        path.with_name(path.name + ".sha256").write_text(f"{release.digest(path)}  {path.name}\n")
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            release.verify_release(self.output, VERSION, "b" * 40)
+
+
+class FakeGitHub:
+    def __init__(self, commit=COMMIT, fail_upload=False):
+        self.commit, self.fail_upload = commit, fail_upload
+        self.calls, self.assets = [], []
+        self.release = None
+
+    def request(self, method, path, body=None, missing=False):
+        self.calls.append((method, path, body))
+        if path.startswith("/git/ref/tags/"):
+            return {"object": {"type": "commit", "sha": self.commit}}
+        if path.startswith("/releases/tags/"):
+            return self.release
+        if method == "POST" and path == "/releases":
+            self.release = {"id": 1, "draft": True, "assets": self.assets, "upload_url": "https://uploads.github.com/test", "html_url": "https://github.com/example/restai/releases/tag/v0.1.42"}
+            return self.release
+        if method == "DELETE":
+            asset_id = int(path.rsplit("/", 1)[1])
+            self.assets[:] = [a for a in self.assets if a["id"] != asset_id]
+            return None
+        if method == "PATCH":
+            self.release.update(body)
+        return self.release
+
+    def upload(self, url, path):
+        if self.fail_upload:
+            raise RuntimeError("simulated upload outage")
+        asset = {"id": len(self.assets) + 1, "name": path.name, "state": "uploaded", "size": path.stat().st_size}
+        self.assets.append(asset)
+        return asset
+
+
+class Publication(Temporary):
+    def test_publish_only_after_complete_upload_and_never_overwrite_published_release(self):
+        self.assets()
+        api = FakeGitHub()
+        result = publish_release.publish(api, self.output, VERSION, COMMIT)
+        self.assertFalse(result["draft"])
+        self.assertEqual(len(api.assets), 22)
+        self.assertEqual(api.calls[-1][0], "PATCH")
+        self.assertEqual(api.calls[-1][2]["make_latest"], "legacy")
+        mutations = sum(method != "GET" for method, *_ in api.calls)
+        publish_release.publish(api, self.output, VERSION, COMMIT)
+        self.assertEqual(sum(method != "GET" for method, *_ in api.calls), mutations)
+
+    def test_failed_upload_stays_draft_and_retry_can_complete(self):
+        self.assets()
+        api = FakeGitHub(fail_upload=True)
+        with self.assertRaises(RuntimeError):
+            publish_release.publish(api, self.output, VERSION, COMMIT)
+        self.assertTrue(api.release["draft"])
+        self.assertFalse(any(method == "PATCH" for method, *_ in api.calls))
+        api.fail_upload = False
+        self.assertFalse(publish_release.publish(api, self.output, VERSION, COMMIT)["draft"])
+
+    def test_partial_draft_assets_are_replaced_before_retry_publish(self):
+        self.assets()
+        api = FakeGitHub()
+        api.release = {"id": 1, "draft": True, "assets": api.assets, "upload_url": "https://uploads.github.com/test"}
+        names = release.expected_assets(VERSION)
+        api.assets.extend([{"id": 10, "name": names[0]}, {"id": 11, "name": names[1]}])
+        result = publish_release.publish(api, self.output, VERSION, COMMIT)
+        self.assertFalse(result["draft"])
+        self.assertEqual(len(api.assets), 22)
+        self.assertTrue(any(method == "DELETE" for method, *_ in api.calls))
+
+    def test_unrelated_draft_assets_are_not_deleted(self):
+        self.assets()
+        api = FakeGitHub()
+        api.release = {"id": 1, "draft": True, "assets": [{"id": 9, "name": "human-notes.txt"}]}
+        with self.assertRaisesRegex(ValueError, "unrelated"):
+            publish_release.publish(api, self.output, VERSION, COMMIT)
+        self.assertFalse(any(method == "DELETE" for method, *_ in api.calls))
+
+    def test_existing_tag_at_another_commit_is_never_moved(self):
+        self.assets()
+        api = FakeGitHub(commit="b" * 40)
+        with self.assertRaisesRegex(ValueError, "another commit"):
+            publish_release.publish(api, self.output, VERSION, COMMIT)
+        self.assertFalse(any(method != "GET" for method, *_ in api.calls))
+
+    def test_token_uploads_must_not_redirect_or_use_untrusted_hosts(self):
+        api = publish_release.GitHub("example/restai", "fake-token")
+        file = self.write("file", "artifact")
+        for url in ("http://uploads.github.com/file", "https://evil.example/file"):
+            with self.assertRaises(ValueError):
+                api.upload(url, file)
+        with self.assertRaises(ValueError):
+            publish_release.NoRedirect().redirect_request(None, None, 302, "", {}, "https://evil.example")
+
+
+class WorkflowContract(unittest.TestCase):
+    def test_release_matrix_matches_packaging_inventory(self):
+        import re
+        workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
+        targets = re.findall(r"^\s+target: ([a-z0-9_-]+)$", workflow, re.MULTILINE)
+        self.assertEqual(sorted(targets), sorted(release.TARGETS))
+        self.assertIn("workflow_call:", workflow)
+        self.assertIn("smoke-native", workflow)
+        self.assertNotIn("workflow_run:", workflow)
+        self.assertNotIn("pull_request_target:", workflow)
+
+    def test_publish_is_gated_by_all_ci_jobs_and_only_main(self):
+        workflow = (release.ROOT / ".github/workflows/ci.yml").read_text()
+        block = workflow.split("  release:\n", 1)[1]
+        for job in ("check", "protocol-modules", "client-wasm", "kernel-protocol-contracts", "workflow-check"):
+            self.assertIn(job, block.split("permissions:", 1)[0])
+        self.assertIn("github.ref == 'refs/heads/main'", block)
+        self.assertIn("uses: ./.github/workflows/release.yml", block)
+        self.assertNotIn("cancel-in-progress: true", workflow)
+
+
+if __name__ == "__main__":
+    unittest.main()

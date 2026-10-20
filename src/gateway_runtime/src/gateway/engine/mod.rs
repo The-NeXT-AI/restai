@@ -48,6 +48,7 @@ use tokio::{
 pub type Body<D = Bytes> = UnsyncBoxBody<D, Error>;
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 struct PreparedRoute {
+    byok: bool,
     s3_audio: bool,
     s3_video: bool,
     access_route_id: Option<usize>,
@@ -66,7 +67,22 @@ struct PreparedRoute {
     reading_admission: Arc<Scope>,
     upstream_admission: Arc<Scope>,
 }
+impl PreparedRoute {
+    fn request_headers(
+        &self,
+        credential: Option<&crate::config::Credential>,
+    ) -> Result<std::borrow::Cow<'_, http::HeaderMap>> {
+        if let Some(credential) = credential {
+            Ok(std::borrow::Cow::Owned(
+                self.upstream.upstream_headers(Some(credential.key()))?,
+            ))
+        } else {
+            Ok(std::borrow::Cow::Borrowed(&self.headers))
+        }
+    }
+}
 pub struct PreparedGateway {
+    byok: Option<crate::config::PreparedByok>,
     server_tools: Option<Arc<crate::server_tools::Prepared>>,
     access_lane: usize,
     config: Config,
@@ -92,6 +108,7 @@ pub struct PreparedGateway {
     portal: Option<Arc<crate::portal::Portal>>,
 }
 struct Lifecycle {
+    byok: Option<crate::config::Credential>,
     // Provider completion and downstream delivery are independent. Once the
     // complete source response has been validated, output-hook/encoding errors
     // cannot revoke its trusted final usage. Stream parser errors still can.
@@ -412,6 +429,7 @@ impl PreparedGateway {
                 )?;
                 let headers = upstream.upstream_headers(key.as_deref())?;
                 Ok(PreparedRoute {
+                    byok: config.byok.as_ref().is_some_and(|b| b.includes(&r.path)),
                     s3_audio: config
                         .media_storage
                         .as_ref()
@@ -590,6 +608,10 @@ impl PreparedGateway {
         }
 
         Ok(Arc::new(Self {
+            byok: config
+                .byok
+                .as_ref()
+                .map(|b| crate::config::PreparedByok::new(b)),
             server_tools,
             routing,
             metric_series,
@@ -682,6 +704,7 @@ impl PreparedGateway {
                 None
             };
         if let Some(o) = &mut observation {
+            o.report.byok = index.is_some_and(|i| self.routes[i].byok);
             o.reporter = self.reporter.clone();
         }
         let Some(index) = index else {
@@ -799,6 +822,16 @@ impl PreparedGateway {
                     .expect("static response"));
             }
         }
+        let byok = if route.byok {
+            Some(
+                self.byok
+                    .as_ref()
+                    .expect("prepared BYOK")
+                    .credential(req.headers())?,
+            )
+        } else {
+            None
+        };
         if route.client.operation().is_none()
             && !req
                 .headers()
@@ -867,6 +900,7 @@ impl PreparedGateway {
             o.report.credential_id = Some(key);
         }
         let mut slot = Some(Lifecycle {
+            byok,
             upstream_complete: false,
             server_tool_run: false,
             server_tool_resources: None,
@@ -1166,7 +1200,8 @@ impl PreparedGateway {
             || route.upstream.builtin_protocol().is_none();
 
         let force_upstream_usage = route.upstream.name() == "openai"
-            && (life.access.as_ref().is_some_and(|a| a.requires_metering())
+            && (life.byok.is_some()
+                || life.access.as_ref().is_some_and(|a| a.requires_metering())
                 || life
                     .deployment
                     .as_ref()
@@ -1381,6 +1416,16 @@ impl PreparedGateway {
             return Err(Error::Invalid("model must have 1..=256 bytes".into()));
         }
         life.ctx.client_model = model.clone();
+        if life.byok.is_some()
+            && let Some(o) = &mut life.observation
+        {
+            o.pricing = self.byok.as_ref().and_then(|b| {
+                b.price(
+                    route.upstream.name(),
+                    route.effective_model.as_deref().unwrap_or(&model),
+                )
+            });
+        }
         if let Some(o) = &mut life.observation {
             o.report.upstream_model = route.effective_model.clone();
             o.report.metering_model = route
@@ -1441,6 +1486,7 @@ impl PreparedGateway {
                 stream,
                 life.observation.as_ref().and_then(|o| o.report.trace),
                 life.access.as_ref().and_then(|a| a.correlation()),
+                life.byok.as_ref(),
             )
             .await?;
         drop(request_owner);
@@ -1523,7 +1569,7 @@ impl PreparedGateway {
             let codecs = if convert
                 || (route.config.upstream_protocol == "openai"
                     && route.config.client_protocol == "openai"
-                    && life.strict_metering()
+                    && (life.strict_metering() || life.byok.is_some())
                     && !include_usage)
             {
                 Some((
@@ -1794,6 +1840,7 @@ impl PreparedGateway {
         stream: bool,
         trace: Option<crate::telemetry::TraceContext>,
         correlation: Option<String>,
+        credential: Option<&crate::config::Credential>,
     ) -> Result<transport::UpstreamResponse> {
         let output_len = chain.byte_len();
         let output = if chain.len() == 1 {
@@ -1821,7 +1868,8 @@ impl PreparedGateway {
                 },
             )
             .body(output);
-        for (name, value) in &route.headers {
+        let headers = route.request_headers(credential)?;
+        for (name, value) in headers.as_ref() {
             request = request.header(name, value.clone());
         }
         if let Some(trace) = trace {
@@ -1857,7 +1905,7 @@ impl PreparedGateway {
             let c=&self.config;
             let filter_sse=life.filters.iter().any(|f|f.needs_sse_events());
             let billing=life.filters.iter().any(|f|f.needs_billing());
-            let funded=life.strict_metering();
+            let funded=life.strict_metering()||life.byok.is_some();
             let observe_only=life.observation.as_ref().is_some_and(|o|o.usage_enabled)&&!funded;
             let usage_adapter=if observe_only{Some(self.registry.adapter(&upstream_protocol)?)}else{None};
             let mut observed_record=crate::billing::BillingRecord::default();

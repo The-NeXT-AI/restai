@@ -2482,3 +2482,86 @@ async fn converted_sse_batch_is_sent_before_more_upstream_data_arrives() {
     }
     assert!(output.ends_with(b"data: [DONE]\n\n"));
 }
+
+#[tokio::test]
+async fn byok_native_http_converts_auth_and_exports_estimated_cost() {
+    let upstream = mock(|req| async move {
+        assert_eq!(req.headers()["x-api-key"], "native-provider-secret");
+        assert!(req.headers().get("authorization").is_none());
+        assert!(req.headers().get("cookie").is_none());
+        Response::new(full(anthropic_reply()))
+    })
+    .await;
+    let path = std::env::temp_dir().join(format!(
+        "restai-byok-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut c = config(&upstream.url, "openai", "anthropic");
+    c.byok = Some(Arc::new(restai::config::ByokConfig {
+        routes: vec!["/v1/chat/completions".into()],
+        prices: vec![restai::config::ByokPrice {
+            protocol: "anthropic".into(),
+            model: "provider-model".into(),
+            pricing: restai::billing::Pricing {
+                currency: "USD".into(),
+                input_per_million: "1".into(),
+                output_per_million: "2".into(),
+                cached_input_per_million: None,
+                cache_creation_per_million: None,
+            },
+        }],
+        ..Default::default()
+    }));
+    c.observability.enabled = true;
+    c.observability.usage = true;
+    c.observability.report_file = Some(path.clone());
+    let server = gateway(c, Registry::builtins()).await;
+    let response = client()
+        .post(format!("{}/v1/chat/completions", server.url))
+        .bearer_auth("native-provider-secret")
+        .header("cookie", "private-cookie")
+        .json(&chat(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "你好"
+    );
+    let report = timeout(Duration::from_secs(3), async {
+        loop {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if let Some(line) = text.lines().next() {
+                break serde_json::from_str::<Value>(line).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(report["byok"], true);
+    assert_eq!(report["usage_complete"], true);
+    assert_eq!(report["estimated_cost"], "0.000009");
+    assert_eq!(report["cost_currency"], "USD");
+    assert!(!report.to_string().contains("native-provider-secret"));
+    drop(server);
+    // Windows cannot unlink an open JSONL file; let the async writer close first.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match std::fs::remove_file(&path) {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("cannot remove BYOK test report: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}

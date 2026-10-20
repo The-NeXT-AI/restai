@@ -48,6 +48,7 @@ pub struct Config {
     pub heartbeat_secs: u64,
     pub shutdown_timeout_secs: u64,
     pub gateway_api_key_env: Option<String>,
+    pub byok: Option<std::sync::Arc<ByokConfig>>,
     /// Explicitly trust an external authentication boundary for a non-loopback listener.
     /// Listener-only: embedded gateways select AuthPolicy instead.
     pub allow_unauthenticated: bool,
@@ -93,6 +94,7 @@ impl Default for Config {
             heartbeat_secs: 15,
             shutdown_timeout_secs: 30,
             gateway_api_key_env: None,
+            byok: None,
             allow_unauthenticated: false,
             portal: None,
             access: None,
@@ -198,6 +200,9 @@ impl Config {
     }
     pub fn validate(&self, registry: &Registry) -> Result<()> {
         self.validate_listener(self.listen)?;
+        if let Some(byok) = &self.byok {
+            byok.validate(self, registry)?;
+        }
         if let Some(portal) = &self.portal {
             portal.validate()?;
             if self.access.is_some() || self.gateway_api_key_env.is_some() {
@@ -467,6 +472,9 @@ pub(crate) fn secret(name: &str) -> Result<String> {
     Ok(value)
 }
 
+mod byok;
+pub use byok::{ByokConfig, ByokPrice};
+pub(crate) use byok::{Credential, PreparedByok};
 pub(crate) mod policy;
 pub(crate) mod secrets;
 

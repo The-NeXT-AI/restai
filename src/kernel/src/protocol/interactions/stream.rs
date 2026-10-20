@@ -370,6 +370,16 @@ impl Decoder {
     }
 }
 impl StreamDecoder for Decoder {
+    // Expose existing usage observation without claiming bounded financial proof.
+    fn enable_billing(&mut self) -> bool {
+        true
+    }
+    fn billing(&self) -> Option<&BillingRecord> {
+        Some(&self.billing)
+    }
+    fn billing_complete(&self) -> bool {
+        self.ended && self.billing.input_tokens.is_some() && self.billing.output_tokens.is_some()
+    }
     fn decode(&mut self, event: Event) -> Result<Vec<Delta>> {
         self.process(event)
     }

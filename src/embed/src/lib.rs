@@ -6,11 +6,11 @@ pub mod axum;
 #[cfg(feature = "tower")]
 pub use restai_gateway_runtime::tower;
 pub use restai_gateway_runtime::{
-    AuthPolicy, Builder, BytesBody, Capabilities, EmbeddedGateway, EnvSecrets, Error, GatewayBody,
-    GatewayConfig, GatewayControl, GatewayData, HostContext, InstanceLimits, InstanceStatus,
-    MapSecrets, Observer, ReloadReport, Result, Route, SecretProvider, ShutdownReport, Status,
-    TaskStatus, access, billing as billing_sdk, buffer, javascript, json, kernel, plugin, protocol,
-    sse, state, storage,
+    AuthPolicy, Builder, ByokConfig, ByokPrice, BytesBody, Capabilities, EmbeddedGateway,
+    EnvSecrets, Error, GatewayBody, GatewayConfig, GatewayControl, GatewayData, HostContext,
+    InstanceLimits, InstanceStatus, MapSecrets, Observer, ReloadReport, Result, Route,
+    SecretProvider, ShutdownReport, Status, TaskStatus, access, billing as billing_sdk, buffer,
+    javascript, json, kernel, plugin, protocol, sse, state, storage,
 };
 
 pub use restai_gateway_runtime::{portal, routing, server_tools, telemetry};

@@ -272,6 +272,14 @@ impl PreparedGateway {
                 ));
             }
             if let Some(o) = &mut life.observation {
+                if life.byok.is_some() {
+                    o.pricing = self.byok.as_ref().and_then(|b| {
+                        b.price(
+                            route.upstream.name(),
+                            route.effective_model.as_deref().unwrap_or(&client_model),
+                        )
+                    });
+                }
                 o.report.upstream_model = route.effective_model.clone();
                 o.report.metering_model = route
                     .metering_model
@@ -375,6 +383,20 @@ impl PreparedGateway {
                     .checked_add(output)
                     .ok_or(Error::Limit("MCP aggregate usage"))?,
             );
+            for (aggregate, update) in [
+                (&mut total.cached_input_tokens, trusted.cached_input_tokens),
+                (
+                    &mut total.cache_creation_input_tokens,
+                    trusted.cache_creation_input_tokens,
+                ),
+            ] {
+                *aggregate = Some(
+                    aggregate
+                        .unwrap_or(0)
+                        .checked_add(update.unwrap_or(0))
+                        .ok_or(Error::Limit("MCP aggregate cache usage"))?,
+                );
+            }
             life.ctx.billing = total.clone();
             if let Some(o) = &mut life.observation {
                 o.usage(&total, true);
@@ -473,6 +495,7 @@ impl PreparedGateway {
                 false,
                 life.observation.as_ref().and_then(|o| o.report.trace),
                 attempt.access.as_ref().and_then(|a| a.correlation()),
+                life.byok.as_ref(),
             )
             .await?;
         if let Some(a) = &mut attempt.access {

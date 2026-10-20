@@ -32,6 +32,12 @@ pub struct RequestReport {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub usage_complete: bool,
+    pub byok: bool,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    /// Decimal display estimate from configured prices, never a provider settlement.
+    pub estimated_cost: Option<String>,
+    pub cost_currency: Option<String>,
 }
 /// A bounded handoff for OTLP/log/analytics exporters on a host-owned task.
 /// Overflow drops reports and increments a counter; it never blocks requests.

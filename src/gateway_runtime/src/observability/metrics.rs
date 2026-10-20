@@ -259,6 +259,7 @@ impl Metrics {
 pub(crate) struct Observation {
     pub(crate) report: RequestReport,
     pub(crate) usage_enabled: bool,
+    pub(crate) pricing: Option<Arc<crate::billing::Pricing>>,
     start: Instant,
     series: Option<Arc<Series>>,
     lane: usize,
@@ -308,8 +309,14 @@ impl Observation {
                 input_tokens: None,
                 output_tokens: None,
                 usage_complete: false,
+                byok: false,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                estimated_cost: None,
+                cost_currency: None,
             },
             usage_enabled,
+            pricing: None,
             start: Instant::now(),
             series,
             lane: lane % STRIPES,
@@ -344,6 +351,8 @@ impl Observation {
             complete && record.input_tokens.is_some() && record.output_tokens.is_some();
         self.report.input_tokens = record.input_tokens;
         self.report.output_tokens = record.output_tokens;
+        self.report.cached_input_tokens = record.cached_input_tokens;
+        self.report.cache_creation_input_tokens = record.cache_creation_input_tokens;
     }
     pub(crate) fn error(&mut self, e: &Error) {
         self.report.status = e.status().as_u16();
@@ -375,6 +384,30 @@ fn micros(d: Duration) -> u64 {
 impl Drop for Observation {
     fn drop(&mut self) {
         self.report.duration_micros = self.elapsed();
+        if self.report.byok
+            && matches!(
+                self.report.error,
+                Some("invalid_optional_usage" | "invalid_optional_sse")
+            )
+        {
+            self.report.usage_complete = false;
+        }
+        if self.report.byok
+            && self.report.usage_complete
+            && let Some(pricing) = &self.pricing
+        {
+            let usage = crate::billing::BillingRecord {
+                input_tokens: self.report.input_tokens,
+                output_tokens: self.report.output_tokens,
+                cached_input_tokens: self.report.cached_input_tokens,
+                cache_creation_input_tokens: self.report.cache_creation_input_tokens,
+                ..Default::default()
+            };
+            if let Ok(Some(cost)) = pricing.estimate(&usage) {
+                self.report.estimated_cost = Some(cost);
+                self.report.cost_currency = Some(pricing.currency.clone());
+            }
+        }
         if let Some(series) = &self.series {
             let s = &series.stripes[self.lane];
             s.active.fetch_sub(1, Relaxed);

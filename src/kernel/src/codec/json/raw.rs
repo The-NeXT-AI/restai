@@ -72,14 +72,13 @@ struct Scanner<'a> {
 // Branch-free SWAR range detection; LLVM can vectorize the reduction. Search
 // for quote/backslash and UTF-8 validation remain explicit SIMD library paths.
 fn has_control(bytes: &[u8]) -> bool {
-    let mut chunks = bytes.chunks_exact(8);
+    let (chunks, remainder) = bytes.as_chunks::<8>();
     let mut mask = 0u64;
-    for chunk in &mut chunks {
-        let high =
-            u64::from_ne_bytes(chunk.try_into().expect("eight bytes")) & 0xe0e0_e0e0_e0e0_e0e0;
+    for chunk in chunks {
+        let high = u64::from_ne_bytes(*chunk) & 0xe0e0_e0e0_e0e0_e0e0;
         mask |= high.wrapping_sub(0x0101_0101_0101_0101) & !high & 0x8080_8080_8080_8080;
     }
-    mask != 0 || chunks.remainder().iter().any(|b| *b < 0x20)
+    mask != 0 || remainder.iter().any(|b| *b < 0x20)
 }
 fn invalid() -> Error {
     Error::Invalid("invalid JSON request".into())

@@ -8,6 +8,7 @@ use crate::{
 /// by the configured SecretProvider; only EnvSecrets interprets them as env vars.
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
+    pub byok: Option<std::sync::Arc<crate::config::ByokConfig>>,
     pub portal: Option<std::sync::Arc<crate::portal::PortalConfig>>,
     pub access: Option<std::sync::Arc<crate::access::AccessConfig>>,
     pub media_storage: Option<std::sync::Arc<crate::storage::S3Config>>,
@@ -50,6 +51,7 @@ impl From<Config> for GatewayConfig {
     /// settings. Select AuthPolicy separately on the builder.
     fn from(c: Config) -> Self {
         Self {
+            byok: c.byok,
             portal: c.portal,
             access: c.access,
             media_storage: c.media_storage,
@@ -87,6 +89,7 @@ impl From<Config> for GatewayConfig {
 impl GatewayConfig {
     pub(crate) fn legacy(&self, auth: &AuthPolicy) -> Config {
         Config {
+            byok: self.byok.clone(),
             portal: self.portal.clone(),
             access: self.access.clone(),
             media_storage: self.media_storage.clone(),

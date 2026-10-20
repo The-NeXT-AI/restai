@@ -1395,3 +1395,73 @@ async fn server_tools_portal_durable_per_round_before_tools_or_client_success() 
         std::fs::remove_dir_all(directory).unwrap();
     }
 }
+
+#[tokio::test]
+async fn byok_server_tools_reuses_request_key_for_model_rounds_but_not_mcp_and_records_total_cost()
+{
+    let tools = mcp(McpOptions {
+        expected_token: Some("tool-only-secret".into()),
+        ..Default::default()
+    })
+    .await;
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let count = rounds.clone();
+    let provider = mock(move |req| { let count = count.clone(); async move {
+        assert_eq!(req.headers()["authorization"], "Bearer byok-provider-secret");
+        let v: Value = serde_json::from_slice(&req.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let name = v["tools"][0]["function"]["name"].as_str().unwrap();
+        let round = count.fetch_add(1, Ordering::SeqCst);
+        let message = if round == 0 { json!({"role":"assistant","tool_calls":[{"id":"byok-call","type":"function","function":{"name":name,"arguments":"{\"q\":\"hello\"}"}}]}) } else { json!({"role":"assistant","content":"final answer"}) };
+        reply(json!({"id":"byok-model","model":"provider-model","choices":[{"index":0,"message":message,"finish_reason":if round == 0 { "tool_calls" } else { "stop" }}],"usage":{"prompt_tokens":5,"completion_tokens":2}}))
+    }}).await;
+    let mut c = gwconfig(&provider.url, "openai", "openai");
+    c.observability.enabled = true;
+    c.observability.usage = true;
+    c.byok = Some(Arc::new(restai_embed::ByokConfig {
+        routes: vec![c.routes[0].path.clone()],
+        prices: vec![restai_embed::ByokPrice {
+            protocol: "openai".into(),
+            model: "provider-model".into(),
+            pricing: restai::billing::Pricing {
+                currency: "USD".into(),
+                input_per_million: "1".into(),
+                output_per_million: "2".into(),
+                cached_input_per_million: None,
+                cache_creation_per_million: None,
+            },
+        }],
+        ..Default::default()
+    }));
+    let mut settings = settings(&tools.server.url);
+    settings.servers[0].credential_ref = Some("mcp-token".into());
+    let queue = Arc::new(restai_embed::telemetry::ReportQueue::new(8).unwrap());
+    let g = EmbeddedGateway::builder(c)
+        .auth(AuthPolicy::HostManaged)
+        .registry(Registry::builtins())
+        .observer(queue.clone())
+        .server_tools(settings)
+        .secrets(Arc::new(restai_embed::MapSecrets(
+            std::collections::HashMap::from([("mcp-token".into(), "tool-only-secret".into())]),
+        )))
+        .build()
+        .await
+        .unwrap();
+    let response = g
+        .handle(
+            Request::post("/v1/chat/completions")
+                .header("authorization", "Bearer byok-provider-secret")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(input("openai", false).to_string())))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), 200);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&bytes).contains("final answer"));
+    assert_eq!(rounds.load(Ordering::SeqCst), 2);
+    assert_eq!(tools.calls.load(Ordering::SeqCst), 1);
+    let r = queue.pop().unwrap();
+    assert!(r.byok);
+    assert_eq!((r.input_tokens, r.output_tokens), (Some(10), Some(4)));
+    assert_eq!(r.estimated_cost.as_deref(), Some("0.000018"));
+}

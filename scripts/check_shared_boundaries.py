@@ -17,6 +17,7 @@ SOURCE_LAYOUT = (
     "src/gateway_runtime/src/config/mod.rs",
     "src/gateway_runtime/src/config/policy.rs",
     "src/gateway_runtime/src/config/secrets.rs",
+    "src/gateway_runtime/src/config/byok.rs",
     "src/gateway_runtime/src/gateway/engine/mod.rs",
     "src/gateway_runtime/src/gateway/engine/operations.rs",
     "src/gateway_runtime/src/gateway/engine/media.rs",

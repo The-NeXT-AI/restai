@@ -94,6 +94,10 @@ registry.register_adapter(Arc::new(openai::Adapter)).expect("unique adapter");
 
 性能路径保留：路由准备阶段解析适配器/URL/固定鉴权头；原始 Bytes 透传、SIMD 借用解析、融合 `transcode_into`、有界状态/背压与 buffer chain 不变。没有新增按 token 注册表查找、全局锁、队列或 boxed Future。基准与验证范围见 [docs/performance.md](docs/performance.md)。
 
+## 下载与自动发布
+
+每次更新 `main`，完整 GitHub CI 通过后自动发布唯一版本。提供 **Linux / macOS / Windows 的 x64 和 ARM64** CLI、网关 Rust Embed、客户端 C ABI 动态/静态库，以及 baseline/SIMD WASM/JS 和 Cargo source SDK。每个版本附构建来源、版本/target 信息和 SHA256 校验和。Rust 网关 Embed 不冒充稳定 C ABI；一般 Cargo 集成优先使用 source SDK。产物命名、自动版本规则、配置权限及签名限制见 [发布说明](docs/releases.md)。
+
 ## 快速开始：不需要真实 API 密钥
 
 Rust 1.88+；已生成 `Cargo.lock`，建议使用当前 stable。
@@ -144,7 +148,7 @@ cargo run --locked --release
 - 非 loopback 监听必须配置 `access` 或 `gateway_api_key_env = "RESTAI_API_KEY"`，否则 `--check`、启动及重载都拒绝；旧单密钥客户端发送 `Authorization: Bearer ...`。默认仍仅绑定 loopback；下游 HTTPS 建议由 NGINX/Caddy/负载均衡器终止。
 - 只有确实由可信反向代理完成认证、且后端端口不对不可信网络开放时，才显式设置 `allow_unauthenticated = true`。该开关默认 `false`，不会禁用已经配置的网关认证；它仅属于独立监听器配置，不加入 embed 的 `GatewayConfig`。宿主传入自有 listener 时同样检查实际绑定地址。
 
-`upstream_url` 必须是完整固定 API endpoint。上游密钥只从环境读取，不转发客户端的 Authorization、Cookie 或任意请求头；禁用重定向和环境代理。上游错误保留 4xx/5xx 和 Retry-After，但转换为脱敏错误体，不盲目重试计费请求。
+`upstream_url` 必须是完整固定 API endpoint。默认上游密钥从环境读取，不转发客户端的 Authorization、Cookie 或任意请求头；显式启用 [BYOK](docs/byok.md) 的路由仅提取指定凭据，按目标上游协议重新构造认证头；禁用重定向和环境代理。上游错误保留 4xx/5xx 和 Retry-After，但转换为脱敏错误体，不盲目重试计费请求。
 
 ## 默认配置与显式重载
 
@@ -237,6 +241,10 @@ cargo build --locked --release
 - SSE EOF/终止校验只在解析/转换模式启用；原始直通路径不解释供应商事件语义。
 
 详细设计：[docs/architecture.md](docs/architecture.md)。插件开发：[docs/plugins.md](docs/plugins.md)。
+
+### 请求级 BYOK
+
+支持客户端每次请求携带自己的**上游服务商 API Key**，网关完成协议转换、JSON/SSE 用量采集与配置价格下的费用估算记录，不代扣平台余额。默认关闭，按路由显式启用；用户 Key 不存入共享配置或记录。配置示例为 `src/core/examples/byok.toml`，认证头分离、价目表、记录出口及限制见 [BYOK 接入说明](docs/byok.md)。
 
 ### 外部 Portal Key 与在线计费
 
