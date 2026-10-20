@@ -1,0 +1,3 @@
+# Protocol fixtures are reviewed and SHA256-checked as raw bytes. Keep their
+# checkout bytes stable even on Windows with core.autocrlf=true.
+/src/kernel/tests/fixtures/protocols/*.json text eol=lf

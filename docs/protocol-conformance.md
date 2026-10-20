@@ -13,6 +13,8 @@
 - 独立文本 SSE 和双工具 SSE（含无参工具、不同协议的累计 usage/终态）；
 - 中文、emoji、引号、反斜杠、多字节 UTF-8 与 JSON 转义。
 
+`.gitattributes` 固定协议 fixture 的 checkout 换行符为 LF，避免 Windows 的 `core.autocrlf=true` 改写已审阅的原始字节。校验仍使用文件原始字节 SHA-256，不自动归一化或改写 manifest。CI 在编译前验证 fixture，并用临时 Git 仓库模拟 CRLF checkout，防止该问题回归。
+
 `check_protocol_fixtures.py` 验证来源引用、五协议 fixture 清单和 SHA-256。默认离线；`--source-dir` 可额外校验下载缓存。网页 hash 只标识读取到的字节，不把动态 HTML/可变 schema URL 伪称永久版本。升级 fixtures 应人工复核文档和断言后更新 manifest，不能用当前 encoder 输出自动覆盖 golden。
 
 特别注意文档中的新边界：
