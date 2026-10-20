@@ -24,7 +24,10 @@ impl Journal {
         writeln!(guard, "{}", std::process::id())?;
         guard.sync_all()?;
         let mut options = OpenOptions::new();
-        options.create(true).read(true).append(true);
+        // The exclusive lock and single writer provide append ownership. On
+        // Windows append(true), even with write(true), omits FILE_WRITE_DATA,
+        // so the handle cannot truncate the WAL during compaction.
+        options.create(true).truncate(false).read(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -118,6 +121,9 @@ impl Journal {
         if self.size + bytes.len() as u64 > limit {
             return Err(Error::Config("portal WAL capacity exhausted".into()));
         }
+        // set_len does not reset the cursor; also append at EOF after replay
+        // or replacement without relying on platform-specific append access.
+        self.file.seek(std::io::SeekFrom::End(0))?;
         self.file.write_all(&bytes)?;
         self.size += bytes.len() as u64;
         Ok(())
@@ -171,7 +177,7 @@ impl Journal {
         }
         self.file = OpenOptions::new()
             .read(true)
-            .append(true)
+            .write(true)
             .open(&config.journal)?;
         self.size = self.file.metadata()?.len();
         Ok(())
@@ -505,7 +511,8 @@ pub(super) fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<(
             }
             Ok(delivered)
         })();
-        if result.is_err() {
+        if let Err(error) = &result {
+            tracing::error!(%error, "portal settlement writer failed");
             s.healthy.store(false, Release);
             break;
         }

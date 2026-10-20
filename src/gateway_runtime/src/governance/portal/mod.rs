@@ -1141,6 +1141,69 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
+    fn journal_compaction_remains_writable_and_appends_without_stale_cursor_gaps() {
+        // Cover both the original handle and the one reopened after rewrite.
+        // Windows must grant truncation rights in both cases; all platforms
+        // must seek back to EOF after set_len leaves a stale file cursor.
+        for rewritten in [false, true] {
+            let (config, directory) = config_at_temp();
+            let (mut journal, _) = Journal::open(&config).unwrap();
+            let first = Delivery {
+                id: "before-compaction".into(),
+                path: "settle".into(),
+                body: serde_json::json!({"node_id":config.node_id,"padding":"x".repeat(1024)}),
+            };
+            journal
+                .append(
+                    &WalRecord::Pending {
+                        delivery: first.clone(),
+                    },
+                    config.max_journal_bytes,
+                )
+                .unwrap();
+            journal.file.sync_all().unwrap();
+            if rewritten {
+                let pending = VecDeque::from([Completion {
+                    delivery: first.clone(),
+                    refund: None,
+                    intent: false,
+                    persisted: None,
+                }]);
+                journal.rewrite(&config, &pending, &HashMap::new()).unwrap();
+            }
+            journal
+                .append(&WalRecord::Ack { id: first.id }, config.max_journal_bytes)
+                .unwrap();
+            journal.file.sync_all().unwrap();
+            assert!(journal.file.stream_position().unwrap() > 1024);
+            journal.compact().unwrap();
+            assert_eq!(journal.size, 0);
+            assert_eq!(journal.file.metadata().unwrap().len(), 0);
+            let next = Delivery {
+                id: "after-compaction".into(),
+                path: "returns".into(),
+                body: serde_json::json!({"node_id":config.node_id}),
+            };
+            let record = WalRecord::Pending {
+                delivery: next.clone(),
+            };
+            let mut expected = serde_json::to_vec(&record).unwrap();
+            expected.push(b'\n');
+            journal.append(&record, config.max_journal_bytes).unwrap();
+            journal.file.sync_all().unwrap();
+            assert_eq!(std::fs::read(&config.journal).unwrap(), expected);
+            assert_eq!(journal.size, expected.len() as u64);
+            drop(journal);
+            let (journal, pending) = Journal::open(&config).unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].delivery.id, next.id);
+            assert_eq!(pending[0].delivery.body, next.body);
+            drop(journal);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
     fn durable_intents_recover_unknown_and_terminal_supersedes_intent() {
         let (config, directory) = config_at_temp();
         let (mut journal, _) = Journal::open(&config).unwrap();

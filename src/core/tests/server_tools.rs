@@ -1384,12 +1384,17 @@ async fn server_tools_portal_durable_per_round_before_tools_or_client_success() 
         );
         allow.store(true, Ordering::Release);
         let stopped = g.control().shutdown(Duration::from_secs(5)).await;
-        assert!(stopped.status.native_idle());
+        assert!(
+            stopped.status.native_idle(),
+            "stream={stream}, shutdown={stopped:?}"
+        );
         assert!(
             stopped
                 .status
                 .accounting
-                .is_some_and(|a| a.closed && a.healthy)
+                .as_ref()
+                .is_some_and(|a| a.closed && a.healthy),
+            "stream={stream}, shutdown={stopped:?}"
         );
         drop(g);
         std::fs::remove_dir_all(directory).unwrap();
