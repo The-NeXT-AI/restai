@@ -151,7 +151,7 @@ class Archives(Temporary):
                 release.package_wasm(self.root, self.output, VERSION)
 
     def test_source_sdk_keeps_workspace_paths_but_excludes_backups_benchmarks_and_untracked_files(self):
-        tracked = ["Cargo.toml", "Cargo.lock", "src/embed/Cargo.toml", "src/gateway_runtime/Cargo.toml", "src/kernel/Cargo.toml", "src/gateway_runtime/src/config.rs.orig", "docs/benchmarks/large.tar.gz"]
+        tracked = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "src/embed/Cargo.toml", "src/gateway_runtime/Cargo.toml", "src/kernel/Cargo.toml", "src/gateway_runtime/src/config.rs.orig", "docs/benchmarks/large.tar.gz"]
         for path in tracked:
             self.write(path)
         self.write(".env", "SECRET")
@@ -160,6 +160,7 @@ class Archives(Temporary):
         with tarfile.open(archive) as packed:
             names = packed.getnames()
             self.assertTrue(any(n.endswith("/src/embed/Cargo.toml") for n in names))
+            self.assertTrue(any(n.endswith("/rust-toolchain.toml") for n in names))
             self.assertFalse(any(n.endswith(".orig") or "/benchmarks/" in n or ".env" in n for n in names))
 
 
