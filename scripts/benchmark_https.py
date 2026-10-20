@@ -13,12 +13,16 @@ import json
 import os
 from pathlib import Path
 import platform
-import resource
 import statistics
 import subprocess
 import threading
 import time
 import urllib.error
+
+try:
+    import resource
+except ImportError:  # Windows can still test pure configuration/statistics helpers.
+    resource = None
 
 import benchmark_gateways as common
 
@@ -64,6 +68,8 @@ SCENARIOS = [
 
 
 def raise_child_fd_limit():
+    if resource is None:
+        raise RuntimeError('HTTPS benchmark execution requires Unix resource limits')
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     limit = 8192 if hard == resource.RLIM_INFINITY else min(8192, hard)
     resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))

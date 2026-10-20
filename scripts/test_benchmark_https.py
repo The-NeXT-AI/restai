@@ -1,5 +1,8 @@
 """Deterministic HTTPS methodology tests, not timing thresholds."""
+import subprocess
+import sys
 import unittest
+from unittest.mock import Mock, patch
 from pathlib import Path
 import tomllib
 import benchmark_https as bench
@@ -41,6 +44,33 @@ class HTTPSMethodologyTests(unittest.TestCase):
         self.assertEqual(summary['warmup_requests'], 60)
         self.assertEqual(summary['rps_min'], 10)
         self.assertEqual(summary['rps_max'], 100)
+
+
+class PlatformCompatibilityTests(unittest.TestCase):
+    def test_pure_https_helpers_import_without_unix_resource_module(self):
+        # Exercise actual imports in a fresh interpreter rather than reusing
+        # cached modules from a Unix host running this test suite.
+        code = ("import sys; sys.modules['resource'] = None; "
+                "sys.path.insert(0, 'scripts'); "
+                "import benchmark_https as h; "
+                "import benchmark_https_gateways; import benchmark_adaptive_https; "
+                "assert h.resource is None; assert len(h.SCENARIOS) == 14")
+        completed = subprocess.run([sys.executable, "-B", "-c", code], cwd=bench.ROOT,
+                                   capture_output=True, text=True, timeout=30)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+    def test_fd_limit_requires_resource_instead_of_silently_ignoring_it(self):
+        with patch.object(bench, "resource", None):
+            with self.assertRaisesRegex(RuntimeError, "requires Unix resource limits"):
+                bench.raise_child_fd_limit()
+
+    def test_unix_child_fd_limit_remains_bounded_by_hard_limit(self):
+        for hard, expected in ((4096, 4096), (16384, 8192), (-1, 8192)):
+            resource = Mock(RLIMIT_NOFILE=7, RLIM_INFINITY=-1)
+            resource.getrlimit.return_value = (1024, hard)
+            with self.subTest(hard=hard), patch.object(bench, "resource", resource):
+                bench.raise_child_fd_limit()
+            resource.setrlimit.assert_called_once_with(7, (expected, hard))
 
 
 if __name__ == '__main__':

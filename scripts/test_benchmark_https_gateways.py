@@ -32,7 +32,7 @@ class CrossHTTPSMethodologyTests(unittest.TestCase):
     def test_agent_uses_explicit_root_not_insecure_or_hostname_override(self):
         contender=b.Contender('agentgateway','agentgateway',Path('/agent'))
         cfg=json.loads(b.configuration(contender,h.SCENARIOS[0],'https://127.0.0.1:1234',4321,Path('/ca.pem')))
-        self.assertEqual(cfg['llm']['models'][0]['backendTLS'],{'root':'/ca.pem'})
+        self.assertEqual(cfg['llm']['models'][0]['backendTLS'],{'root':str(Path('/ca.pem'))})
         self.assertEqual(cfg['config']['workerThreads'],2)
         negative=json.loads(b.configuration(contender,h.SCENARIOS[0],'https://127.0.0.1:1234',4321,None))
         self.assertNotIn('backendTLS',negative['llm']['models'][0])
