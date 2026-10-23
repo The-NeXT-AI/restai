@@ -2,6 +2,8 @@
 //! Pure conversion/usage comes from restai-kernel; I/O and scheduling stay here.
 
 mod admission;
+mod catalog;
+mod counting;
 use admission::RequestTicket;
 pub(crate) mod body;
 mod limits;
@@ -10,6 +12,8 @@ mod operations;
 mod server_tools;
 mod transport;
 mod upstream;
+mod video;
+mod websocket;
 pub use limits::Resources;
 use limits::{BodyLease, Scope, ScopePermit};
 
@@ -82,6 +86,12 @@ impl PreparedRoute {
     }
 }
 pub struct PreparedGateway {
+    logs: Arc<crate::logging::Logs>,
+    model_catalog: Vec<catalog::CatalogModel>,
+    tokenizers: crate::token_counting::Prepared,
+    models_label: Arc<str>,
+    models_metrics: Option<Arc<crate::telemetry::Series>>,
+    count_metrics: std::collections::HashMap<&'static str, Arc<crate::telemetry::Series>>,
     byok: Option<crate::config::PreparedByok>,
     server_tools: Option<Arc<crate::server_tools::Prepared>>,
     access_lane: usize,
@@ -108,6 +118,7 @@ pub struct PreparedGateway {
     portal: Option<Arc<crate::portal::Portal>>,
 }
 struct Lifecycle {
+    log_state: Option<Arc<crate::logging::RequestLogState>>,
     byok: Option<crate::config::Credential>,
     // Provider completion and downstream delivery are independent. Once the
     // complete source response has been validated, output-hook/encoding errors
@@ -128,6 +139,11 @@ struct Lifecycle {
 impl Drop for Lifecycle {
     fn drop(&mut self) {
         plugin::finalize(&mut self.ctx);
+        if self.ctx.state.phase() == Phase::Failed
+            && let Some(state) = &self.log_state
+        {
+            state.fail();
+        }
         if self.ctx.state.phase() == Phase::Failed && !self.upstream_complete {
             if let Some(a) = &mut self.access {
                 a.invalidate_usage();
@@ -267,16 +283,24 @@ impl PreparedGateway {
     pub fn commit_prepared_state(&self) {
         self.resources.routing.commit(&self.routing);
     }
+    pub fn logs(&self) -> Arc<crate::logging::Logs> {
+        self.logs.clone()
+    }
+    pub fn begin_request<B>(&self, req: &Request<B>) -> Option<crate::logging::RequestLog> {
+        self.logs
+            .begin_request(req, REQUEST_ID.fetch_add(1, Ordering::Relaxed))
+    }
     pub async fn flush_telemetry(&self, grace: Duration) -> bool {
+        let deadline = Instant::now() + grace;
+        let logs_flushed = self.logs.flush(grace).await;
         let Some(sink) = &self.reporter else {
-            return true;
+            return logs_flushed;
         };
         sink.close();
-        let deadline = Instant::now() + grace;
         while sink.pending() != 0 && sink.healthy() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        sink.pending() == 0 && sink.healthy()
+        logs_flushed && sink.pending() == 0 && sink.healthy()
     }
 
     pub fn deployment_status(&self) -> Vec<crate::routing::DeploymentStatus> {
@@ -284,6 +308,18 @@ impl PreparedGateway {
     }
     pub fn metrics(&self) -> String {
         let mut text = self.resources.telemetry.render();
+        {
+            use std::fmt::Write;
+            for (index, status) in self.logs.status().iter().enumerate() {
+                let _ = writeln!(
+                    text,
+                    "restai_log_sink_healthy{{sink=\"{index}\"}} {}\nrestai_log_sink_dropped_total{{sink=\"{index}\"}} {}\nrestai_log_sink_write_errors_total{{sink=\"{index}\"}} {}",
+                    u8::from(status.healthy),
+                    status.dropped,
+                    status.write_errors
+                );
+            }
+        }
         if let Some(tools) = &self.server_tools {
             text.push_str(&tools.shared.metrics());
         }
@@ -328,6 +364,11 @@ impl PreparedGateway {
                 u8::from(a.healthy),
                 a.unknown,
                 a.settled
+            );
+            let _ = writeln!(
+                text,
+                "restai_video_tasks {}\nrestai_video_unsettled {}\nrestai_video_settled {}",
+                a.video_tasks, a.video_unsettled, a.video_settled
             );
         }
         text
@@ -375,6 +416,10 @@ impl PreparedGateway {
         secrets: &crate::config::secrets::ResolvedSecrets,
     ) -> Result<Arc<Self>> {
         config.validate(&registry)?;
+        let tokenizers = crate::token_counting::Prepared::prepare(
+            &config.token_counting,
+            &resources.tokenizers,
+        )?;
         let server_tools = registry
             .server_tools()
             .map(|tools| {
@@ -581,6 +626,8 @@ impl PreparedGateway {
         // physical aliases again before opening a best-effort telemetry writer.
         config.observability.validate(&config)?;
         let reporter = resources.telemetry.reporter(&config.observability)?;
+        config.logging.validate(&config)?;
+        let logs = crate::logging::Logs::prepare(&config.logging, &resources.logging)?;
         let metrics_key = config
             .observability
             .metrics_key_env
@@ -607,7 +654,37 @@ impl PreparedGateway {
             ));
         }
 
+        let model_catalog = catalog::CatalogModel::prepare(&config, &registry)?;
+        let models_metrics = if config.observability.enabled {
+            Some(resources.telemetry.series("/v1/models")?)
+        } else {
+            None
+        };
+        let mut count_metrics = std::collections::HashMap::new();
+        if config.observability.enabled {
+            use crate::protocol::counting::CountProtocol;
+            for protocol in [
+                CountProtocol::Openai,
+                CountProtocol::Responses,
+                CountProtocol::Anthropic,
+                CountProtocol::Gemini,
+                CountProtocol::Interactions,
+            ] {
+                if registry.adapter(protocol.name()).is_ok() {
+                    count_metrics.insert(
+                        protocol.name(),
+                        resources.telemetry.series(protocol.label())?,
+                    );
+                }
+            }
+        }
         Ok(Arc::new(Self {
+            logs,
+            model_catalog,
+            tokenizers,
+            models_label: "/v1/models".into(),
+            models_metrics,
+            count_metrics,
             byok: config
                 .byok
                 .as_ref()
@@ -652,6 +729,25 @@ impl PreparedGateway {
         B: HttpBody<Data = Bytes> + Send + 'static,
         B::Error: Send,
     {
+        let id = REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        let Some(log) = self.logs.begin_request(&req, id) else {
+            return self.handle_inner(req, observer, id).await;
+        };
+        let mut req = req.map(|body| log.request_body(body));
+        req.extensions_mut().insert(log.state());
+        let response = self.handle_inner(req, observer, id).await?;
+        Ok(log.response(response))
+    }
+    async fn handle_inner<B>(
+        self: Arc<Self>,
+        req: Request<B>,
+        observer: Option<Arc<dyn crate::Observer>>,
+        id: u64,
+    ) -> std::result::Result<Response<WireBody>, Infallible>
+    where
+        B: HttpBody<Data = Bytes> + Send + 'static,
+        B::Error: Send,
+    {
         let index = self.route_index.as_ref().map_or_else(
             || {
                 self.routes
@@ -674,8 +770,9 @@ impl PreparedGateway {
                         .is_some()
                 })
         });
+        let is_models = req.uri().path() == "/v1/models";
+        let count_endpoint = crate::protocol::counting::CountEndpoint::parse(req.uri().path());
         let reports = observer.as_ref().is_some_and(|o| o.reports_enabled());
-        let id = REQUEST_ID.fetch_add(1, Ordering::Relaxed);
         let trace = if self.config.observability.trace_context {
             crate::telemetry::TraceContext::from_parent(
                 req.headers()
@@ -689,13 +786,33 @@ impl PreparedGateway {
             if self.config.observability.enabled || reports || self.reporter.is_some() {
                 Some(crate::telemetry::Observation::new(
                     id,
-                    index
-                        .map(|i| self.routes[i].label.clone())
-                        .unwrap_or_else(|| self.unmatched_label.clone()),
+                    if let Some(endpoint) = count_endpoint
+                        .as_ref()
+                        .ok()
+                        .and_then(|value| value.as_ref())
+                    {
+                        Arc::from(endpoint.protocol.label())
+                    } else if is_models {
+                        self.models_label.clone()
+                    } else {
+                        index
+                            .map(|i| self.routes[i].label.clone())
+                            .unwrap_or_else(|| self.unmatched_label.clone())
+                    },
                     trace,
-                    index
-                        .and_then(|i| self.metric_series[i].clone())
-                        .or_else(|| self.unmatched_metrics.clone()),
+                    if let Some(endpoint) = count_endpoint
+                        .as_ref()
+                        .ok()
+                        .and_then(|value| value.as_ref())
+                    {
+                        self.count_metrics.get(endpoint.protocol.name()).cloned()
+                    } else if is_models {
+                        self.models_metrics.clone()
+                    } else {
+                        index
+                            .and_then(|i| self.metric_series[i].clone())
+                            .or_else(|| self.unmatched_metrics.clone())
+                    },
                     self.access_lane,
                     if reports { observer.clone() } else { None },
                     self.config.observability.usage,
@@ -706,6 +823,66 @@ impl PreparedGateway {
         if let Some(o) = &mut observation {
             o.report.byok = index.is_some_and(|i| self.routes[i].byok);
             o.reporter = self.reporter.clone();
+        }
+        if !matches!(count_endpoint.as_ref(), Ok(None)) {
+            let protocol = count_endpoint
+                .as_ref()
+                .ok()
+                .and_then(|v| v.as_ref())
+                .and_then(|v| self.registry.adapter(v.protocol.name()).ok());
+            let result = match count_endpoint {
+                Ok(Some(endpoint)) => self.clone().count_tokens(endpoint, req).await,
+                Err(error) => Err(error),
+                Ok(None) => unreachable!(),
+            };
+            let mut response = match result {
+                Ok(response) => response,
+                Err(error) => {
+                    if let Some(o) = &mut observation {
+                        o.error(&error);
+                    }
+                    error_response(&error, protocol.as_deref())
+                }
+            };
+            if let Some(o) = &mut observation {
+                o.report.status = response.status().as_u16();
+                o.report.phase = if response.status().is_success() {
+                    "completed"
+                } else {
+                    "failed"
+                };
+            }
+            response.headers_mut().insert(
+                "x-request-id",
+                id.to_string().parse().expect("numeric request id"),
+            );
+            return Ok(response);
+        }
+        if is_models {
+            let (parts, body) = req.into_parts();
+            drop(body); // Discovery never polls request bodies.
+            let mut response = match self.list_models(&parts).await {
+                Ok(response) => response,
+                Err(error) => {
+                    if let Some(o) = &mut observation {
+                        o.error(&error);
+                    }
+                    error_response(&error, None)
+                }
+            };
+            if let Some(o) = &mut observation {
+                o.report.status = response.status().as_u16();
+                o.report.phase = if response.status().is_success() {
+                    "completed"
+                } else {
+                    "failed"
+                };
+            }
+            response.headers_mut().insert(
+                "x-request-id",
+                id.to_string().parse().expect("numeric request id"),
+            );
+            return Ok(response);
         }
         let Some(index) = index else {
             if let Some(o) = &mut observation {
@@ -720,6 +897,25 @@ impl PreparedGateway {
                 .expect("static response"));
         };
         let protocol = self.routes[index].client.clone();
+        if protocol.websocket_protocol().is_some()
+            || (self
+                .config
+                .websocket
+                .responses_paths
+                .contains(&self.routes[index].config.path)
+                && req.headers().contains_key(header::UPGRADE))
+        {
+            return Ok(
+                match self
+                    .clone()
+                    .websocket(index, req, observation, observer, id)
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => error_response(&error, Some(protocol.as_ref())),
+                },
+            );
+        }
         let result = self
             .clone()
             .proxy(index, req, observer, &mut observation, id)
@@ -900,6 +1096,10 @@ impl PreparedGateway {
             o.report.credential_id = Some(key);
         }
         let mut slot = Some(Lifecycle {
+            log_state: req
+                .extensions()
+                .get::<Arc<crate::logging::RequestLogState>>()
+                .cloned(),
             byok,
             upstream_complete: false,
             server_tool_run: false,

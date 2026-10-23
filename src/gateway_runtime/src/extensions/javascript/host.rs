@@ -467,11 +467,7 @@ pub(super) fn install(ctx: &Ctx<'_>, limit: usize) -> rquickjs::Result<()> {
             })
         }),
     )?;
-    super::cache::eval(
-        ctx,
-        "restai-internal-host",
-        include_str!("scripts/runtime/host.js"),
-    )
+    Ok(())
 }
 
 fn parse_host<'js>(ctx: Ctx<'js>, input: Js<'js>) -> rquickjs::Result<Js<'js>> {

@@ -1,9 +1,9 @@
 use super::engine::{Definition, EngineSession};
 use super::executor::{CleanupPermit, Executor};
 use crate::{Error, Result};
-use futures_util::future::BoxFuture;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use std::future::Future;
 use std::{
     ops::{Deref, DerefMut},
     sync::Arc,
@@ -30,6 +30,23 @@ impl DerefMut for OwnedSession {
     }
 }
 impl OwnedSession {
+    async fn call_cancellable<
+        T: Serialize + Sync + Send + 'static,
+        R: DeserializeOwned + Send + 'static,
+    >(
+        &mut self,
+        group: &'static str,
+        method: &'static str,
+        input: &T,
+        context: &(impl Serialize + Sync),
+    ) -> Result<R> {
+        let cancel = self.cancel.clone();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::Plugin("JS execution cancelled".into())),
+            result = self.call(group, method, input, context) => result,
+        }
+    }
     async fn close(mut self, timeout: Duration) -> Result<()> {
         if let Some(inner) = self.inner.take() {
             if let Some(cleanup) = self.cleanup.take() {
@@ -118,16 +135,18 @@ impl Session {
         }
         Ok(())
     }
-    async fn dispatch<R: Send + 'static>(
-        &mut self,
-        f: impl FnOnce(OwnedSession) -> BoxFuture<'static, (OwnedSession, Result<R>)> + Send + 'static,
-    ) -> Result<R> {
+    async fn dispatch<R, F, Fut>(&mut self, f: F) -> Result<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(OwnedSession) -> Fut + Send + 'static,
+        Fut: Future<Output = (OwnedSession, Result<R>)> + Send + 'static,
+    {
         let inner = self
             .inner
             .take()
             .ok_or_else(|| Error::Plugin("JS session unavailable".into()))?;
         let guard = self.cancel.clone().drop_guard();
-        if let Some(pool) = &self.pool {
+        let (inner, result) = if let Some(pool) = &self.pool {
             let (tx, rx) = oneshot::channel();
             pool.submit(
                 self.worker,
@@ -136,88 +155,125 @@ impl Session {
                     let _ = tx.send(result);
                 }),
             )?;
-            let (inner, result) = tokio::time::timeout(self.timeout, rx)
+            tokio::time::timeout(self.timeout, rx)
                 .await
                 .map_err(|_| Error::Timeout("JS executor queue/execution"))?
-                .map_err(|_| Error::Plugin("JS executor stopped".into()))?;
-            self.inner = Some(inner);
-            if result.is_ok() {
-                guard.disarm();
-            }
-            result
+                .map_err(|_| Error::Plugin("JS executor stopped".into()))?
         } else {
-            let (inner, result) = f(inner).await;
-            self.inner = Some(inner);
-            if result.is_ok() {
-                guard.disarm();
-            }
-            result
+            f(inner).await
+        };
+        self.inner = Some(inner);
+        if result.is_ok() {
+            guard.disarm();
         }
+        result
     }
     pub(super) async fn exports(
         &mut self,
         config: super::ScriptConfig,
-    ) -> Result<([bool; 4], bool, bool)> {
-        self.dispatch(move |inner| {
-            Box::pin(async move {
-                let result = inner.exports(&config).await;
-                (inner, result)
-            })
+    ) -> Result<([bool; 7], bool, bool)> {
+        self.dispatch(move |inner| async move {
+            let result = inner.exports(&config).await;
+            (inner, result)
         })
         .await
+    }
+    pub(super) async fn call_inline<
+        T: Serialize + Sync + Send + 'static,
+        R: DeserializeOwned + Send + 'static,
+    >(
+        &mut self,
+        group: &'static str,
+        method: &'static str,
+        input: &T,
+        context: &(impl Serialize + Sync),
+    ) -> Result<R> {
+        debug_assert!(self.pool.is_none());
+        let guard = self.cancel.clone().drop_guard();
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| Error::Plugin("JS session unavailable".into()))?;
+        let result = inner.call(group, method, input, context).await;
+        if result.is_ok() {
+            guard.disarm();
+        }
+        result
     }
     pub(super) async fn call_owned<
         T: Serialize + Sync + Send + 'static,
         R: DeserializeOwned + Send + 'static,
     >(
         &mut self,
-        group: &str,
-        method: &str,
+        group: &'static str,
+        method: &'static str,
         input: T,
-        context: Value,
+        context: impl Serialize + Sync + Send + 'static,
     ) -> Result<(R, T)> {
-        let (group, method) = (group.to_owned(), method.to_owned());
-        self.dispatch(move |mut inner|Box::pin(async move {
-            let cancel=inner.cancel.clone();let mut state=Value::Null;
-            let result=tokio::select!{biased;_=cancel.cancelled()=>Err(Error::Plugin("JS execution cancelled".into())),result=inner.call(&group,&method,&input,&mut state,&context)=>result};
-            (inner,result.map(|result|(result,input)))
-        })).await
+        if self.pool.is_none() {
+            let result = self.call_inline(group, method, &input, &context).await?;
+            return Ok((result, input));
+        }
+        self.dispatch(move |mut inner| async move {
+            let result = inner
+                .call_cancellable(group, method, &input, &context)
+                .await;
+            (inner, result.map(|result| (result, input)))
+        })
+        .await
+    }
+    // New DOM transfer/canonicalization/copy work stays on the JS worker.
+    // For ordinary replacement outputs preserve the existing call_owned
+    // behavior: return the pure-Rust original for caller-side disposal. Do not
+    // accidentally charge that pre-existing cleanup to the four JS workers.
+    // The benchmark still includes disposal before the next hook invocation.
+    pub(super) async fn call_json_owned(
+        &mut self,
+        method: &'static str,
+        input: super::shared::Input,
+        context: impl Serialize + Sync + Send + 'static,
+    ) -> Result<(Value, Option<super::shared::Input>)> {
+        if self.pool.is_none() {
+            let output: super::shared::Output =
+                self.call_inline("hooks", method, &input, &context).await?;
+            return Ok(match output {
+                super::shared::Output::Decoded(Some(value)) => (value, Some(input)),
+                output => (output.resolve(input), None),
+            });
+        }
+        self.dispatch(move |mut inner| async move {
+            let result = inner
+                .call_cancellable::<_, super::shared::Output>("hooks", method, &input, &context)
+                .await;
+            let result = result.map(|output| match output {
+                super::shared::Output::Decoded(Some(value)) => (value, Some(input)),
+                output => (output.resolve(input), None),
+            });
+            (inner, result)
+        })
+        .await
     }
     pub(super) async fn call<
         T: Serialize + Sync + Clone + Send + 'static,
         R: DeserializeOwned + Send + 'static,
     >(
         &mut self,
-        group: &str,
-        method: &str,
+        group: &'static str,
+        method: &'static str,
         input: &T,
-        _state: &mut Value,
         context: &Value,
     ) -> Result<R> {
         if self.pool.is_none() {
-            let guard = self.cancel.clone().drop_guard();
-            let inner = self
-                .inner
-                .as_mut()
-                .ok_or_else(|| Error::Plugin("JS session unavailable".into()))?;
-            let result = inner.call(group, method, input, _state, context).await;
-            if result.is_ok() {
-                guard.disarm();
-            }
-            return result;
+            return self.call_inline(group, method, input, context).await;
         }
-        let (group, method, input, context) = (
-            group.to_owned(),
-            method.to_owned(),
-            input.clone(),
-            context.clone(),
-        );
-        self.dispatch(move |mut inner|Box::pin(async move {
-            let cancel=inner.cancel.clone();
-            let mut state=Value::Null;
-            let result=tokio::select! {biased;_=cancel.cancelled()=>Err(Error::Plugin("JS execution cancelled".into())),r=inner.call(&group,&method,&input,&mut state,&context)=>r};
-            (inner,result)
-        })).await
+        let (input, context) = (input.clone(), context.clone());
+        self.dispatch(move |mut inner| async move {
+            let result = inner
+                .call_cancellable(group, method, &input, &context)
+                .await;
+            (inner, result)
+        })
+        .await
     }
 }
 impl Drop for Session {

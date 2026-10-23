@@ -261,13 +261,18 @@ def package_source(root, output, version):
     name = asset_name("restai-sdk", version, "source")
     prefix = name.removesuffix(".tar.gz")
     # Tracked files only: never include .env, local accounting state, target or untracked secrets.
-    tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE", "README.md", "restai.toml", ".gitattributes", ".github", "src", "scripts", "docs"], cwd=root).decode().split("\0")
+    tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE", "README.md", "restai.toml", ".gitattributes", ".github", "src", "scripts", "docs", "vendor"], cwd=root).decode().split("\0")
     files = {}
     for relative in filter(None, tracked):
         if relative.startswith("docs/benchmarks/") or relative.endswith(".orig"):
             continue
         files[f"{prefix}/{relative}"] = root / relative
-    for required in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".gitattributes", "src/embed/Cargo.toml", "src/gateway_runtime/Cargo.toml", "src/kernel/Cargo.toml"):
+    for required in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".gitattributes", "src/embed/Cargo.toml", "src/gateway_runtime/Cargo.toml", "src/kernel/Cargo.toml",
+                     "vendor/README.md", "vendor/rquickjs-provenance.json",
+                     "vendor/rquickjs-core/Cargo.toml", "vendor/rquickjs-core/LICENSE",
+                     "vendor/rquickjs-sys/Cargo.toml", "vendor/rquickjs-sys/LICENSE",
+                     "vendor/rquickjs-sys/build.rs", "vendor/rquickjs-sys/quickjs/quickjs.c",
+                     "vendor/rquickjs-sys/quickjs/LICENSE"):
         if f"{prefix}/{required}" not in files:
             raise ValueError(f"source SDK missing {required}")
     files[f"{prefix}/build-info.json"] = build_info(root, version, "source", "restai-sdk")
@@ -344,7 +349,8 @@ def unpack(path, destination):
 def smoke_source(root, output, version):
     with tempfile.TemporaryDirectory(prefix="restai-source-smoke-") as directory:
         source = unpack(output / asset_name("restai-sdk", version, "source"), Path(directory) / "sdk")
-        env = dict(os.environ, CARGO_TARGET_DIR=str(root / "target"))
+        # Never let another checkout's fresh fingerprints stand in for these bytes.
+        env = dict(os.environ, CARGO_TARGET_DIR=str(Path(directory) / "target"))
         subprocess.run(["cargo", "check", "--locked", "--workspace", "--all-features"], cwd=source, env=env, check=True)
     print("PASS: extracted source SDK builds the complete workspace")
 

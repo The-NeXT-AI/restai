@@ -126,3 +126,17 @@ S3 音视频链路通过 `GatewayConfig.media_storage` 与同一 `SecretProvider
 ## 请求级 BYOK
 
 `GatewayConfig.byok: Option<Arc<ByokConfig>>` 与 CLI 共用请求引擎。将入口路径加入 `ByokConfig.routes`，配置凭据来源 `header` 与 `prices: Vec<ByokPrice>`，并启用 observability 的 enabled/usage；通过 `Observer::on_report` 或 `ReportQueue` 接收包含 `byok`、缓存 Token、`estimated_cost`、`cost_currency` 的请求报告。Key 只用于当前请求，不通过 SecretProvider 托管或跨请求缓存。独立网关认证时改用 `x-restai-upstream-key`，不要复用 Authorization。价格缺失或用量不完整时金额为空；记录为 best-effort，不是供应商结算账本。完整配置、安全边界与示例见 [BYOK](../../docs/byok.md)。
+
+## Provider / 多模型 TOML 与模型发现
+
+`GatewayConfig::from_toml(text)?` 可解析与 CLI 相同的 `[[providers]]` + `routes.models` 简写，并展开成既有模型路由；无需修改 Rust `Route` 字段。配置与限制见 [Provider / 模型配置](../../docs/providers-models.md)。
+
+`GET /v1/models` 由共享请求引擎实现，也可经 Tower / Axum 挂载使用。它继承 API Key / access / Portal 认证与模型权限；`HostManaged` 模式必须由宿主认证中间件保护。模型列表不是 health 或管理控制面，不会调用模型或预留推理费用。
+
+## Count Tokens / 本地 Tokenizer
+
+各协议 count tokens 入口同样由共享引擎处理；无需额外 HTTP 挂载规则。`local-tokenizers` Cargo feature 启用 Hugging Face `tokenizer.json` 与 chat template，配置位于 `GatewayConfig.token_counting`；文件必须为绝对路径，或使用 builder 的绝对 `base_dir`。本地 CPU 任务复用实例容量、取消跟踪与热重载快照，不加入 WASM/kernel 依赖。详见 [Token 计数](../../docs/token-counting.md)。
+
+## 原生 WebSocket
+
+`GatewayConfig.websocket` 与 CLI 共用策略和账本；安装内置 Registry 后可挂载原生 Responses/Realtime/Gemini Live。宿主必须保留 HTTP Upgrade 扩展，裸 Hyper 使用 `.with_upgrades()`；升级后的连接会继续固定实例和旧快照，不能用空 101 响应体的完成代替会话完成。范围、计费和示例见 [WebSocket](../../docs/websocket.md)。

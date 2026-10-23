@@ -2,7 +2,7 @@
 
 使用 Rust 实现的 **SSE-native AI Gateway**。借鉴 NGINX 的 worker/event loop、显式状态机、请求生命周期和 buffer chain/filter chain，内置 OpenAI Chat Completions / Responses、Anthropic Messages、Gemini GenerateContent 的常用协议转换，并提供图片、音频、视频等非聊天端点适配。
 
-这是可运行、可测试的初版，不是 NGINX 完整替代品，也不宣称已达到其性能或生产成熟度。实现不包含 `unsafe` 代码。
+这是可运行、可测试的初版，不是 NGINX 完整替代品，也不宣称已达到其性能或生产成熟度。业务 Rust 实现保持 `#![forbid(unsafe_code)]`；可选 JS 引擎的 vendored C/FFI 补丁含底层 unsafe，见 `vendor/README.md`。
 
 ## 共享内核与三个入口
 
@@ -18,11 +18,17 @@
 
 新增独立 `gemini-interactions` 适配器（由 `protocol-gemini` 启用），支持模型/Agent 原生 JSON/SSE、无状态文本/函数工具双向转换，以及 get/delete/cancel 资源路由。它使用 `/interactions`、JSON model/agent 和 `step.*` SSE，不复用 GenerateContent 格式。状态归属、严格财务计量、媒体/思考等转换及流恢复保持明确边界。详见 [Interactions 支持范围](docs/gemini-interactions.md)，离线配置示例为 `src/core/examples/gemini-interactions.toml`。
 
+## 原生 WebSocket 与实时模型
+
+已新增 `openai-responses-ws` / `openai-realtime` / `gemini-live` 原生 WS/WSS 会话；可显式让原生 Responses 同一路径兼容 HTTP JSON/SSE 和 WebSocket。支持 OpenAI Realtime ↔ Gemini Live 的手动回合文本/音频/普通函数转换，三种 WS 协议均可挂载 Rust / JavaScript WS filters。CLI 与 Embed 共用执行和本机余额冻结/模态精确定价/持久账本；实时转换在 Rust 内核完成，不用 SSE 伪装双向语音。付费模式具有明确回合、usage 证据和额外费用限制，尚不是所有 Live/VAD/工具/Portal 功能的完整实现。见 [接入与计费边界](docs/websocket.md)、[官方协议来源](docs/websocket-protocol-sources.json) 及 [原生离线配置](src/core/examples/websocket.toml) / [跨协议+插件示例](src/core/examples/websocket-cross.toml)。
+
 ## Responses 与多模态端点
 
 已加入 typed 图片/音频/视频/文档内容、Responses JSON/SSE，以及图片生成/编辑、语音/转写/翻译、视频异步资源、embeddings/rerank 的原生端点；部分图片/语音/嵌入场景支持显式跨协议转换。**不是 LiteLLM 全供应商或所有 Responses 特性的跨协议对等实现**；状态归属、媒体单位计费和无等价字段采用失败关闭。
 
 能力矩阵、安全边界和限制见 [多模态与 Responses](docs/multimodal.md)，本地示例见 `src/core/examples/multimodal.toml`。
+
+本机 `access.accounting` 已支持 OpenAI / Veo 视频按秒定价、共享余额冻结、持久任务归属、幂等创建/结算和证据核销；Portal 中心媒体结算仍未接通。详见 [视频计费](docs/video-billing.md)，离线配置见 `src/core/examples/video-billing.toml`。
 
 音频可通过 S3 预签名 PUT 直传；视频内容可有界分片写入私有 S3 并返回预签名 GET。支持自定义兼容 endpoint / region / 寻址 / 临时凭据，默认不启用。详见 [S3 媒体接入](docs/s3-media.md)。
 
@@ -44,11 +50,11 @@ python3 -B scripts/test_protocol_conformance.py --full --wasm
 ├── Cargo.toml          # Cargo workspace 与共享构建配置
 ├── Cargo.lock          # workspace 共用的依赖锁文件
 ├── src/
-│   └── core/
-│       ├── Cargo.toml  # restai crate 配置
-│       ├── src/        # 按网关、运行时、编解码、扩展组织的源码
-│       ├── tests/      # Rust 集成测试
-│       └── examples/   # Rust/JavaScript 示例与示例配置
+│   ├── kernel/         # 可移植协议、JSON/SSE、计费和客户端状态机
+│   ├── gateway_runtime/ # CLI 与 Embed 共用的原生请求执行和插件宿主
+│   ├── core/           # 独立 CLI、监听器和兼容 SDK 门面
+│   ├── embed/          # 网关嵌入式入口
+│   └── client_embed/   # 客户端 Rust/WASM 及 ffi/ C ABI 入口
 ├── docs/               # 设计、开发与验证文档
 ├── scripts/            # 仓库级验证脚本
 └── restai.toml         # 默认运行配置
@@ -56,7 +62,7 @@ python3 -B scripts/test_protocol_conformance.py --full --wasm
 
 `src/core` 是默认 workspace 成员，crate 与二进制名称仍为 `restai`。下文命令均在仓库根目录执行；构建产物统一位于根目录的 `target/`，也可通过 `cargo ... --manifest-path src/core/Cargo.toml` 显式选择核心 crate。
 
-核心源码分为 `gateway/`（HTTP 请求与生命周期）、`runtime/`（worker 与平台控制）、`codec/`（缓冲、JSON、SSE 与协议编解码）、`extensions/`（插件、计费与 JavaScript）。`lib.rs` 保留原有 SDK 模块路径；详细目录和边界见 [源码组织](docs/architecture.md#源码组织)。
+请求执行、治理与插件实现归属 `src/gateway_runtime`；协议、缓冲、JSON/SSE 与计费逻辑归属 `src/kernel`。`src/core` 只保留 CLI、监听器/worker 与兼容 SDK 门面，`lib.rs` 继续导出原有 SDK 模块路径，不维护重复实现。详细目录与职责边界见 [源码布局](docs/source-layout.md)。
 
 ## 协议模块：按需编译、独立注册
 
@@ -141,7 +147,7 @@ export ANTHROPIC_API_KEY='你的密钥'
 cargo run --locked --release
 ```
 
-- `restai.toml`：OpenAI 客户端 → Anthropic；同时提供原生 `/v1/messages` 直通。
+- `restai.toml`：OpenAI 客户端 → Anthropic，同时提供原生 `/v1/messages` 入口；两者使用公开模型名 `anthropic/claude-sonnet-4-5`。
 - `src/core/examples/openai.toml`：Anthropic 客户端 → OpenAI。
 - `src/core/examples/gemini.toml`：OpenAI 客户端 → Gemini；自动切换 `:generateContent` / `:streamGenerateContent?alt=sse`。Gemini 模型由 URL 决定，不设置 `upstream_model`。
 - `--check`：验证语法、协议、路由和资源配置，不要求密钥环境变量存在；实际启动会校验。
@@ -149,6 +155,37 @@ cargo run --locked --release
 - 只有确实由可信反向代理完成认证、且后端端口不对不可信网络开放时，才显式设置 `allow_unauthenticated = true`。该开关默认 `false`，不会禁用已经配置的网关认证；它仅属于独立监听器配置，不加入 embed 的 `GatewayConfig`。宿主传入自有 listener 时同样检查实际绑定地址。
 
 `upstream_url` 必须是完整固定 API endpoint。默认上游密钥从环境读取，不转发客户端的 Authorization、Cookie 或任意请求头；显式启用 [BYOK](docs/byok.md) 的路由仅提取指定凭据，按目标上游协议重新构造认证头；禁用重定向和环境代理。上游错误保留 4xx/5xx 和 Retry-After，但转换为脱敏错误体，不盲目重试计费请求。
+
+## 简化配置：多 Provider、多模型与模型列表
+
+Provider 只定义一次上游地址、协议和 Key，入口通过 `models` 引用：
+
+```toml
+[[providers]]
+name = "provider"
+upstream_protocol = "anthropic"
+upstream_url = "https://api.anthropic.com/v1/messages"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+models = ["provider/modela", "provider/modelb"]
+```
+
+客户端发送 `model = "provider/modela"`，网关选中该 Provider，并向上游发送实际模型 `modela`。模型名仅为占位示例；多个 Provider 可以同时出现在同一入口的列表中。Gemini 使用 URL 路径中的 `{model}` 占位符。旧固定上游和 `routing` 高级配置保持兼容。
+
+`GET /v1/models` 返回去重、排序后的公开模型列表，复用网关认证并按路由/模型权限过滤，不请求供应商模型目录或消耗推理额度。CLI 与 embed 共用，支持配置重载；无固定模型的旧透传入口不会自动生成模型目录。
+
+完整说明、限制和嵌入式接入见 [Provider / 模型配置](docs/providers-models.md)，多 Provider 示例见 [providers.toml](src/core/examples/providers.toml)。
+
+## Count Tokens 与开源模型 Tokenizer
+
+已支持 Anthropic `/v1/messages/count_tokens`、Gemini `:countTokens`、OpenAI Responses `/v1/responses/input_tokens`，并提供 Chat Completions / Interactions 的网关计数扩展入口。复用模型路由和访问权限，不通过执行生成来模拟计数。
+
+开源模型可通过 `[[token_counting.tokenizers]]` 绑定本地 Hugging Face `tokenizer.json` 和实际 chat template，支持 BPE / WordPiece / Unigram 等分词器。CLI 默认启用，Embed 使用 `local-tokenizers` feature；缺少模板或遇到不支持的输入时明确拒绝，不以字符比例冒充准确计数。
+
+接入、精度边界、BYOK、资源限制和重载见 [Token 计数](docs/token-counting.md)；可离线运行的合成 tokenizer 示例见 [count-tokens.toml](src/core/examples/count-tokens.toml)。
 
 ## 默认配置与显式重载
 
@@ -223,6 +260,10 @@ cargo build --locked --release
 
 请求仍先完整校验后再发送上游；普通 JSON 转换/response hook 仍需完整响应。没有为降低延迟而提前转发未经校验的计费请求，也没有承诺全路径零拷贝或总 RSS 硬隔离。
 
+## Access / Error 日志
+
+新增独立的 `[logging.access]` 与 `[logging.error]`：支持 JSONL/文本、大小/时间轮换、历史保留，以及文件、stdout/stderr、syslog UDP 多目标输出。共享有界后台写入线程，不让磁盘或 collector 拖住网络 worker；默认关闭且不依赖 `[observability]`。配置与平台接入方式见 [日志文档](docs/logging.md)。
+
 ## 模型路由、观测与统一计量
 
 新增编译式 model/deployment 路由、供应商账户共享并发/RPM/TPM、熔断/半开与发送前 fallback；固定维度指标、W3C trace、独立鉴权 metrics、readiness、有界异步报告；三协议文本/函数工具可信计量及无预付费独立 TPM。默认固定上游与关闭观测的路径保留。
@@ -269,7 +310,7 @@ cargo build --locked --release
 
 配置与 SDK、网络权限及计费边界见 [docs/javascript.md](docs/javascript.md)。新增 [Rust 宿主 JSON/协议 API](docs/javascript-host.md)：局部 SIMD 提取/原文替换、三协议 JSON/SSE 编解码、流式 state.append；私有协议示例为 `src/core/examples/host_protocol.toml`。
 
-JS 默认在有界专用 executor 执行，支持显式 inline 低延迟模式；可信进程内 bytecode cache、标准库惰性加载、VM-local 增量计量 state、直接对象桥接、批量 SSE 和计费订阅已实现。每会话仍有独立 runtime/context；没有可变 VM 池或无条件零开销承诺；脚本修改需显式执行配置重载。性能取舍见 [docs/performance.md](docs/performance.md)。
+JS 默认在有界专用 executor 执行，支持显式 inline 低延迟模式；可信进程内 bytecode cache、标准库惰性加载、VM-local 增量计量 state、QuickJS 原生惰性输入属性、直接对象桥接、批量 SSE 和计费订阅已实现。每会话仍有独立 runtime/context；没有可变 VM 池或无条件零开销承诺；脚本修改需显式执行配置重载。性能取舍见 [docs/performance.md](docs/performance.md)。
 
 ## 验证与基准
 
@@ -310,3 +351,5 @@ cargo run --locked --release --example json_allocations
 
 
 SSE 输出合批专项复测（2026-10-17）：[优化前后 / agentgateway 受控对照](docs/sse-batch-benchmark.md)，仅合并已就绪事件，不等待未来 token；包含吞吐、CPU、TTFT 取舍及完整原始样本。
+
+QuickJS 原生惰性属性的实现、前后/moejs 对比及退化/负载限制见 [引擎优化实测](docs/javascript-quickjs-native-optimization.md)；本轮未达到 moejs 性能。

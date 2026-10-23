@@ -1,0 +1,30 @@
+{
+  "rquickjs-core": {
+    "version": "0.12.2",
+    "crate_sha256": "16e4f499ac5b943d97ee6dbc44f23c2c10426f420f7d2f1793d6318911b6608c",
+    "vcs_commit": "635f9322ccc875e3f9851e7f75ec538cf3274fd5",
+    "modified_or_added": [
+      "Cargo.toml",
+      "LICENSE",
+      "src/value/array.rs",
+      "src/value/atom.rs",
+      "src/value/module.rs",
+      "src/value/object.rs",
+      "src/value/object/property.rs",
+      "src/value/string.rs"
+    ]
+  },
+  "rquickjs-sys": {
+    "version": "0.12.2",
+    "crate_sha256": "a13ac243b86a74120814ef7e9e30ad5a2c1199b7b9963b1cf7c84e4cdc1cad99",
+    "vcs_commit": "635f9322ccc875e3f9851e7f75ec538cf3274fd5",
+    "modified_or_added": [
+      "LICENSE",
+      "build.rs",
+      "quickjs/quickjs.c",
+      "quickjs/quickjs.h",
+      "src/lib.rs",
+      "tests/host-lazy.c"
+    ]
+  }
+}

@@ -55,9 +55,9 @@ class SemanticsTests(unittest.TestCase):
 class MethodologyTests(unittest.TestCase):
     def test_configs_are_loopback_and_no_caching(self):
         case = bench.CASES[0]
-        for kind in ('restai', 'restai_before', 'agentgateway', 'helicone', 'tensorzero'):
+        for kind in ('restai', 'restai_before', 'agentgateway', 'helicone', 'tensorzero', 'respan'):
             text = bench.gateway_config(kind, case, 'http://127.0.0.1:12345', 12346, 2)
-            config = tomllib.loads(text) if kind in ('restai', 'restai_before', 'tensorzero') else json.loads(text)
+            config = tomllib.loads(text) if kind in ('restai', 'restai_before', 'tensorzero', 'respan') else json.loads(text)
             self.assertIn('127.0.0.1', text)
             self.assertNotIn('https://', text)
             self.assertTrue(config)
@@ -67,7 +67,7 @@ class MethodologyTests(unittest.TestCase):
 
     def test_conversion_upstream_is_anthropic(self):
         case = bench.CASES[1]
-        for kind in ('restai', 'restai_before', 'agentgateway', 'helicone', 'tensorzero'):
+        for kind in ('restai', 'restai_before', 'agentgateway', 'helicone', 'tensorzero', 'respan'):
             text = bench.gateway_config(kind, case, 'http://127.0.0.1:12345', 12346, 2)
             self.assertIn('anthropic', text)
 
@@ -136,6 +136,23 @@ class MethodologyTests(unittest.TestCase):
             self.assertNotIn('report_file', config['observability'])
         configs[0]['observability']['usage'] = True
         self.assertEqual(configs[0], configs[1])
+
+    def test_respan_base_urls_and_optional_services(self):
+        for case in (bench.CASES[0], bench.CASES[1]):
+            config = tomllib.loads(bench.gateway_config('respan', case, 'http://127.0.0.1:12345', 12346, 2))
+            provider = config['providers']['mock']
+            self.assertEqual(provider['formats'], ['anthropic-messages' if case.convert else 'openai-chat'])
+            expected = f'http://127.0.0.1:12345/{case.group}/{case.protocol}' + ('' if case.convert else '/v1')
+            self.assertEqual(provider['base_url'], expected)
+            self.assertEqual(provider['key'], 'mock-only')
+            self.assertFalse(config['ui'])
+            self.assertFalse(config['network']['proxy'])
+            self.assertFalse(config['plugins']['routing']['listings'])
+            self.assertFalse(config['plugins']['responses']['enabled'])
+            self.assertEqual(config['log'], 'off')
+            self.assertNotIn('respan', config['plugins'])
+            self.assertEqual(bench.target('respan', case, '', 12346),
+                             ('http://127.0.0.1:12346/v1/chat/completions', 'mock-model'))
 
     def test_target_model_and_endpoint(self):
         case = bench.CASES[1]

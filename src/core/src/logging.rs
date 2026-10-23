@@ -16,14 +16,14 @@ enum Message {
     Flush(SyncSender<()>),
 }
 #[derive(Clone)]
-pub(super) struct NonBlocking {
+pub struct NonBlocking {
     tx: SyncSender<Message>,
     dropped: Arc<AtomicU64>,
 }
-pub(super) struct Guard {
+pub struct Guard {
     tx: SyncSender<Message>,
 }
-pub(super) fn stdout() -> io::Result<(NonBlocking, Guard)> {
+pub fn stdout() -> io::Result<(NonBlocking, Guard)> {
     // An independent owned descriptor avoids holding std's global stdout lock
     // while blocked in write(), including during Rust's process-exit flush.
     #[cfg(unix)]
@@ -125,6 +125,102 @@ impl Drop for Guard {
         }
     }
 }
+pub use restai_gateway_runtime::logging::{
+    AccessFormat, AccessLogConfig, ErrorFormat, ErrorLogConfig, LogLevel, LogOutput, LogSinkStatus,
+    LogTarget, LoggingConfig, Logs, RequestLog,
+};
+use std::sync::OnceLock;
+static ERROR_LOGS: OnceLock<arc_swap::ArcSwapOption<Logs>> = OnceLock::new();
+pub(crate) fn set_error_logs(logs: Arc<Logs>) {
+    ERROR_LOGS
+        .get_or_init(arc_swap::ArcSwapOption::empty)
+        .store(Some(logs));
+}
+/// The standalone executable installs this layer; embedded hosts retain their
+/// own subscriber. RUST_LOG controls console output, not configured error logs.
+pub struct ErrorLogLayer;
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorLogLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let Some(logs) = ERROR_LOGS.get().and_then(|logs| logs.load_full()) else {
+            return;
+        };
+        let level = match *event.metadata().level() {
+            tracing::Level::ERROR => LogLevel::Error,
+            tracing::Level::WARN => LogLevel::Warn,
+            tracing::Level::INFO => LogLevel::Info,
+            tracing::Level::DEBUG | tracing::Level::TRACE => LogLevel::Debug,
+        };
+        if !logs.error_enabled(level) {
+            return;
+        }
+        #[derive(Default)]
+        struct Fields {
+            message: String,
+            request_id: Option<u64>,
+        }
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    // Bound formatting before allocation, including custom Debug implementations.
+                    struct Limited<'a>(&'a mut String);
+                    impl std::fmt::Write for Limited<'_> {
+                        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                            let mut end = s.len().min(2048usize.saturating_sub(self.0.len()));
+                            while !s.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            self.0.push_str(&s[..end]);
+                            if end < s.len() {
+                                Err(std::fmt::Error)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                    }
+                    let _ =
+                        std::fmt::write(&mut Limited(&mut self.message), format_args!("{value:?}"));
+                }
+            }
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "request_id" {
+                    self.request_id = Some(value);
+                }
+            }
+        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        logs.error(
+            level,
+            event.metadata().target(),
+            &fields.message,
+            fields.request_id,
+            None,
+        );
+    }
+}
+
+pub async fn flush_error_logs() {
+    if let Some(logs) = ERROR_LOGS.get().and_then(|logs| logs.load_full()) {
+        let _ = logs.flush(Duration::from_millis(100)).await;
+    }
+}
+
+pub fn error_event_enabled(metadata: &tracing::Metadata<'_>) -> bool {
+    if !metadata.target().starts_with("restai") {
+        return false;
+    }
+    let level = match *metadata.level() {
+        tracing::Level::ERROR => LogLevel::Error,
+        tracing::Level::WARN => LogLevel::Warn,
+        tracing::Level::INFO => LogLevel::Info,
+        tracing::Level::DEBUG | tracing::Level::TRACE => LogLevel::Debug,
+    };
+    ERROR_LOGS
+        .get()
+        .and_then(|logs| logs.load_full())
+        .is_some_and(|logs| logs.error_enabled(level))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

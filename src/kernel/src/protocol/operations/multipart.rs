@@ -4,6 +4,7 @@ use bytes::Bytes;
 use std::ops::Range;
 pub struct Part<'a> {
     pub name: &'a str,
+    pub filename: Option<&'a str>,
     pub data: Range<usize>,
 }
 fn invalid() -> Error {
@@ -71,6 +72,7 @@ pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<Part<'a>>> {
         }
         let headers = std::str::from_utf8(&body[pos..end]).map_err(|_| invalid())?;
         let mut name = None;
+        let mut filename = None;
         for line in headers.split("\r\n") {
             let (key, value) = line.split_once(':').ok_or_else(invalid)?;
             if key.eq_ignore_ascii_case("content-disposition") {
@@ -83,6 +85,20 @@ pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<Part<'a>>> {
                 }
                 for item in items {
                     let (k, v) = item.trim().split_once('=').ok_or_else(invalid)?;
+                    if k == "filename" {
+                        let v = v
+                            .strip_prefix('"')
+                            .and_then(|v| v.strip_suffix('"'))
+                            .ok_or_else(invalid)?;
+                        if filename.is_some()
+                            || v.is_empty()
+                            || v.len() > 256
+                            || v.contains(['"', '\\', '\r', '\n'])
+                        {
+                            return Err(invalid());
+                        }
+                        filename = Some(v);
+                    }
                     if k == "name" {
                         let v = v
                             .strip_prefix('"')
@@ -115,6 +131,7 @@ pub fn parse<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<Part<'a>>> {
         };
         parts.push(Part {
             name,
+            filename,
             data: start..next,
         });
         pos = next + delimiter.len();

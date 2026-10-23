@@ -14,6 +14,8 @@
 
 ## 2. 模型路由
 
+常用的多 Provider / 多模型配置优先使用 `[[providers]]` + `routes.models` 简写，并通过 `GET /v1/models` 发现已配置模型，见 [Provider / 模型配置](providers-models.md)。以下是保留兼容的高级配置，适用于主备、加权、共享配额和独立计价身份。
+
 完整离线示例：`src/core/examples/gateway.toml`。
 
 ```toml

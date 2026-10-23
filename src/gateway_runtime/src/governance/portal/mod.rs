@@ -337,12 +337,28 @@ impl Portal {
             settled: self.shared.settled.load(Relaxed),
             unknown: self.shared.unknown.load(Relaxed),
             boot: hex_boot(&self.shared.boot),
+            video_tasks: 0,
+            video_unsettled: 0,
+            video_settled: 0,
         }
     }
     pub(crate) async fn authenticate(
         self: &Arc<Self>,
         headers: &http::HeaderMap,
         path: &str,
+    ) -> Result<Ticket> {
+        self.authenticate_binding(headers, Some(path)).await
+    }
+    pub(crate) async fn authenticate_catalog(
+        self: &Arc<Self>,
+        headers: &http::HeaderMap,
+    ) -> Result<Ticket> {
+        self.authenticate_binding(headers, None).await
+    }
+    async fn authenticate_binding(
+        self: &Arc<Self>,
+        headers: &http::HeaderMap,
+        path: Option<&str>,
     ) -> Result<Ticket> {
         if !self.shared.healthy.load(Acquire) || self.shared.stop.load(Acquire) {
             return Err(unavailable());
@@ -493,7 +509,7 @@ impl Portal {
                 b
             }
         };
-        if !binding.routes.iter().any(|r| r == path) {
+        if path.is_some_and(|path| !binding.routes.iter().any(|r| r == path)) {
             return Err(denied());
         }
         Ok(Ticket {
@@ -741,6 +757,9 @@ impl Ticket {
             self.binding.tenant_id.parse().unwrap_or(0),
             self.binding.key_id.parse().unwrap_or(0),
         )
+    }
+    pub(crate) fn allows_route(&self, path: &str) -> bool {
+        self.binding.routes.iter().any(|r| r == path)
     }
     pub(crate) fn allows_model(&self, model: &str) -> bool {
         self.binding.models.iter().any(|m| m.model == model)

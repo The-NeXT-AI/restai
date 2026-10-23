@@ -103,3 +103,7 @@ durable_request = true
 Portal 已提供 PG 默认优化路径及 ClickHouse、Kafka、Redis、S3 兼容对象存储插件，具体配置/边界见同级 `restai-portal/docs/billing-storage.md`；本文件开头旧验证记录不包含本次存储验证。
 
 新网关在 grant 请求声明 `event_id_format = "grant-v1"`，请求关联头和 WAL 终态/回退意图的事件 ID 都绑定 `boot:grantUUID:sequence`。Portal 校验真实授权 ID，避免关闭授权、回收活动幂等回执后把旧请求重新提交到另一授权。先升级 Portal，后升级网关，再启用 compact。旧 WAL 仍按保存的原始 delivery 重放，不转换事件 ID、不删除未确认数据。PG/外部存储的选择不改变网关 kernel 计价、资金守恒和 durable_request 语义。
+
+## 视频计费边界（2026-10-21）
+
+[视频生成本机计费](video-billing.md) 通过 `access.accounting.video_models` 使用本机唯一账户账本。它不是 Portal 的 Token grant/settle 扩展，当前 Portal 仍不接受视频秒数/档位或跨请求任务结算。不得把本机视频 journal 交给旧 Token ingestion，也不要同时开本机和 Portal 钱包造成重复授信；需要在同级 Portal 仓库配套实现中心媒体价目表、任务归属和账务协议后才能宣称端到端上线。

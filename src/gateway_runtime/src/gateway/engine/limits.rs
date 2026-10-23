@@ -12,8 +12,10 @@ use tokio::sync::Semaphore;
 pub struct Resources {
     pub(crate) next_access_lane: AtomicUsize,
     pub(crate) routing: crate::routing::StateBank,
+    pub(crate) tokenizers: crate::token_counting::StateBank,
     pub(crate) server_tools: crate::server_tools::limits::StateBank,
     pub(crate) telemetry: crate::telemetry::Metrics,
+    pub(crate) logging: crate::logging::StateBank,
     pub(crate) portal: Mutex<Option<Arc<crate::portal::Portal>>>,
     pub(crate) access: Mutex<Option<Arc<crate::access::SharedState>>>,
     pub(crate) inflight: Arc<Semaphore>,
@@ -27,6 +29,19 @@ pub struct Resources {
     upstreams: Mutex<HashMap<String, Weak<Scope>>>,
 }
 impl Resources {
+    /// Upgraded sockets outlive the HTTP connection future. Give their owned
+    /// request activities time to settle/drop before a standalone worker exits.
+    pub async fn drain_request_tasks(&self) {
+        loop {
+            let changed = self.tasks.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.tasks.status().requests == 0 {
+                return;
+            }
+            changed.await;
+        }
+    }
     pub fn stop_accounting(&self) {
         if let Ok(portal) = self.portal.lock()
             && let Some(portal) = portal.as_ref()
@@ -55,8 +70,10 @@ impl Resources {
         Arc::new(Self {
             next_access_lane: AtomicUsize::new(0),
             routing: Default::default(),
+            tokenizers: Default::default(),
             server_tools: Default::default(),
             telemetry: Default::default(),
+            logging: Default::default(),
             portal: Mutex::new(None),
             access: Mutex::new(None),
             inflight: Arc::new(Semaphore::new(c.max_inflight)),

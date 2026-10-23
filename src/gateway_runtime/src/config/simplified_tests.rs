@@ -1,0 +1,222 @@
+use crate::{config::Config, plugin::Registry};
+
+const SIMPLE: &str = r#"
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+models = ["provider/modela", "provider/org/modelb"]
+
+[[providers]]
+name = "provider"
+upstream_protocol = "openai"
+upstream_url = "https://provider.example/v1/chat/completions"
+api_key_env = "PROVIDER_KEY"
+"#;
+
+fn parse(text: &str) -> Config {
+    toml::from_str(text).unwrap()
+}
+
+#[test]
+fn shorthand_expands_to_existing_routing_and_preserves_nested_model_names() {
+    let c = parse(SIMPLE);
+    c.validate(&Registry::builtins()).unwrap();
+    assert_eq!(c.routes.len(), 1);
+    assert_eq!(c.routes[0].api_key_env.as_deref(), Some("PROVIDER_KEY"));
+    assert_eq!(c.routing.deployments.len(), 2);
+    assert_eq!(
+        c.routing.deployments[1].model.as_deref(),
+        Some("org/modelb")
+    );
+    assert_eq!(c.routing.models[1].model, "provider/org/modelb");
+    assert_eq!(
+        c.routing.deployments[1].metering_model.as_deref(),
+        Some("provider/org/modelb")
+    );
+    let sdk = crate::GatewayConfig::from_toml(SIMPLE).unwrap();
+    assert_eq!(sdk.routing.deployments.len(), 2);
+    assert_eq!(
+        c.routing.models[1].deployments[0],
+        c.routing.deployments[1].id
+    );
+    assert!(
+        c.routing
+            .deployments
+            .iter()
+            .all(|d| d.api_key_env.as_deref() == Some("PROVIDER_KEY"))
+    );
+}
+
+#[test]
+fn deployment_ids_are_reused_across_routes_and_stable_across_order_changes() {
+    let text = format!(
+        "{SIMPLE}\n[[routes]]\npath='/other'\nclient_protocol='openai'\nmodels=['provider/modela']\n"
+    );
+    let c = parse(&text);
+    assert_eq!(c.routing.deployments.len(), 2);
+    assert_eq!(
+        c.routing.models[0].deployments,
+        c.routing.models[2].deployments
+    );
+    let reordered = parse(&SIMPLE.replace(
+        r#"["provider/modela", "provider/org/modelb"]"#,
+        r#"["provider/org/modelb", "provider/modela"]"#,
+    ));
+    assert_eq!(
+        c.routing.deployments[0].id,
+        reordered.routing.deployments[1].id
+    );
+    c.validate(&Registry::builtins()).unwrap();
+}
+
+#[test]
+fn invalid_shorthand_fails_closed() {
+    for (text, expected) in [
+        (
+            SIMPLE.replace("provider/modela", "missing/modela"),
+            "unknown provider",
+        ),
+        (
+            SIMPLE.replace("provider/modela", "modela"),
+            "provider/model",
+        ),
+        (
+            SIMPLE.replace("provider/modela", "provider/"),
+            "provider/model",
+        ),
+        (
+            SIMPLE.replace("provider/org/modelb", "provider/modela"),
+            "duplicate route model",
+        ),
+        (
+            SIMPLE.replace(r#"["provider/modela", "provider/org/modelb"]"#, "[]"),
+            "must not be empty",
+        ),
+        (
+            SIMPLE.replace(r#"name = "provider""#, r#"name = "bad/name""#),
+            "invalid provider name",
+        ),
+        (
+            format!(
+                "{SIMPLE}\n[[providers]]\nname='provider'\nupstream_protocol='openai'\nupstream_url='https://other.example/chat'"
+            ),
+            "duplicate provider",
+        ),
+        (
+            SIMPLE.replace(
+                "models =",
+                "upstream_url='https://conflict.example'\nmodels =",
+            ),
+            "cannot be mixed",
+        ),
+        (format!("{SIMPLE}\nunknown = true"), "unknown field"),
+        (
+            SIMPLE.replace("client_protocol =", "unknown=true\nclient_protocol ="),
+            "unknown field",
+        ),
+    ] {
+        let error = toml::from_str::<Config>(&text).unwrap_err().to_string();
+        assert!(error.contains(expected), "expected {expected}: {error}");
+    }
+}
+
+#[test]
+fn explicit_deployments_and_model_aliases_can_coexist_with_shorthand() {
+    let c = parse(&format!(
+        "{SIMPLE}\n[[routing.deployments]]\nid='manual'\nprotocol='openai'\nurl='https://manual.example/chat'\nmodel='manual'\n[[routing.models]]\npath='/v1/chat/completions'\nmodel='manual-alias'\ndeployments=['manual']\n"
+    ));
+    assert_eq!(c.routing.deployments.len(), 3);
+    assert_eq!(c.routing.models.len(), 3);
+    c.validate(&Registry::builtins()).unwrap();
+}
+
+#[test]
+fn aliases_cannot_overlap_between_explicit_and_shorthand_rules() {
+    let c = parse(&format!(
+        "{SIMPLE}\n[[routing.models]]\npath='/v1/chat/completions'\nmodel='provider/modela'\ndeployments=['{}']\n",
+        parse(SIMPLE).routing.deployments[0].id
+    ));
+    assert!(
+        c.validate(&Registry::builtins())
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate model route")
+    );
+}
+
+#[test]
+fn model_catalog_path_is_reserved_for_routes_and_metrics() {
+    let mut c = parse(SIMPLE);
+    c.routes[0].path = "/v1/models".into();
+    c.routing.models.clear();
+    assert!(c.validate(&Registry::builtins()).is_err());
+    let mut c = parse(SIMPLE);
+    c.observability.enabled = true;
+    c.observability.metrics_path = Some("/v1/models".into());
+    c.observability.metrics_key_env = Some("METRICS_KEY".into());
+    assert!(c.validate(&Registry::builtins()).is_err());
+}
+
+#[cfg(feature = "protocol-gemini")]
+#[test]
+fn gemini_model_url_templates_are_expanded_without_json_model_override() {
+    let text = SIMPLE
+        .replace(
+            r#"upstream_protocol = "openai""#,
+            r#"upstream_protocol = "gemini""#,
+        )
+        .replace(
+            "https://provider.example/v1/chat/completions",
+            "https://provider.example/v1beta/models/{model}:generateContent",
+        );
+    let c = parse(&text);
+    assert_eq!(
+        c.routing.deployments[0].url,
+        "https://provider.example/v1beta/models/modela:generateContent"
+    );
+    assert!(c.routing.deployments[0].model.is_none());
+    c.validate(&Registry::builtins()).unwrap();
+    assert!(toml::from_str::<Config>(&text.replace("{model}", "fixed")).is_err());
+    assert!(
+        toml::from_str::<Config>(&text.replace(
+            "https://provider.example/v1beta/models/{model}",
+            "https://{model}.example/v1beta/models/fixed"
+        ))
+        .is_err()
+    );
+    let escaped = parse(&text.replace("provider/modela", "provider/a?b#c"));
+    let url = reqwest::Url::parse(&escaped.routing.deployments[0].url).unwrap();
+    assert_eq!(url.host_str(), Some("provider.example"));
+    assert!(url.query().is_none() && url.fragment().is_none());
+}
+
+#[test]
+fn provider_urls_and_ambiguous_url_selected_client_models_fail_before_startup() {
+    for url in [
+        "not-a-url",
+        "file:///local/file",
+        "https://key@example.com/chat",
+        "https://provider.example/chat#fragment",
+        "https://{model}.example/restai-model-placeholder",
+    ] {
+        assert!(
+            toml::from_str::<Config>(
+                &SIMPLE.replace("https://provider.example/v1/chat/completions", url)
+            )
+            .is_err(),
+            "{url}"
+        );
+    }
+    let template = SIMPLE.replace(
+        "https://provider.example/v1/chat/completions",
+        "https://provider.example/models/{model}",
+    );
+    assert!(toml::from_str::<Config>(&template.replace("provider/modela", "provider/..")).is_err());
+    assert!(
+        toml::from_str::<Config>(&SIMPLE.replace(
+            "client_protocol = \"openai\"",
+            "client_protocol = \"gemini\""
+        ))
+        .is_err()
+    );
+}

@@ -4,6 +4,7 @@ mod adapter;
 #[cfg(feature = "protocol-anthropic")]
 pub mod anthropic;
 mod builtin;
+pub mod counting;
 #[cfg(feature = "protocol-gemini")]
 pub mod gemini;
 #[cfg(feature = "protocol-gemini")]
@@ -13,6 +14,7 @@ mod model;
 #[cfg(feature = "protocol-openai")]
 pub mod openai;
 pub mod operations;
+pub mod realtime;
 #[cfg(any(
     feature = "protocol-openai",
     feature = "protocol-anthropic",

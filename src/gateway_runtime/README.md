@@ -43,3 +43,5 @@ src/
 Responses、图片/音频/视频等原生 endpoint 及有限跨协议转换统一位于共享内核与 `gateway/engine/operations.rs`；能力与资源归属/媒体计费限制见 [多模态矩阵](../../docs/multimodal.md)。
 
 `storage/` 提供显式配置的 S3 兼容媒体传输：受限音频预签名 PUT、流式转写与视频 multipart/签名下载链接；见 [S3 媒体接入](../../docs/s3-media.md)。
+
+原生 WebSocket/Realtime 会话与 HTTP 引擎并列，位于 `gateway/engine/websocket/`；纯模态 usage/价格在 kernel，整会话冻结与持久记录复用 access/accounting。仅支持已审核厂商身份与显式范围，见 [WebSocket](../../docs/websocket.md)。

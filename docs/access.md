@@ -130,3 +130,11 @@ CI 功能测试不以墙钟断言性能。测试包括跨线程/worker、clone/r
 零分配断言只覆盖预热后的准入/定点检查/完成入队同步路径，后台持久线程不计入；不代表整个 HTTP、TLS、协议转换或 JS 路径零分配。微基准的成功准入延迟与包含结算反压的累计吞吐分开报告，不能当作 HTTP RPS、生产 p99 或跨机成绩。
 
 本机独立构建的三轮 release 测量、统计口径与反压吞吐见 `access-performance.md`。
+
+## 视频生成计费
+
+本机账户现可显式配置 `accounting.video_models`，视频与 Token 共用余额和金额预算，但不把秒数计入 TPM。包括持久任务归属、派发前 fsync 冻结、幂等创建/终态及证据核销。配置、恢复和供应商合同边界见 [视频计费](video-billing.md)。原有未配置媒体端点继续失败关闭；Portal 中心媒体结算不在此本机路径内。
+
+## 原生 WebSocket 计费
+
+Responses/Realtime/Gemini Live 的整会话冻结、按模态精确定价、缓存去重、unknown 与不可变账本证据见 [WebSocket](websocket.md)。此路径复用本机账户余额，不代表 Portal 中心结算或自动财务裁决已实现。

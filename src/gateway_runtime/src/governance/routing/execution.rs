@@ -536,6 +536,20 @@ impl PreparedRouting {
     pub(crate) fn has_token_limits(&self, index: usize) -> bool {
         self.token_paths.contains(&index)
     }
+    /// Read-only metadata projection: does not consume inference RPM/TPM,
+    /// advance weighted selection or acquire a financial/deployment lease.
+    pub(crate) fn count_candidates(
+        &self,
+        index: usize,
+        model: &str,
+    ) -> impl Iterator<Item = usize> + '_ {
+        self.groups
+            .get(&index)
+            .and_then(|models| models.get(model))
+            .into_iter()
+            .flat_map(|group| group.deployments.iter())
+            .map(|id| self.deployments[*id].route)
+    }
     pub(crate) fn has_path(&self, index: usize) -> bool {
         self.paths.contains(&index)
     }

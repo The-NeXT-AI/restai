@@ -42,6 +42,7 @@ pub async fn load_config(path: impl AsRef<Path>) -> Result<(Config, Registry)> {
     )
     .await?;
     config.validate(&registry)?;
+    crate::token_counting::validate_files(&config.token_counting)?;
     Ok((config, registry))
 }
 

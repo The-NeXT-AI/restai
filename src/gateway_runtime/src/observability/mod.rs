@@ -2,6 +2,7 @@
 //! No per-token exporter I/O or additional shared quota work.
 mod config;
 mod file;
+pub mod logging;
 mod metrics;
 mod reports;
 mod trace;

@@ -52,6 +52,11 @@ impl Session {
         client: Arc<dyn ProtocolAdapter>,
         upstream: Arc<dyn ProtocolAdapter>,
     ) -> Result<Self> {
+        if client.websocket_protocol().is_some() || upstream.websocket_protocol().is_some() {
+            return Err(Error::Unsupported(
+                "WebSocket protocols require a native duplex transport, not chat Session".into(),
+            ));
+        }
         if client.operation().is_some() || upstream.operation().is_some() {
             return Err(Error::Unsupported("media/job endpoints use operation converters plus a host transport, not chat Session".into()));
         }

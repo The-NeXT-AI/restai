@@ -23,6 +23,9 @@ pub struct Output {
     lifetime: Option<OutputLifetime>,
 }
 enum OutputLifetime {
+    Catalog {
+        _budget: Box<super::limits::BodyLease>,
+    },
     Buffered(Box<BufferedLifetime>),
     Operation {
         shared: std::sync::Arc<OperationLifetime>,
@@ -32,6 +35,7 @@ enum OutputLifetime {
 impl OutputLifetime {
     fn consumed(&mut self) {
         match self {
+            Self::Catalog { .. } => {}
             Self::Buffered(inner) => {
                 if inner.life.ctx.state.phase() == Phase::Streaming {
                     let _ = inner.life.ctx.state.advance(Phase::Completed);
@@ -211,6 +215,17 @@ pub(crate) fn full(data: Bytes) -> WireBody {
         .map_err(|never: Infallible| match never {})
         .boxed_unsync()
 }
+pub(super) fn catalog_body(bytes: Bytes, budget: super::limits::BodyLease) -> WireBody {
+    let output = Output {
+        chain: bytes.into(),
+        lifetime: Some(OutputLifetime::Catalog {
+            _budget: Box::new(budget),
+        }),
+    };
+    Full::new(output)
+        .map_err(|never: Infallible| match never {})
+        .boxed_unsync()
+}
 pub(super) fn json_body(output: Bytes, owner: Option<PooledBytes>, life: Lifecycle) -> WireBody {
     let output = Output {
         chain: output.into(),
@@ -336,6 +351,7 @@ mod tests {
             ctx.state.advance(phase).unwrap();
         }
         let life = Lifecycle {
+            log_state: None,
             byok: None,
             upstream_complete: false,
             server_tool_run: false,

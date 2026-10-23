@@ -13,4 +13,8 @@ pub use restai_gateway_runtime::{
     javascript, json, kernel, plugin, protocol, sse, state, storage,
 };
 
-pub use restai_gateway_runtime::{portal, routing, server_tools, telemetry};
+pub use restai_gateway_runtime::{
+    logging, portal, routing, server_tools, telemetry, token_counting,
+};
+
+pub use restai_gateway_runtime::websocket;

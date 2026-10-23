@@ -1,4 +1,5 @@
-mod logging;
+use restai::logging;
+use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 use restai::{Error, config::DEFAULT_CONFIG_PATH, runtime};
 use std::path::PathBuf;
@@ -75,17 +76,28 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    tracing_subscriber::fmt()
-        .with_writer(writer)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "restai=info".into()),
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(writer)
+                .with_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| "restai=info".into()),
+                ),
+        )
+        .with(
+            logging::ErrorLogLayer.with_filter(tracing_subscriber::filter::filter_fn(
+                logging::error_event_enabled,
+            )),
         )
         .init();
     if let Err(error) = run().await {
+        tracing::error!("restai runtime failed; see stderr for startup diagnostics");
         eprintln!("restai: {error}");
+        logging::flush_error_logs().await;
         return std::process::ExitCode::FAILURE;
     }
+    logging::flush_error_logs().await;
     std::process::ExitCode::SUCCESS
 }
 async fn run() -> restai::Result<()> {

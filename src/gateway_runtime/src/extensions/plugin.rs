@@ -10,6 +10,22 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
+/// Public WS hook metadata. Never exposes URLs, transport headers or credentials.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WebSocketSession {
+    pub client_protocol: String,
+    pub upstream_protocol: String,
+    pub model: String,
+}
+/// Client hooks run before conversion; upstream hooks after trusted usage is read,
+/// but before conversion. Neither direction grants access to the financial meter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSocketDirection {
+    Client,
+    Upstream,
+}
+
 pub struct RequestContext {
     pub id: u64,
     pub route: String,
@@ -116,6 +132,43 @@ pub trait Filter: Send {
             Ok(out)
         })
     }
+    /// Explicit opt-in. Existing HTTP/SSE hooks never run on WS frames.
+    fn needs_websocket(&self) -> bool {
+        false
+    }
+    fn on_ws_open(&mut self, _ctx: &mut RequestContext, _session: &WebSocketSession) -> Result<()> {
+        Ok(())
+    }
+    fn on_ws_message(
+        &mut self,
+        _ctx: &mut RequestContext,
+        _direction: WebSocketDirection,
+        message: Value,
+    ) -> Result<Vec<Value>> {
+        Ok(vec![message])
+    }
+    /// Best-effort async companion runs on accepted sessions, followed by RAII on_finish.
+    fn on_ws_close(&mut self, _ctx: &RequestContext) -> Result<()> {
+        Ok(())
+    }
+    fn on_ws_open_async<'a>(
+        &'a mut self,
+        ctx: &'a mut RequestContext,
+        session: &'a WebSocketSession,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.on_ws_open(ctx, session) })
+    }
+    fn on_ws_message_async<'a>(
+        &'a mut self,
+        ctx: &'a mut RequestContext,
+        direction: WebSocketDirection,
+        message: Value,
+    ) -> BoxFuture<'a, Result<Vec<Value>>> {
+        Box::pin(async move { self.on_ws_message(ctx, direction, message) })
+    }
+    fn on_ws_close_async<'a>(&'a mut self, ctx: &'a RequestContext) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.on_ws_close(ctx) })
+    }
     fn on_finish(&mut self, _ctx: &RequestContext) {}
 }
 pub trait Module: Send + Sync {
@@ -152,6 +205,17 @@ impl Registry {
     }
     pub fn builtins() -> Self {
         let mut registry = Self::default();
+        for protocol in crate::protocol::realtime::Protocol::all()
+            .into_iter()
+            .filter(|p| p.enabled())
+        {
+            registry
+                .register_adapter(
+                    crate::protocol::builtin_adapter(protocol.name())
+                        .expect("compiled WebSocket adapter"),
+                )
+                .expect("unique WebSocket adapter");
+        }
         for protocol in [
             crate::protocol::WireProtocol::Openai,
             crate::protocol::WireProtocol::Anthropic,
@@ -251,6 +315,16 @@ impl Registry {
         for name in names {
             if !self.modules.contains_key(name) {
                 return Err(Error::Config(format!("unknown module {name}")));
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn validate_websocket_modules(&self, names: &[String]) -> Result<()> {
+        for filter in self.filters(names)? {
+            if !filter.needs_websocket() {
+                return Err(Error::Config(
+                    "WebSocket filters must explicitly implement WS hooks".into(),
+                ));
             }
         }
         Ok(())
@@ -365,4 +439,54 @@ pub(crate) async fn observe_billing(
         }
     }
     Ok(())
+}
+
+/// Bound total output across a WS hook batch, not just each message.
+pub fn validate_websocket_messages(messages: &[Value], max: usize) -> Result<()> {
+    if messages.len() > 64 {
+        return Err(Error::Limit("WebSocket plugin message count"));
+    }
+    let mut size = 0usize;
+    for message in messages {
+        if !message.is_object() {
+            return Err(Error::Plugin("WS hooks must return JSON objects".into()));
+        }
+        size = size.saturating_add(crate::json::to_vec(message)?.len());
+        if size > max {
+            return Err(Error::Limit("WebSocket plugin expansion"));
+        }
+    }
+    Ok(())
+}
+/// Ordered WS filters: fresh mutable instances per connection, no SSE envelopes.
+pub async fn filter_websocket_async(
+    filters: &mut [Box<dyn Filter>],
+    ctx: &mut RequestContext,
+    direction: WebSocketDirection,
+    message: Value,
+    max: usize,
+) -> Result<Vec<Value>> {
+    let mut messages = vec![message];
+    validate_websocket_messages(&messages, max)?;
+    for filter in filters.iter_mut().filter(|f| f.needs_websocket()) {
+        let mut next = Vec::new();
+        let mut size = 0usize;
+        for message in messages {
+            let output = if filter.asynchronous() {
+                filter.on_ws_message_async(ctx, direction, message).await?
+            } else {
+                filter.on_ws_message(ctx, direction, message)?
+            };
+            validate_websocket_messages(&output, max)?;
+            for message in output {
+                size = size.saturating_add(crate::json::to_vec(&message)?.len());
+                if size > max || next.len() >= 64 {
+                    return Err(Error::Limit("WebSocket plugin expansion"));
+                }
+                next.push(message);
+            }
+        }
+        messages = next;
+    }
+    Ok(messages)
 }

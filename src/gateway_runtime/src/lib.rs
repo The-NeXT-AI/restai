@@ -8,6 +8,8 @@ mod governance;
 mod integrations;
 pub mod observability;
 pub mod storage;
+pub mod token_counting;
+pub use config::websocket;
 
 pub use extensions::{javascript, plugin, server_tools};
 pub use gateway::state;
@@ -17,6 +19,7 @@ pub use integrations::native;
 #[cfg(feature = "tower")]
 pub use integrations::tower;
 pub use observability as telemetry;
+pub use observability::logging;
 
 pub use config::policy::{AuthPolicy, GatewayConfig, InstanceLimits};
 pub use config::secrets::{EnvSecrets, MapSecrets, SecretProvider};

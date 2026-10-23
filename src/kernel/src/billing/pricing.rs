@@ -11,7 +11,7 @@ pub struct Pricing {
     pub cached_input_per_million: Option<String>,
     pub cache_creation_per_million: Option<String>,
 }
-fn rate(text: &str) -> Result<u128> {
+pub(super) fn rate(text: &str) -> Result<u128> {
     let (whole, decimal) = text.split_once('.').unwrap_or((text, ""));
     if whole.is_empty()
         || whole.len() > 18

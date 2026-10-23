@@ -1,6 +1,6 @@
 //! Shared bounded JS executors, deliberately separate from network workers.
 use crate::{Error, Result};
-use futures_util::future::BoxFuture;
+use futures_util::{FutureExt, future::BoxFuture};
 use std::sync::{
     Arc, Mutex, Weak,
     atomic::{AtomicUsize, Ordering},
@@ -82,7 +82,21 @@ impl Executor {
                                 }
                             },
                             Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
-                            Some(job) = rx.recv(), if jobs.len() < active => { jobs.spawn(job); },
+                            Some(mut job) = rx.recv(), if jobs.len() < active => {
+                                // Most CPU hooks finish in their first poll. Stay
+                                // on the isolated JS worker, but don't allocate a
+                                // Tokio task just to send a synchronous result.
+                                // A Pending future is owned until JoinSet repolls
+                                // it with its task waker; no wakeup can be lost.
+                                let pending = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                                    if job.as_mut().now_or_never().is_some() { None } else { Some(job) }
+                                }));
+                                match pending {
+                                    Ok(Some(job)) => { jobs.spawn(job); },
+                                    Ok(None) => {},
+                                    Err(_) => tracing::warn!("JS job panicked"),
+                                }
+                            },
                             else => break,
                         }
                     }
@@ -151,6 +165,48 @@ mod tests {
             )
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+    use std::time::Duration;
+    #[tokio::test]
+    async fn first_poll_panics_and_pending_wakeups_do_not_stop_the_worker() {
+        let executor = Executor::for_test();
+        let (started, was_started) = oneshot::channel();
+        executor
+            .submit(
+                0,
+                Box::pin(async move {
+                    let _ = started.send(());
+                    panic!("first poll");
+                }),
+            )
+            .unwrap();
+        was_started.await.unwrap();
+        let (started, was_started) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        let (done, completed) = oneshot::channel();
+        executor
+            .submit(
+                0,
+                Box::pin(async move {
+                    let _ = started.send(());
+                    resumed.await.unwrap();
+                    // Register/wake again after the initial borrowed poll.
+                    tokio::task::yield_now().await;
+                    let _ = done.send(());
+                }),
+            )
+            .unwrap();
+        was_started.await.unwrap();
+        resume.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), completed)
             .await
             .unwrap()
             .unwrap();

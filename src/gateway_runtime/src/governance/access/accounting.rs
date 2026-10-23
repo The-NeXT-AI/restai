@@ -1,5 +1,8 @@
 //! Local durable escrow root + bounded asynchronous settlement. No IO in request admission.
 //! The journal is exclusive to ONE process. It is not a distributed ledger.
+pub(crate) mod video;
+#[cfg(test)]
+mod video_tests;
 use super::{AccountConfig, AccountingConfig, Rejection};
 use crate::{Error, Result};
 use arc_swap::ArcSwapOption;
@@ -22,6 +25,8 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use video::{VideoCommand, VideoEvent};
+pub use video::{VideoJob, VideoModelConfig};
 pub const QUANTUM: u128 = 1_000_000;
 // Seal admission and count active/queued/persisting completions in one atomic word.
 // A stop flag checked separately cannot prevent an already-prechecked caller from
@@ -81,6 +86,9 @@ pub enum Outcome {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompletionRecord {
+    /// Immutable modality price snapshot and observed usage, including unresolved sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<Box<crate::websocket::BillingEvidence>>,
     pub boot: [u8; 16],
     pub sequence: u64,
     pub grant_id: u64,
@@ -119,6 +127,9 @@ pub struct AccountingStatus {
     pub settled: u64,
     pub unknown: u64,
     pub boot: [u8; 16],
+    pub video_tasks: u64,
+    pub video_unsettled: u64,
+    pub video_settled: u64,
 }
 struct Grant {
     id: u64,
@@ -149,12 +160,16 @@ struct Shared {
     accounts: Vec<Account>,
     refills: ArrayQueue<usize>,
     queue: ArrayQueue<CompletionRecord>,
+    video_queue: ArrayQueue<VideoCommand>,
     pending: AtomicUsize,
     healthy: AtomicBool,
     stop: AtomicBool,
     closed: AtomicBool,
     settled: AtomicU64,
     unknown: AtomicU64,
+    video_tasks: AtomicU64,
+    video_unsettled: AtomicU64,
+    video_settled: AtomicU64,
 }
 /// Owner stops the writer; queued records are drained, never sent through tracing.
 pub(crate) struct Accounting {
@@ -193,12 +208,16 @@ impl Accounting {
                 .collect(),
             refills: ArrayQueue::new(config.accounts.len()),
             queue: ArrayQueue::new(config.max_pending),
+            video_queue: ArrayQueue::new(config.max_pending),
             pending: AtomicUsize::new(0),
             healthy: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             settled: AtomicU64::new(0),
             unknown: AtomicU64::new(0),
+            video_tasks: AtomicU64::new(0),
+            video_unsettled: AtomicU64::new(0),
+            video_settled: AtomicU64::new(0),
         });
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let worker = shared.clone();
@@ -236,6 +255,9 @@ impl Accounting {
             settled: self.shared.settled.load(Relaxed),
             unknown: self.shared.unknown.load(Relaxed),
             boot: self.shared.boot,
+            video_tasks: self.shared.video_tasks.load(Relaxed),
+            video_unsettled: self.shared.video_unsettled.load(Relaxed),
+            video_settled: self.shared.video_settled.load(Relaxed),
         }
     }
     pub(crate) fn reserve(
@@ -339,6 +361,7 @@ impl Accounting {
             accounting: self.clone(),
             grant,
             record: Some(CompletionRecord {
+                realtime: None,
                 boot: s.boot,
                 sequence,
                 grant_id: 0,
@@ -463,6 +486,9 @@ impl Drop for Reservation {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "event", deny_unknown_fields)]
 enum Event {
+    Video {
+        change: Box<VideoEvent>,
+    },
     Account {
         config: AccountConfig,
     },
@@ -515,6 +541,9 @@ struct Ledger {
     grants: HashMap<u64, RootGrant>,
     next_grant: u64,
     last_batch: u64,
+    video_jobs: HashMap<String, VideoJob>,
+    video_index: HashMap<(String, String), String>,
+    video_requests: HashMap<(String, u64, u64, String), String>,
 }
 impl Drop for Ledger {
     fn drop(&mut self) {
@@ -577,6 +606,9 @@ impl Ledger {
             grants: HashMap::new(),
             next_grant: 1,
             last_batch: 0,
+            video_jobs: HashMap::new(),
+            video_index: HashMap::new(),
+            video_requests: HashMap::new(),
         };
         let mut reader = BufReader::new(ledger.file.try_clone()?);
         let mut line = Vec::new();
@@ -594,6 +626,11 @@ impl Ledger {
             }
             let event: Event = serde_json::from_slice(&line)?;
             ledger.apply(&event)?;
+        }
+        if ledger.video_jobs.len() > config.max_video_tasks {
+            return Err(Error::Config(
+                "recovered video task count exceeds configured bound".into(),
+            ));
         }
         for a in &config.accounts {
             match ledger.accounts.get(&a.id) {
@@ -631,6 +668,7 @@ impl Ledger {
     fn apply(&mut self, e: &Event) -> Result<()> {
         let invalid = || Error::Config("invalid accounting journal invariant".into());
         match e {
+            Event::Video { change } => self.apply_video(change)?,
             Event::PriceBook { .. } => {}
             Event::Account { config } => {
                 if self.accounts.insert(config.id, config.clone()).is_some() {
@@ -722,6 +760,21 @@ impl Ledger {
                                 .ok_or_else(invalid)?;
                         }
                         Outcome::Final => {
+                            if let Some(evidence) = &r.realtime {
+                                let p = &evidence.policy;
+                                if !evidence.complete
+                                    || p.price_version != r.price_version
+                                    || evidence.completed_responses > p.max_responses
+                                    || evidence.observed.input.total()? > p.max_input_tokens
+                                    || evidence.observed.output.total()? > p.max_output_tokens
+                                    || r.usage.input != Some(evidence.observed.input.total()?)
+                                    || r.usage.output != Some(evidence.observed.output.total()?)
+                                    || r.usage.cached != Some(evidence.observed.cached.total()?)
+                                    || r.charge_peta != Some(p.pricing.cost(&evidence.observed)?)
+                                {
+                                    return Err(invalid());
+                                }
+                            }
                             let c = quanta(r.charge_peta.ok_or_else(invalid)?)
                                 .map_err(|_| invalid())?;
                             if c > r.reserved_quanta {
@@ -907,6 +960,15 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
             }
         }
     }
+    let tasks = ledger.video_jobs.len() as u64;
+    let settled = ledger
+        .video_jobs
+        .values()
+        .filter(|j| j.charge_peta.is_some())
+        .count() as u64;
+    s.video_tasks.store(tasks, Relaxed);
+    s.video_settled.store(settled, Relaxed);
+    s.video_unsettled.store(tasks - settled, Relaxed);
     s.healthy.store(true, Release);
     if ready.send(Ok(())).is_err() {
         return;
@@ -921,6 +983,12 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
             }
         }
         let result = (|| -> Result<()> {
+            for _ in 0..s.config.batch_records {
+                let Some(command) = s.video_queue.pop() else {
+                    break;
+                };
+                ledger.process_video(command, &s, &grants)?;
+            }
             if !batch.is_empty() {
                 #[cfg(test)]
                 if s.fail_flush.swap(false, Relaxed) {
@@ -1069,7 +1137,7 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
             }
             return;
         }
-        if s.queue.is_empty() {
+        if s.queue.is_empty() && s.video_queue.is_empty() {
             thread::park_timeout(Duration::from_millis(s.config.flush_interval_ms));
         }
     }
@@ -1081,6 +1149,8 @@ mod tests {
     static TEMP: AtomicU64 = AtomicU64::new(0);
     fn config() -> AccountingConfig {
         AccountingConfig {
+            video_models: vec![],
+            max_video_tasks: 100_000,
             prewarm_accounts: vec![1],
             journal: std::env::temp_dir().join(format!(
                 "restai-ledger-unit-{}-{}.jsonl",
@@ -1251,6 +1321,8 @@ mod recovery_tests {
     static TEMP: AtomicU64 = AtomicU64::new(0);
     fn config() -> AccountingConfig {
         AccountingConfig {
+            video_models: vec![],
+            max_video_tasks: 100_000,
             prewarm_accounts: vec![1],
             journal: std::env::temp_dir().join(format!(
                 "restai-recovery-{}-{}.jsonl",

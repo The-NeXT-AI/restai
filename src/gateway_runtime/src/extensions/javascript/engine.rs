@@ -13,7 +13,7 @@ use crate::{
 use bytes::Bytes;
 use futures_util::{StreamExt, future::BoxFuture};
 use rquickjs::{
-    Array, AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Function, Object, Value as JsValue,
+    AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Function, Object, Value as JsValue,
     prelude::{Func, Promised},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -34,9 +34,10 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub(super) struct Definition {
-    pub(super) config: ScriptConfig,
-    source: Arc<str>,
-    hooks: [bool; 4],
+    pub(super) config: Arc<ScriptConfig>,
+    program: Arc<super::cache::Program>,
+    prepared: Arc<std::sync::OnceLock<Prepared>>,
+    hooks: [bool; 7],
     batch_events: bool,
     batch_deltas: bool,
     http: reqwest::Client,
@@ -44,7 +45,30 @@ pub(super) struct Definition {
     capabilities: Arc<super::standard::Capabilities>,
     pub(super) executor: Arc<super::executor::Executor>,
 }
+struct Prepared {
+    policy: Arc<super::NetworkConfig>,
+    origins: Arc<Vec<reqwest::Url>>,
+    projection: super::context::Projection,
+}
 impl Definition {
+    fn prepared(&self) -> Result<&Prepared> {
+        if let Some(prepared) = self.prepared.get() {
+            return Ok(prepared);
+        }
+        let origins = self
+            .config
+            .network
+            .allow_origins
+            .iter()
+            .map(|o| reqwest::Url::parse(o).map_err(js_error))
+            .collect::<Result<Vec<_>>>()?;
+        let _ = self.prepared.set(Prepared {
+            policy: Arc::new(self.config.network.clone()),
+            origins: Arc::new(origins),
+            projection: super::context::Projection::new(self.config.context_fields.as_deref()),
+        });
+        Ok(self.prepared.get().expect("prepared definition"))
+    }
     async fn session(&self) -> Result<Session> {
         Session::new(self.clone()).await
     }
@@ -70,9 +94,10 @@ pub(super) async fn install(
         let mut def = Definition {
             capabilities: super::standard::Capabilities::open(config, base)?,
             executor: super::executor::Executor::shared()?,
-            config: config.clone(),
-            source,
-            hooks: [false; 4],
+            config: Arc::new(config.clone()),
+            program: super::cache::Program::prepare("restai-user", source),
+            prepared: Arc::default(),
+            hooks: [false; 7],
             batch_events: false,
             batch_deltas: false,
             instances: Arc::new(Semaphore::new(config.max_instances)),
@@ -120,10 +145,13 @@ pub(super) struct EngineSession {
     poisoned: bool,
     pub(super) cancel: CancellationToken,
     limit: usize,
+    snapshots: Arc<super::lazy::Store>,
     timeout: Duration,
 }
 impl EngineSession {
     pub(super) async fn new(def: Definition) -> Result<Self> {
+        #[cfg(feature = "javascript-profile")]
+        let mut profile = super::profile::Meter::new();
         let permit = def
             .instances
             .clone()
@@ -150,26 +178,26 @@ impl EngineSession {
             .await;
         let (resolver, loader) = super::standard::loader();
         runtime.set_loader(resolver, loader).await;
+        #[cfg(feature = "javascript-profile")]
+        profile.mark(0);
         let context = AsyncContext::full(&runtime).await.map_err(js_error)?;
+        #[cfg(feature = "javascript-profile")]
+        profile.mark(1);
         let fetch_cancel = cancel.clone();
         let network_enabled = Arc::new(AtomicBool::new(false));
         let enabled = network_enabled.clone();
         let requests = Arc::new(AtomicUsize::new(0));
         let slots = Arc::new(Semaphore::new(def.config.network.max_concurrent));
-        let policy = Arc::new(def.config.network.clone());
-        let origins = Arc::new(
-            policy
-                .allow_origins
-                .iter()
-                .map(|o| reqwest::Url::parse(o).map_err(js_error))
-                .collect::<Result<Vec<_>>>()?,
-        );
+        let policy = def.prepared()?.policy.clone();
+        let origins = def.prepared()?.origins.clone();
         let http = def.http.clone();
-        let source = def.source.clone();
+        let program = def.program.clone();
         let std_config = def.config.clone();
         let std_caps = def.capabilities.clone();
         let std_enabled = enabled.clone();
         let standard_cancel = cancel.clone();
+        #[cfg(feature = "javascript-profile")]
+        let profile_ctx = &mut profile;
         timeout(
             duration,
             context.async_with(async move |ctx| -> Result<()> {
@@ -200,28 +228,30 @@ impl EngineSession {
                 });
                 ctx.globals().set("__fetch", host).map_err(js_error)?;
                 ctx.globals()
-                    .set("__parse_json", Func::from(parse_json))
+                    .set("__parse_json", Func::from(super::host_json::parse))
                     .map_err(js_error)?;
                 ctx.globals().set("__stateStringBytes",Func::from(|text:String| bridge::string_bytes(&text))).map_err(js_error)?;
-                super::cache::eval(&ctx,"restai-internal-state",include_str!("scripts/runtime/state.js")).catch(&ctx).map_err(js_error)?;
                 super::standard::install(&ctx, &std_config, std_caps, std_enabled, standard_cancel).map_err(js_error)?;
                 super::host::install(&ctx,std_config.max_value_bytes).map_err(js_error)?;
-                // Only allowlisted embedded modules; no OS/dynamic/file loader.
-                super::cache::eval(&ctx,"restai-internal-fetch",FETCH_SHIM)
-                    .catch(&ctx)
-                    .map_err(js_error)?;
-                let (module, promise) =
-                    super::cache::declare(&ctx,"restai-user",&source)
-                        .catch(&ctx)
-                        .map_err(js_error)?
-                        .eval()
-                        .catch(&ctx)
-                        .map_err(js_error)?;
+                #[cfg(feature = "javascript-profile")]
+                profile_ctx.mark(2);
+                // A single trusted module, fresh globals/closures in every VM.
+                // Native registrations precede it; setup is retained as a local
+                // JS root, never in a Send/Persistent host capture or VM pool.
+                let setup = bootstrap(&ctx).catch(&ctx).map_err(js_error)?;
+                #[cfg(feature = "javascript-profile")]
+                profile_ctx.mark(3);
+                let module = program.declare(&ctx).catch(&ctx).map_err(js_error)?;
+                #[cfg(feature = "javascript-profile")]
+                profile_ctx.mark(4);
+                let (module, promise) = module.eval().catch(&ctx).map_err(js_error)?;
                 promise
                     .into_future::<()>()
                     .await
                     .catch(&ctx)
                     .map_err(js_error)?;
+                #[cfg(feature = "javascript-profile")]
+                profile_ctx.mark(5);
                 let namespace = module.namespace().map_err(js_error)?;
                 let protocol: JsValue = namespace.get("protocol").map_err(js_error)?;
                 let hooks: JsValue = namespace.get("hooks").map_err(js_error)?;
@@ -229,8 +259,9 @@ impl EngineSession {
                     .set("__protocol", protocol)
                     .map_err(js_error)?;
                 ctx.globals().set("__hooks", hooks).map_err(js_error)?;
-                ctx.globals().set("__stateLimit",std_config.max_value_bytes).map_err(js_error)?;
-                super::cache::eval(&ctx,"restai-internal-call",CALL_SHIM).catch(&ctx).map_err(js_error)?;
+                setup.call::<_, ()>((std_config.max_value_bytes,)).catch(&ctx).map_err(js_error)?;
+                #[cfg(feature = "javascript-profile")]
+                profile_ctx.mark(6);
                 Ok(())
             }),
         )
@@ -242,6 +273,8 @@ impl EngineSession {
             ));
         }
         network_enabled.store(true, Ordering::Relaxed);
+        #[cfg(feature = "javascript-profile")]
+        profile.mark(7);
         Ok(Self {
             context,
             _permit: permit,
@@ -252,20 +285,29 @@ impl EngineSession {
             poisoned: false,
             cancel,
             limit: def.config.max_value_bytes,
+            snapshots: super::lazy::Store::new(def.config.memory_limit),
             timeout: duration,
         })
     }
-    pub(super) async fn exports(&self, config: &ScriptConfig) -> Result<([bool; 4], bool, bool)> {
+    pub(super) async fn exports(&self, config: &ScriptConfig) -> Result<([bool; 7], bool, bool)> {
         self.context
-            .with(|ctx| -> Result<([bool; 4], bool, bool)> {
-                let mut hooks = [false; 4];
+            .with(|ctx| -> Result<([bool; 7], bool, bool)> {
+                let mut hooks = [false; 7];
                 let mut batch_events = false;
                 let mut batch_deltas = false;
                 if config.filter {
                     let object: Object = ctx.globals().get("__hooks").map_err(js_error)?;
-                    for (i, name) in ["on_request", "on_response", "on_event", "on_billing"]
-                        .iter()
-                        .enumerate()
+                    for (i, name) in [
+                        "on_request",
+                        "on_response",
+                        "on_event",
+                        "on_billing",
+                        "on_ws_open",
+                        "on_ws_message",
+                        "on_ws_close",
+                    ]
+                    .iter()
+                    .enumerate()
                     {
                         let value: JsValue = object.get(*name).map_err(js_error)?;
                         hooks[i] = value.is_function();
@@ -319,12 +361,13 @@ impl EngineSession {
         R: DeserializeOwned + Send + 'static,
     >(
         &mut self,
-        group: &str,
-        method: &str,
+        group: &'static str,
+        method: &'static str,
         input: &T,
-        state: &mut Value,
-        context: &Value,
+        context: &(impl Serialize + Sync),
     ) -> Result<R> {
+        #[cfg(feature = "javascript-profile")]
+        let mut profile = super::profile::Meter::new();
         if self.poisoned || self.cancel.is_cancelled() {
             return Err(Error::Plugin("JS session unavailable after failure".into()));
         }
@@ -332,18 +375,45 @@ impl EngineSession {
         self.interrupts
             .store(self.max_interrupts, Ordering::Relaxed);
         let max = self.limit;
+        let snapshots = self.snapshots.clone();
         let cancel_on_failure = self.cancel.clone().drop_guard();
+        #[cfg(feature = "javascript-profile")]
+        let profile_ctx = &mut profile;
         let result = timeout(
             self.timeout,
             self.context.async_with(async move |ctx| -> Result<R> {
                 let function: Function = ctx.globals().get("__call").map_err(js_error)?;
+                #[cfg(feature = "javascript-profile")]
+                profile_ctx.mark(8);
                 let mut budget = Budget::new(max);
-                let input = bridge::to_js(&ctx, input, &mut budget).map_err(js_error)?;
-                let context = bridge::to_js(&ctx, context, &mut budget).map_err(js_error)?;
+                let (input, registry) =
+                    match (input as &dyn std::any::Any).downcast_ref::<super::shared::Input>() {
+                        Some(super::shared::Input::Shared(value)) => {
+                            super::shared::to_js(&ctx, value.get(), &mut budget, &snapshots)
+                                .map_err(js_error)?
+                        }
+                        Some(super::shared::Input::Eager(value)) => (
+                            bridge::to_js(&ctx, value, &mut budget).map_err(js_error)?,
+                            None,
+                        ),
+                        None => (
+                            super::lazy::to_js(&ctx, input, &mut budget, &snapshots)
+                                .map_err(js_error)?,
+                            None,
+                        ),
+                    };
+                #[cfg(feature = "javascript-profile")]
+                profile_ctx.mark(9);
+                let context =
+                    super::lazy::to_js(&ctx, context, &mut budget, &snapshots).map_err(js_error)?;
+                #[cfg(feature = "javascript-profile")]
+                profile_ctx.mark(10);
                 let output: JsValue = function
                     .call((group, method, input, context))
                     .catch(&ctx)
                     .map_err(js_error)?;
+                #[cfg(feature = "javascript-profile")]
+                profile_ctx.mark(11);
                 let output = if let Some(promise) = output.as_promise() {
                     promise
                         .clone()
@@ -354,13 +424,19 @@ impl EngineSession {
                 } else {
                     output
                 };
+                #[cfg(feature = "javascript-profile")]
+                profile_ctx.mark(12);
                 let (result, output_bytes) =
-                    bridge::from_js_measured(output, max).map_err(js_error)?;
+                    bridge::from_js_call(output, max, registry.as_deref()).map_err(js_error)?;
+                #[cfg(feature = "javascript-profile")]
+                profile_ctx.mark(13);
                 let size: Function = ctx.globals().get("__state_bytes").map_err(js_error)?;
                 let state_size: usize = size.call(()).catch(&ctx).map_err(js_error)?;
                 if output_bytes.saturating_add(state_size) > max {
                     return Err(Error::Limit("JS result/state bytes"));
                 }
+                #[cfg(feature = "javascript-profile")]
+                profile_ctx.mark(14);
                 Ok(result)
             }),
         )
@@ -375,9 +451,9 @@ impl EngineSession {
                         "unawaited background work is not supported in JS hooks".into(),
                     ));
                 }
-                // State remains in its isolated VM and is charged on mutation.
-                let _ = state;
                 cancel_on_failure.disarm();
+                #[cfg(feature = "javascript-profile")]
+                profile.mark(15);
                 Ok(output)
             }
             Err(error) => {
@@ -387,27 +463,31 @@ impl EngineSession {
         }
     }
 }
-const CALL_SHIM: &str = r#"
-(() => {
-    const state=__makeState(__stateLimit);
-    Object.defineProperty(globalThis,"__state_bytes",{value:state.size});
-    Object.defineProperty(globalThis,"__state_append",{value:state.append});
-    globalThis.__call=(group,name,input,context)=>(group==='protocol'?__protocol:__hooks)[name](input,state.value,context);
-    delete globalThis.__makeState;delete globalThis.__stateLimit;
-})();
-"#;
-const FETCH_SHIM: &str = r#"
-globalThis.fetch = async (url, init = {}) => {
-    const wire = await __fetch(String(url), init);
-    let used = false;
-    const consume = () => { if (used) throw new TypeError('body already consumed'); used = true; return wire.body; };
-    const headers = Object.freeze({ get(name) { return wire.headers[String(name).toLowerCase()] ?? null; } });
-    return Object.freeze({ status: wire.status, ok: wire.status >= 200 && wire.status < 300,
-        url: wire.url, headers, get bodyUsed() { return used; },
-        async text() { return consume(); }, async json() { return __hostModules.json.parse(consume()); }
+fn bootstrap<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+    static PROGRAM: std::sync::OnceLock<Arc<super::cache::Program>> = std::sync::OnceLock::new();
+    let program = PROGRAM.get_or_init(|| {
+        super::cache::Program::prepare(
+            "restai-internal-bootstrap",
+            Arc::from(concat!(
+                include_str!("scripts/runtime/state.js"),
+                "\n",
+                include_str!("scripts/runtime/standard.js"),
+                "\n",
+                include_str!("scripts/runtime/host.js"),
+                "\n",
+                include_str!("scripts/runtime/lazy.js"),
+                "\n",
+                include_str!("scripts/runtime/fetch.js"),
+                "\n",
+                include_str!("scripts/runtime/call.js"),
+            )),
+        )
     });
-};
-"#;
+    let (module, promise) = program.declare(ctx)?.eval()?;
+    promise.finish::<()>()?;
+    module.namespace()?.get("setupCall")
+}
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct FetchOptions {
@@ -559,26 +639,6 @@ async fn fetch(host: FetchHost<'_>, url: &str, options: FetchOptions) -> Result<
     .map_err(|_| Error::Timeout("JS fetch"))?
 }
 
-fn context(ctx: &RequestContext, fields: Option<&[String]>) -> Value {
-    if let Some(fields) = fields {
-        let mut out = serde_json::Map::new();
-        for field in fields {
-            let value = match field.as_str() {
-                "request_id" => json!(ctx.id.to_string()),
-                "route" => json!(ctx.route),
-                "client_model" => json!(ctx.client_model),
-                "phase" => json!(format!("{:?}", ctx.state.phase())),
-                "billing" => json!(ctx.billing),
-                "metadata" => json!(ctx.metadata),
-                _ => continue,
-            };
-            out.insert(field.clone(), value);
-        }
-        return Value::Object(out);
-    }
-    json!({"request_id":ctx.id.to_string(),"route":ctx.route,"client_model":ctx.client_model,
-        "phase":format!("{:?}",ctx.state.phase()),"billing":ctx.billing,"metadata":ctx.metadata})
-}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WireEvent {
@@ -644,27 +704,105 @@ impl JsFilter {
         R: DeserializeOwned + Send + 'static,
     >(
         &mut self,
-        name: &str,
+        name: &'static str,
         input: T,
         ctx: &RequestContext,
     ) -> Result<(R, T)> {
         if self.session.is_none() {
             self.session = Some(self.def.session().await?);
         }
-        self.session
-            .as_mut()
-            .unwrap()
-            .call_owned(
-                "hooks",
-                name,
-                input,
-                context(ctx, self.def.config.context_fields.as_deref()),
-            )
-            .await
+        let projection = &self.def.prepared()?.projection;
+        let session = self.session.as_mut().unwrap();
+        if self.def.config.execution == "inline" {
+            let output = session
+                .call_inline("hooks", name, &input, &projection.view(ctx))
+                .await?;
+            Ok((output, input))
+        } else {
+            session
+                .call_owned("hooks", name, input, projection.snapshot(ctx))
+                .await
+        }
+    }
+    async fn call_json(
+        &mut self,
+        name: &'static str,
+        input: Value,
+        ctx: &RequestContext,
+    ) -> Result<Value> {
+        if self.session.is_none() {
+            self.session = Some(self.def.session().await?);
+        }
+        let projection = &self.def.prepared()?.projection;
+        let session = self.session.as_mut().unwrap();
+        let input = super::shared::Input::new(input);
+        if self.def.config.execution == "inline" {
+            let output: super::shared::Output = session
+                .call_inline("hooks", name, &input, &projection.view(ctx))
+                .await?;
+            Ok(output.resolve(input))
+        } else {
+            let (output, _original) = session
+                .call_json_owned(name, input, projection.snapshot(ctx))
+                .await?;
+            Ok(output)
+        }
     }
 }
 
 impl Filter for JsFilter {
+    fn needs_websocket(&self) -> bool {
+        self.def.hooks[4..].iter().any(|v| *v)
+    }
+    fn on_ws_open_async<'a>(
+        &'a mut self,
+        ctx: &'a mut RequestContext,
+        session: &'a crate::plugin::WebSocketSession,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if self.def.hooks[4] {
+                let _: (Option<Value>, _) =
+                    self.call_owned("on_ws_open", session.clone(), ctx).await?;
+            }
+            Ok(())
+        })
+    }
+    fn on_ws_message_async<'a>(
+        &'a mut self,
+        ctx: &'a mut RequestContext,
+        direction: crate::plugin::WebSocketDirection,
+        message: Value,
+    ) -> BoxFuture<'a, Result<Vec<Value>>> {
+        Box::pin(async move {
+            if !self.def.hooks[5] {
+                return Ok(vec![message]);
+            }
+            let input = json!({"direction":direction,"message":message});
+            let (output, original): (Option<Vec<Value>>, Value) =
+                self.call_owned("on_ws_message", input, ctx).await?;
+            Ok(output.unwrap_or_else(|| vec![original["message"].clone()]))
+        })
+    }
+    fn on_ws_close_async<'a>(&'a mut self, ctx: &'a RequestContext) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let result = if self.def.hooks[6] {
+                self.call_owned::<_, Option<Value>>(
+                    "on_ws_close",
+                    json!({"phase":format!("{:?}",ctx.state.phase())}),
+                    ctx,
+                )
+                .await
+                .map(|_| ())
+            } else {
+                Ok(())
+            };
+            if let Some(session) = self.session.take() {
+                session.close().await?;
+            }
+            result
+        })
+    }
+
     fn needs_request_json(&self) -> bool {
         self.def.hooks[0]
     }
@@ -698,13 +836,13 @@ impl Filter for JsFilter {
         input: &'a mut Value,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let (output, original): (Option<Value>, Value) = self
-                .call_owned("on_request", std::mem::take(input), ctx)
+            *input = self
+                .call_json("on_request", std::mem::take(input), ctx)
                 .await?;
-            *input = output.unwrap_or(original);
             if !self.def.hooks[1]
                 && !self.def.hooks[2]
                 && !self.def.hooks[3]
+                && !self.def.hooks[4..].iter().any(|v| *v)
                 && let Some(session) = self.session.take()
             {
                 session.close().await?;
@@ -718,10 +856,9 @@ impl Filter for JsFilter {
         input: &'a mut Value,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let (output, original): (Option<Value>, Value) = self
-                .call_owned("on_response", std::mem::take(input), ctx)
+            *input = self
+                .call_json("on_response", std::mem::take(input), ctx)
                 .await?;
-            *input = output.unwrap_or(original);
             Ok(())
         })
     }
@@ -809,13 +946,11 @@ impl JsAdapter {
         R: DeserializeOwned + Send + 'static,
     >(
         &self,
-        method: &str,
+        method: &'static str,
         input: &T,
     ) -> Result<R> {
         let mut session = self.def.session().await?;
-        let output = session
-            .call("protocol", method, input, &mut json!({}), &json!({}))
-            .await;
+        let output = session.call("protocol", method, input, &json!({})).await;
         let closed = session.close().await;
         let output = output?;
         closed?;
@@ -918,7 +1053,6 @@ impl ProtocolAdapter for JsAdapter {
         Box::new(JsDecoder {
             def: self.def.clone(),
             session: None,
-            state: json!({}),
             complete: false,
             max,
         })
@@ -932,7 +1066,6 @@ impl ProtocolAdapter for JsAdapter {
         Box::new(JsEncoder {
             def: self.def.clone(),
             session: None,
-            state: json!({}),
             context: json!({"model":model,"include_usage":include_usage}),
             max,
         })
@@ -941,14 +1074,13 @@ impl ProtocolAdapter for JsAdapter {
 struct JsDecoder {
     def: Arc<Definition>,
     session: Option<Session>,
-    state: Value,
     complete: bool,
     max: usize,
 }
 impl JsDecoder {
     async fn call<T: Serialize + Sync + Clone + Send + 'static>(
         &mut self,
-        method: &str,
+        method: &'static str,
         input: &T,
     ) -> Result<Vec<Delta>> {
         if self.session.is_none() {
@@ -958,7 +1090,7 @@ impl JsDecoder {
             .session
             .as_mut()
             .expect("initialized")
-            .call("protocol", method, input, &mut self.state, &json!({}))
+            .call("protocol", method, input, &json!({}))
             .await?;
         if deltas.len() > 1024 || crate::json::to_vec(&deltas)?.len() > self.max {
             return Err(Error::Limit("JS protocol delta expansion"));
@@ -995,7 +1127,6 @@ impl StreamDecoder for JsDecoder {
 struct JsEncoder {
     def: Arc<Definition>,
     session: Option<Session>,
-    state: Value,
     context: Value,
     max: usize,
 }
@@ -1032,13 +1163,7 @@ impl StreamEncoder for JsEncoder {
                 .session
                 .as_mut()
                 .unwrap()
-                .call(
-                    "protocol",
-                    "encode_deltas",
-                    &deltas,
-                    &mut self.state,
-                    &self.context,
-                )
+                .call("protocol", "encode_deltas", &deltas, &self.context)
                 .await?;
             let events: Vec<Event> = events.into_iter().map(Event::from).collect();
             crate::plugin::validate_events(&events, self.max.min(max))?;
@@ -1054,13 +1179,7 @@ impl StreamEncoder for JsEncoder {
                 .session
                 .as_mut()
                 .expect("initialized")
-                .call(
-                    "protocol",
-                    "encode_delta",
-                    &delta,
-                    &mut self.state,
-                    &self.context,
-                )
+                .call("protocol", "encode_delta", &delta, &self.context)
                 .await?;
             let events: Vec<Event> = events.into_iter().map(Event::from).collect();
             crate::plugin::validate_events(&events, self.max)?;
@@ -1069,66 +1188,10 @@ impl StreamEncoder for JsEncoder {
     }
 }
 
-// Direct Rust-to-JS object transfer: no stringify + JS JSON.parse input bridge.
-// Reject integers outside JS's safe range rather than corrupt token counts.
-pub(super) fn to_js<'js>(ctx: &Ctx<'js>, value: &Value, depth: usize) -> Result<JsValue<'js>> {
-    if depth > 64 {
-        return Err(Error::Limit("JS value depth"));
-    }
-    Ok(match value {
-        Value::Null => JsValue::new_null(ctx.clone()),
-        Value::Bool(v) => JsValue::new_bool(ctx.clone(), *v),
-        Value::Number(v) => {
-            if v.as_u64().is_some_and(|v| v > 9_007_199_254_740_991)
-                || v.as_i64().is_some_and(|v| v < -9_007_199_254_740_991)
-            {
-                return Err(Error::Plugin(
-                    "integer exceeds JavaScript safe range; use decimal text".into(),
-                ));
-            }
-            JsValue::new_float(
-                ctx.clone(),
-                v.as_f64()
-                    .ok_or_else(|| Error::Plugin("invalid number".into()))?,
-            )
-        }
-        Value::String(v) => rquickjs::String::from_str(ctx.clone(), v)
-            .map_err(js_error)?
-            .into_value(),
-        Value::Array(values) => {
-            let out = Array::new(ctx.clone()).map_err(js_error)?;
-            for (index, value) in values.iter().enumerate() {
-                out.set(index, to_js(ctx, value, depth + 1)?)
-                    .map_err(js_error)?;
-            }
-            out.into_value()
-        }
-        Value::Object(values) => {
-            let out = Object::new(ctx.clone()).map_err(js_error)?;
-            for (key, value) in values {
-                out.prop(
-                    key.as_str(),
-                    rquickjs::object::Property::from(to_js(ctx, value, depth + 1)?)
-                        .writable()
-                        .configurable()
-                        .enumerable(),
-                )
-                .map_err(js_error)?;
-            }
-            out.into_value()
-        }
-    })
-}
-
-fn parse_json<'js>(ctx: Ctx<'js>, data: String) -> rquickjs::Result<JsValue<'js>> {
-    let value: Value = crate::json::from_str(&data)
-        .map_err(|e| rquickjs::Error::new_from_js_message("JSON", "Value", e.to_string()))?;
-    to_js(&ctx, &value, 0)
-        .map_err(|e| rquickjs::Error::new_from_js_message("JSON", "Value", e.to_string()))
-}
-
 impl Drop for EngineSession {
     fn drop(&mut self) {
+        #[cfg(feature = "javascript-profile")]
+        super::profile::dump();
         self.cancel.cancel();
     }
 }

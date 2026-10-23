@@ -1,0 +1,41 @@
+# Offline only: cargo run --no-default-features --features protocols,javascript -- --check --config src/core/examples/websocket-cross.toml
+# Placeholder model names. Supply real keys via environment only at actual startup.
+# Local-only listener, no access.accounting: demonstrates transport, NOT funded billing.
+listen = "127.0.0.1:8080"
+workers = 1
+max_inflight = 8
+max_event_bytes = 1048576
+
+[[javascript]]
+name = "ws-observe"
+path = "websocket_filter.js"
+filter = true
+max_instances = 8
+timeout_ms = 200
+
+[[routes]]
+path = "/ws/openai-to-gemini"
+client_protocol = "openai-realtime"
+upstream_protocol = "gemini-live"
+upstream_url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+upstream_model = "your-gemini-live-model"
+api_key_env = "GEMINI_API_KEY"
+filters = ["ws-observe"]
+
+[[routes]]
+path = "/ws/gemini-to-openai"
+client_protocol = "gemini-live"
+upstream_protocol = "openai-realtime"
+upstream_url = "wss://api.openai.com/v1/realtime"
+upstream_model = "your-openai-realtime-model"
+api_key_env = "OPENAI_API_KEY"
+filters = ["ws-observe"]
+
+[[routes]]
+path = "/ws/responses"
+client_protocol = "openai-responses-ws"
+upstream_protocol = "openai-responses-ws"
+upstream_url = "wss://api.openai.com/v1/responses"
+upstream_model = "your-responses-model"
+api_key_env = "OPENAI_API_KEY"
+filters = ["ws-observe"]

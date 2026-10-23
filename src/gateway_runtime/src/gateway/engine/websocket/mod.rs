@@ -1,0 +1,527 @@
+//! Native WS/WSS bridge. No retries, redirect following, credential forwarding or SSE wrapping.
+mod hooks;
+mod meter;
+#[cfg(all(test, feature = "protocol-openai", feature = "protocol-gemini"))]
+mod tests;
+use super::*;
+use crate::plugin::{WebSocketDirection, WebSocketSession};
+use crate::protocol::realtime::{Duplex, Protocol, RealtimeBridge};
+use futures_util::SinkExt;
+use hooks::Hooks;
+use meter::Meter;
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Message,
+        client::IntoClientRequest,
+        handshake::server::create_response_with_body,
+        protocol::{CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode},
+    },
+};
+
+fn ws_error() -> Error {
+    Error::Protocol("WebSocket upstream/transport failure".into())
+}
+fn clean_close(frame: &Option<CloseFrame>) -> bool {
+    frame
+        .as_ref()
+        .is_none_or(|f| matches!(f.code, CloseCode::Normal | CloseCode::Away))
+}
+fn single<'a>(headers: &'a http::HeaderMap, name: &'static str) -> Result<Option<&'a str>> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next();
+    if values.next().is_some() {
+        return Err(Error::Invalid("duplicate WebSocket/security header".into()));
+    }
+    value
+        .map(|v| {
+            v.to_str()
+                .map_err(|_| Error::Invalid("invalid WebSocket header".into()))
+        })
+        .transpose()
+}
+impl PreparedGateway {
+    pub(super) async fn websocket<B>(
+        self: Arc<Self>,
+        index: usize,
+        mut req: Request<B>,
+        mut observation: Option<crate::telemetry::Observation>,
+        observer: Option<Arc<dyn crate::Observer>>,
+        id: u64,
+    ) -> Result<Response<WireBody>>
+    where
+        B: HttpBody<Data = Bytes> + Send + 'static,
+        B::Error: Send,
+    {
+        let route = &self.routes[index];
+        let protocol = route
+            .client
+            .websocket_protocol()
+            .unwrap_or(Protocol::OpenaiResponsesWs);
+        let upstream_protocol = route
+            .upstream
+            .websocket_protocol()
+            .unwrap_or(Protocol::OpenaiResponsesWs);
+        if req.method() != http::Method::GET {
+            return Ok(Response::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .header(header::ALLOW, "GET")
+                .body(full(Bytes::new()))
+                .expect("static response"));
+        }
+        if req.version() != http::Version::HTTP_11 {
+            return Err(Error::Invalid("WebSocket requires HTTP/1.1 Upgrade".into()));
+        }
+        for h in [
+            "connection",
+            "upgrade",
+            "sec-websocket-key",
+            "sec-websocket-version",
+            "origin",
+            "authorization",
+            "content-length",
+        ] {
+            single(req.headers(), h)?;
+        }
+        if req.headers().contains_key(header::TRANSFER_ENCODING)
+            || single(req.headers(), "content-length")?.is_some_and(|n| n != "0")
+        {
+            return Err(Error::Invalid(
+                "WebSocket handshake must not have a request body".into(),
+            ));
+        }
+        if let Some(origin) = single(req.headers(), "origin")?
+            && !self
+                .config
+                .websocket
+                .allowed_origins
+                .iter()
+                .any(|o| o == origin)
+        {
+            return Err(crate::access::Rejection::Forbidden.error());
+        }
+        if let Some(protocols) = single(req.headers(), "sec-websocket-protocol")?
+            && (protocols != "realtime" || protocol != Protocol::OpenaiRealtime)
+        {
+            return Err(Error::Invalid(
+                "unsupported WebSocket subprotocol; credentials must use gateway authentication"
+                    .into(),
+            ));
+        }
+        let key = single(req.headers(), "sec-websocket-key")?
+            .ok_or_else(|| Error::Invalid("missing WebSocket key".into()))?;
+        use base64::Engine;
+        if !base64::engine::general_purpose::STANDARD
+            .decode(key)
+            .is_ok_and(|b| b.len() == 16)
+        {
+            return Err(Error::Invalid("invalid WebSocket key".into()));
+        }
+        let mut response = create_response_with_body(&req, || full(Bytes::new()))
+            .map_err(|_| Error::Invalid("invalid WebSocket Upgrade handshake".into()))?;
+        if req.headers().contains_key("sec-websocket-protocol") {
+            response.headers_mut().insert(
+                "sec-websocket-protocol",
+                http::HeaderValue::from_static("realtime"),
+            );
+        }
+        let model = route.effective_model.as_deref().expect("fixed WS model");
+        if let Some(query) = req.uri().query() {
+            let u = reqwest::Url::parse(&format!("http://localhost/?{query}"))
+                .map_err(|_| Error::Invalid("invalid WebSocket model query".into()))?;
+            let pairs: Vec<_> = u.query_pairs().collect();
+            if pairs.len() != 1 || pairs[0].0 != "model" || pairs[0].1 != model {
+                return Err(Error::Invalid(
+                    "WebSocket query may only select the route's fixed model; no query credentials"
+                        .into(),
+                ));
+            }
+        }
+        let mut ticket = if let Some(access) = &self.access {
+            access
+                .admit_peer(req.extensions().get::<crate::access::TransportPeer>())
+                .map_err(crate::access::Rejection::error)?;
+            let key = access
+                .authenticate_index(req.headers(), route.access_route_id)
+                .map_err(crate::access::Rejection::error)?;
+            let mut ticket = access.begin(key).map_err(crate::access::Rejection::error)?;
+            ticket.admit_websocket(
+                model,
+                self.config.websocket.policy(upstream_protocol, model),
+            )?;
+            ticket.end_reading();
+            Some(ticket)
+        } else {
+            None
+        };
+        if let Some(key) = &self.gateway_key {
+            let supplied =
+                single(req.headers(), "authorization")?.and_then(|s| s.strip_prefix("Bearer "));
+            if !supplied.is_some_and(|s| constant_time_eq(s.as_bytes(), key.as_bytes())) {
+                return Err(crate::access::Rejection::Unauthorized.error());
+            }
+        }
+        let strict = ticket.as_ref().is_some_and(|t| t.requires_metering());
+        let policy = self
+            .config
+            .websocket
+            .policy(upstream_protocol, model)
+            .cloned();
+        let meter = Meter::new(
+            upstream_protocol,
+            model,
+            policy,
+            strict,
+            self.access.is_some(),
+        );
+        let mut bridge = RealtimeBridge::new(
+            protocol,
+            upstream_protocol,
+            model,
+            &format!("restai-ws-{id}"),
+            self.config.max_event_bytes,
+            strict,
+        )?;
+        if strict && let Some(policy) = &meter.policy {
+            bridge.set_output_limit(policy.max_output_tokens)?;
+        }
+        let permit = self
+            .resources
+            .inflight
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Busy)?;
+        let scopes = (
+            route.admission.acquire(self.route_limit)?,
+            route.upstream_admission.acquire(self.upstream_limit)?,
+        );
+        let max = self.config.max_event_bytes;
+        let mut budget = self.resources.bodies.lease();
+        // Two read payloads, transformed JSON payload and two bounded write buffers.
+        budget.resize(
+            max.checked_mul(if bridge.converted() || !route.config.filters.is_empty() {
+                12
+            } else {
+                6
+            })
+            .ok_or(Error::Limit("WebSocket buffer exposure"))?,
+        )?;
+        let ws_config = WebSocketConfig::default()
+            .read_buffer_size(4096)
+            .write_buffer_size(4096)
+            .max_write_buffer_size(max.saturating_add(8192))
+            .max_message_size(Some(max))
+            .max_frame_size(Some(max));
+        let mut url = route.urls[0].clone();
+        if matches!(url.scheme(), "http" | "https") {
+            let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+            url.set_scheme(scheme).map_err(|_| ws_error())?;
+        }
+        if upstream_protocol == Protocol::OpenaiRealtime {
+            url.set_query(None);
+            url.query_pairs_mut().append_pair("model", model);
+        }
+        let mut upstream_request = url.as_str().into_client_request().map_err(|_| ws_error())?;
+        for (key, value) in &route.headers {
+            upstream_request
+                .headers_mut()
+                .insert(key.clone(), value.clone());
+        }
+        let mut context = RequestContext::new(id, route.config.path.clone());
+        context.client_model = model.into();
+        for phase in [Phase::Reading, Phase::Routing, Phase::Connecting] {
+            context.state.advance(phase)?;
+        }
+        let mut hooks = Hooks::new(
+            context,
+            self.registry.filters(&route.config.filters)?,
+            WebSocketSession {
+                client_protocol: protocol.name().into(),
+                upstream_protocol: upstream_protocol.name().into(),
+                model: model.into(),
+            },
+        );
+        timeout(
+            Duration::from_secs(self.config.upstream_header_timeout_secs),
+            hooks.open(),
+        )
+        .await
+        .map_err(|_| Error::Timeout("WebSocket open hooks"))??;
+        let (upstream, _) = timeout(
+            Duration::from_secs(
+                self.config.connect_timeout_secs + self.config.upstream_header_timeout_secs,
+            ),
+            tokio_tungstenite::connect_async_with_config(upstream_request, Some(ws_config), true),
+        )
+        .await
+        .map_err(|_| Error::Timeout("WebSocket upstream handshake"))?
+        .map_err(|_| ws_error())?;
+        let upgrade = hyper::upgrade::on(&mut req);
+        let owner = req
+            .extensions()
+            .get::<Arc<crate::integrations::control::RequestLease>>()
+            .cloned();
+        let connection = req
+            .extensions()
+            .get::<crate::websocket::ConnectionLease>()
+            .cloned();
+        let stop = req
+            .extensions()
+            .get::<crate::websocket::Shutdown>()
+            .map(|s| s.0.clone())
+            .unwrap_or_else(|| self.resources.tasks.stop.clone());
+        let activity = self
+            .resources
+            .tasks
+            .enter(crate::integrations::tasks::Kind::Request);
+        if let Some(o) = &mut observation {
+            o.report.status = 101;
+            o.report.client_model = Some(model.into());
+            o.report.upstream_model = Some(model.into());
+            if let Some(t) = &ticket {
+                let (tenant, key) = t.identity();
+                o.report.tenant_id = Some(tenant);
+                o.report.credential_id = Some(key);
+            }
+        }
+        hooks.ctx.state.advance(Phase::Headers)?;
+        hooks.ctx.state.advance(Phase::Streaming)?;
+        response
+            .headers_mut()
+            .insert("x-request-id", id.to_string().parse().expect("numeric ID"));
+        tokio::spawn(async move {
+            let (_permit, _scopes, _budget, _activity, _owner, _connection) =
+                (permit, scopes, budget, activity, owner, connection);
+            let mut meter = meter;
+            let result = async {
+                let upgraded = timeout(
+                    Duration::from_secs(self.config.header_timeout_secs),
+                    upgrade,
+                )
+                .await
+                .map_err(|_| Error::Timeout("downstream WebSocket Upgrade"))?
+                .map_err(|_| ws_error())?;
+                let downstream = WebSocketStream::from_raw_socket(
+                    hyper_util::rt::TokioIo::new(upgraded),
+                    Role::Server,
+                    Some(ws_config),
+                )
+                .await;
+                self.relay_websocket(
+                    downstream,
+                    upstream,
+                    &mut meter,
+                    &mut ticket,
+                    &stop,
+                    &mut bridge,
+                    &mut hooks,
+                )
+                .await
+            }
+            .await;
+            let complete = meter.complete();
+            if let (Some(ticket), Some(policy)) = (&mut ticket, &meter.policy)
+                && ticket.requires_metering()
+                && let Err(error) =
+                    ticket.websocket_usage(policy, &meter.usage, meter.completed, complete)
+            {
+                ticket.invalidate_usage();
+                tracing::warn!(request_id=id,status=?error.status(),"WebSocket usage could not settle");
+            }
+            if let Some(o) = &mut observation {
+                if let Some(t) = &ticket {
+                    o.usage(t.usage(), t.usage_complete());
+                }
+                if let Err(error) = &result {
+                    o.error(error);
+                }
+                o.finish(if result.is_err() {
+                    Phase::Failed
+                } else if complete {
+                    Phase::Completed
+                } else {
+                    Phase::Cancelled
+                });
+            }
+            let _ = hooks.ctx.state.advance(if result.is_err() {
+                Phase::Failed
+            } else if complete {
+                Phase::Completed
+            } else {
+                Phase::Cancelled
+            });
+            // Async close is best-effort and bounded; Drop still releases per-session VMs/state.
+            let _ = timeout(Duration::from_millis(100), hooks.close()).await;
+            if let Some(observer) = observer {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    observer.on_finish(&hooks.ctx)
+                }));
+            }
+            // Dropping the ticket queues the durable final/unknown record. No content or credentials in logs.
+            drop(ticket);
+            tracing::info!(
+                request_id = id,
+                complete,
+                responses = meter.completed,
+                "WebSocket session finalized"
+            );
+        });
+        Ok(response)
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn relay_websocket<D, U>(
+        &self,
+        mut down: WebSocketStream<D>,
+        mut up: WebSocketStream<U>,
+        meter: &mut Meter,
+        ticket: &mut Option<crate::access::Ticket>,
+        stop: &tokio_util::sync::CancellationToken,
+        bridge: &mut RealtimeBridge,
+        hooks: &mut Hooks,
+    ) -> Result<bool>
+    where
+        D: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let write_timeout = Duration::from_secs(self.config.downstream_write_timeout_secs);
+        let idle = Duration::from_secs(self.config.stream_idle_timeout_secs);
+        let until = Instant::now() + Duration::from_secs(self.config.max_stream_secs);
+        let mut last_progress = Instant::now();
+        let mut bytes = 0u64;
+        let mut messages = 0u64;
+        let mut configured = true;
+        if let Some(initial) = meter.initial()? {
+            configured = false;
+            timeout(
+                write_timeout,
+                up.send(Message::Text(crate::json::to_string(&initial)?.into())),
+            )
+            .await
+            .map_err(|_| Error::Timeout("WebSocket session configuration"))?
+            .map_err(|_| ws_error())?;
+        }
+        let result: Result<bool> = async {
+            for event in bridge.initial()? {
+                timeout(write_timeout,down.send(Message::Text(crate::json::to_string(&event)?.into()))).await
+                    .map_err(|_|Error::Timeout("WebSocket initial greeting"))?.map_err(|_|ws_error())?;
+            }
+            loop {
+                let (client,message) = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(false),
+                    _ = tokio::time::sleep_until(until) => return Err(Error::Timeout("WebSocket lifetime")),
+                    _ = tokio::time::sleep_until(last_progress+idle) => return Err(Error::Timeout("WebSocket idle")),
+                    m = up.next() => (false,m),
+                    m = down.next(), if configured => (true,m),
+                };
+                let Some(message) = message else { return Ok(false); };
+                let message = message.map_err(|_| ws_error())?;
+                if let Message::Close(frame) = &message { return Ok(clean_close(frame)); }
+                if matches!(message,Message::Ping(_) | Message::Pong(_)) {
+                    // RFC6455 control frames are handled independently on each hop.
+                    if client { timeout(write_timeout,down.flush()).await.map_err(|_| Error::Timeout("WebSocket control write"))?.map_err(|_| ws_error())?; }
+                    else { timeout(write_timeout,up.flush()).await.map_err(|_| Error::Timeout("WebSocket control write"))?.map_err(|_| ws_error())?; }
+                    continue;
+                }
+                last_progress=Instant::now();
+                messages=messages.checked_add(1).ok_or(Error::Limit("WebSocket messages"))?;
+                bytes=bytes.checked_add(message.len() as u64).ok_or(Error::Limit("WebSocket bytes"))?;
+                if messages>self.config.websocket.max_session_messages || bytes>self.config.websocket.max_session_bytes {
+                    return Err(Error::Limit("WebSocket session traffic"));
+                }
+                let text = match &message { Message::Text(t) => t.as_bytes(), Message::Binary(b) if !client => b.as_ref(),
+                    _ => return Err(Error::Invalid("vendor WebSocket events must contain JSON, audio is base64 inside events".into())) };
+                let value: Value = match crate::json::from_slice(text) {
+                    Ok(value) => value,
+                    Err(error) => { if !client { meter.poison(); } return Err(error); }
+                };
+                let mut exchange=Duplex::default();
+                if client {
+                    let filtered=tokio::select! {
+                        biased;
+                        _=stop.cancelled()=>return Ok(false),
+                        v=tokio::time::timeout_at(until.min(last_progress+idle),hooks.message(WebSocketDirection::Client,value,self.config.max_event_bytes))=>v.map_err(|_|Error::Timeout("WebSocket client hook"))??,
+                    };
+                    for event in filtered {
+                        let converted=bridge.client(event)?;
+                        exchange.upstream.extend(converted.upstream);exchange.downstream.extend(converted.downstream);
+                        plugin::validate_websocket_messages(&exchange.upstream,self.config.max_event_bytes)?;
+                        plugin::validate_websocket_messages(&exchange.downstream,self.config.max_event_bytes)?;
+                    }
+                } else {
+                    // Financial evidence is consumed before any mutable hook or conversion.
+                    if let Err(error) = meter.server(&value) { meter.poison(); return Err(error); }
+                    if value["type"]=="session.updated" && !configured {
+                        if value.pointer("/session/audio/input/turn_detection").is_none_or(|x| !x.is_null())
+                            || value.pointer("/session/audio/input/transcription").is_some_and(|x|!x.is_null()) {
+                            meter.poison();
+                            return Err(Error::Protocol("provider did not acknowledge funded manual-turn configuration".into()));
+                        }
+                        configured=true;
+                    }
+                    if let (Some(t),Some(p))=(ticket.as_mut(),meter.policy.as_ref()) && t.requires_metering() { t.websocket_usage(p,&meter.usage,meter.completed,false)?; }
+                    if hooks.empty() && !bridge.converted() {
+                        messages=messages.checked_add(1).ok_or(Error::Limit("WebSocket messages"))?;
+                        bytes=bytes.checked_add(message.len() as u64).ok_or(Error::Limit("WebSocket bytes"))?;
+                        if messages>self.config.websocket.max_session_messages || bytes>self.config.websocket.max_session_bytes {return Err(Error::Limit("WebSocket session traffic"));}
+                        timeout(write_timeout,down.send(message)).await.map_err(|_| Error::Timeout("WebSocket downstream write"))?.map_err(|_| ws_error())?;
+                        continue;
+                    }
+                    let filtered=tokio::select! {
+                        biased;
+                        _=stop.cancelled()=>return Ok(false),
+                        v=tokio::time::timeout_at(until.min(last_progress+idle),hooks.message(WebSocketDirection::Upstream,value.clone(),self.config.max_event_bytes))=>v.map_err(|_|Error::Timeout("WebSocket upstream hook"))??,
+                    };
+                    if bridge.converted() {hooks::validate_control(&value,&filtered)?;}
+                    for event in filtered {
+                        let converted=bridge.server(event)?;
+                        exchange.upstream.extend(converted.upstream);exchange.downstream.extend(converted.downstream);
+                        plugin::validate_websocket_messages(&exchange.upstream,self.config.max_event_bytes)?;
+                        plugin::validate_websocket_messages(&exchange.downstream,self.config.max_event_bytes)?;
+                    }
+                }
+                plugin::validate_websocket_messages(&exchange.upstream,self.config.max_event_bytes)?;
+                plugin::validate_websocket_messages(&exchange.downstream,self.config.max_event_bytes)?;
+                for mut event in exchange.upstream {
+                    // Run the provider's immutable model/financial policy AFTER client hooks and conversion.
+                    meter.client(&mut event)?;
+                    let encoded=crate::json::to_vec(&event)?;
+                    if encoded.len()>self.config.max_event_bytes {return Err(Error::Limit("WebSocket transformed event"));}
+                    messages=messages.checked_add(1).ok_or(Error::Limit("WebSocket messages"))?;
+                    bytes=bytes.checked_add(encoded.len() as u64).ok_or(Error::Limit("WebSocket bytes"))?;
+                    if messages>self.config.websocket.max_session_messages || bytes>self.config.websocket.max_session_bytes {return Err(Error::Limit("WebSocket session traffic"));}
+                    if let Some(t)=ticket.as_mut() {t.dispatched();}
+                    timeout(write_timeout,up.send(Message::Text(String::from_utf8(encoded).expect("JSON UTF8").into())))
+                        .await.map_err(|_|Error::Timeout("WebSocket upstream write"))?.map_err(|_|ws_error())?;
+                }
+                for event in exchange.downstream {
+                    let encoded=crate::json::to_string(&event)?;
+                    messages=messages.checked_add(1).ok_or(Error::Limit("WebSocket messages"))?;
+                    bytes=bytes.checked_add(encoded.len() as u64).ok_or(Error::Limit("WebSocket bytes"))?;
+                    if messages>self.config.websocket.max_session_messages || bytes>self.config.websocket.max_session_bytes {return Err(Error::Limit("WebSocket session traffic"));}
+                    timeout(write_timeout,down.send(Message::Text(encoded.into())))
+                        .await.map_err(|_|Error::Timeout("WebSocket downstream write"))?.map_err(|_|ws_error())?;
+                }
+            }
+        }.await;
+        let frame = CloseFrame {
+            code: if result.is_ok() {
+                CloseCode::Normal
+            } else {
+                CloseCode::Policy
+            },
+            reason: if result.is_ok() {
+                "session closed".into()
+            } else {
+                "gateway session policy or upstream failure".into()
+            },
+        };
+        // Bound close handshakes even if one peer stops consuming data.
+        let _ = timeout(write_timeout, async {
+            let _ = down.close(Some(frame.clone())).await;
+            let _ = up.close(Some(frame)).await;
+        })
+        .await;
+        result
+    }
+}

@@ -205,19 +205,59 @@ class Archives(Temporary):
             with self.assertRaises(ValueError):
                 release.package_wasm(self.root, self.output, VERSION)
 
+    def source_files(self):
+        return ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".gitattributes",
+                "src/embed/Cargo.toml", "src/gateway_runtime/Cargo.toml", "src/kernel/Cargo.toml",
+                "vendor/README.md", "vendor/rquickjs-provenance.json",
+                "vendor/rquickjs-core/Cargo.toml", "vendor/rquickjs-core/LICENSE",
+                "vendor/rquickjs-sys/Cargo.toml", "vendor/rquickjs-sys/LICENSE",
+                "vendor/rquickjs-sys/build.rs", "vendor/rquickjs-sys/quickjs/quickjs.c",
+                "vendor/rquickjs-sys/quickjs/LICENSE"]
+
     def test_source_sdk_keeps_workspace_paths_but_excludes_backups_benchmarks_and_untracked_files(self):
-        tracked = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".gitattributes", "src/embed/Cargo.toml", "src/gateway_runtime/Cargo.toml", "src/kernel/Cargo.toml", "src/gateway_runtime/src/config.rs.orig", "docs/benchmarks/large.tar.gz"]
+        tracked = self.source_files() + ["src/gateway_runtime/src/config.rs.orig", "docs/benchmarks/large.tar.gz"]
         for path in tracked:
             self.write(path)
         self.write(".env", "SECRET")
-        with patch.object(release.subprocess, "check_output", return_value="\0".join(tracked).encode()), patch.object(release, "build_info", return_value=b"{}"):
+        with patch.object(release.subprocess, "check_output", return_value="\0".join(tracked).encode()) as query, patch.object(release, "build_info", return_value=b"{}"):
             archive = release.package_source(self.root, self.output, VERSION)
+        self.assertIn("vendor", query.call_args.args[0])
         with tarfile.open(archive) as packed:
             names = packed.getnames()
+            for path in self.source_files():
+                self.assertTrue(any(n.endswith("/" + path) for n in names), path)
             self.assertTrue(any(n.endswith("/src/embed/Cargo.toml") for n in names))
             self.assertTrue(any(n.endswith("/rust-toolchain.toml") for n in names))
             self.assertTrue(any(n.endswith("/.gitattributes") for n in names))
             self.assertFalse(any(n.endswith(".orig") or "/benchmarks/" in n or ".env" in n for n in names))
+
+
+    def test_source_sdk_refuses_untracked_vendored_dependency_or_missing_license(self):
+        tracked = self.source_files()
+        for path in tracked:
+            self.write(path)
+        for missing in ("vendor/rquickjs-core/Cargo.toml", "vendor/rquickjs-core/LICENSE",
+                        "vendor/rquickjs-sys/Cargo.toml", "vendor/rquickjs-sys/quickjs/LICENSE"):
+            with self.subTest(missing=missing):
+                listed = [name for name in tracked if name != missing]
+                with patch.object(release.subprocess, "check_output", return_value="\0".join(listed).encode()):
+                    with self.assertRaisesRegex(ValueError, "source SDK missing"):
+                        release.package_source(self.root, self.output, VERSION)
+
+
+    def test_source_sdk_smoke_uses_a_fresh_target_directory(self):
+        manifest = self.write("Cargo.toml", '[package]\nname="probe"\nversion="0.1.0"\n')
+        release.archive(self.output / release.asset_name("restai-sdk", VERSION, "source"),
+                        {"sdk/Cargo.toml": manifest})
+        with patch.object(release.subprocess, "run") as run:
+            release.smoke_source(self.root, self.output, VERSION)
+        args = run.call_args
+        target = Path(args.kwargs["env"]["CARGO_TARGET_DIR"])
+        self.assertNotEqual(target, self.root / "target")
+        self.assertEqual(target.name, "target")
+        self.assertEqual(target.parent, Path(args.kwargs["cwd"]).parents[1])
+        self.assertEqual(args.args[0], ["cargo", "check", "--locked", "--workspace", "--all-features"])
+        self.assertTrue(args.kwargs["check"])
 
 
 class Verification(Temporary):

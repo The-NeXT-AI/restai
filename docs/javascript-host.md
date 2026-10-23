@@ -133,7 +133,7 @@ context_fields = ["request_id", "billing"] # 省略 = 全部；[] = 不构造上
 billing_events = ["message_start", "message_delta"] # 省略 = 所有 SSE；[] = 不订阅 SSE
 ```
 
-- context_fields 可选 request_id/route/client_model/phase/billing/metadata；仅过滤器的 RequestContext 快照受此投影，protocol encoder 的 model/include_usage context 保持原语义。
+- context_fields 可选 request_id/route/client_model/phase/billing/metadata；仅过滤器的 RequestContext 快照受此投影，protocol encoder 的 model/include_usage context 保持原语义。 inline 用直接 Serde 视图，isolated 用选定字段的拥有所有权快照；两者都不把 JS 对 context 的修改写回 Rust，也不复用上一次可变 JS context。
 - billing_events 是**精确 SSE event 名称**，未命名事件用 `''`。只影响 JS SSE on_billing；普通 JSON 响应仍调用 on_billing，Rust 内置 usage 观察仍覆盖所有事件。
 - 用户自行负责订阅完整性；若供应商在未订阅事件返回费用，该 JS 插件不会提取它。不是宿主暗中按关键词丢掉计费事件。
 - await 计费 fetch 仍产生背压；网络白名单/配额不变，没有后台可靠投递或 exactly-once 扣款。
@@ -156,9 +156,11 @@ export const protocol = {
 
 inline 在调用方 runtime 执行，减少极短钩子调度开销，但 CPU/同步宿主函数会阻塞该网络 worker。隔离不等于硬实时：原生同步函数内部不能被 QuickJS interrupt 抢占，单线程上不同 JS 会话也没有同步 CPU 公平调度保证。
 
-进程只缓存本机当前引擎刚编译的不可变 bytecode：最多 128 项、16 MiB bytecode（另有有限索引开销）。安全 Bundle API 需要 static 数据，因此这部分有意保留至进程退出；满后走源码编译。没有磁盘/网络/用户提供的 bytecode，没有复用可变 context/closure。每个 session 仍创建新 runtime/context 并执行模块顶层；不包含完整 VM 池；CLI 的 `-s reload` 通过重新安装脚本并切换请求快照更新源码，不修改正在使用的 VM。
+进程只缓存本机当前引擎刚编译的不可变 bytecode：累计 16 MiB bytecode 预算（另有每产物元数据和最多 128 项查找索引）。脚本代际直接持有产物，建 VM 的缓存命中路径不再计算源码 SHA256/查全局表；索引淘汰不会使活跃代际失效，也不会阻止新脚本在剩余预算内缓存。安全 Bundle API 需要 static 数据，因此 bytecode 有意保留至进程退出，索引淘汰不回收累计预算；16 MiB 耗尽后仍走源码编译。标准库 loader/桥接模块描述只准备一次，具体模块和全局对象仍在各自 VM 内初始化。没有磁盘/网络/用户提供的 bytecode，没有复用可变 context/closure。每个 session 仍创建新 runtime/context 并执行模块顶层；不包含完整 VM 池；CLI reload 重新安装脚本并切换请求快照，不修改正在使用的 VM。
 
 标准库按 import/首次全局访问惰性加载；只声明空钩子不会先编译所有 crypto/fs/xml/zlib JS。未配置 JS 的路由不创建 VM，原生/native SSE 融合路径保留。
+
+大请求／响应 JSON 的输入桥接共享原始 Rust DOM，不先复制完整 arena；宿主保留内存与 QuickJS heap 分别有界。只有身份可验证、完全未读、原型链没有 `toJSON` 钩子的子树，才直接交给 Rust 输出 visitor；读取／修改后的容器保守回退，未读子树仍可复用。JS 保留旧输入不影响以后 hook 的原始输入；undefined/null 仍保留 Rust 原值，最终输出仍有自己的分配。typed SSE/protocol/context 仍使用有界 arena 所有权路径，但与 JSON 路径一样改用原生惰性数据属性，不再包输入 Proxy。历史共享优化见 [javascript-shared-optimization.md](javascript-shared-optimization.md)，当前引擎补丁和量测见 [javascript-quickjs-native-optimization.md](javascript-quickjs-native-optimization.md)。
 
 性能样本与计量局限见 [performance.md](performance.md)，验收见 [validation.md](validation.md)。
 

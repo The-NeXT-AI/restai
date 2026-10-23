@@ -608,6 +608,8 @@ async fn server_tools_requires_explicit_http_private_and_read_only_grants() {
 fn auth_policy(path: Option<std::path::PathBuf>) -> restai_embed::access::AccessConfig {
     use restai_embed::access::*;
     let accounting = path.map(|journal| AccountingConfig {
+        video_models: vec![],
+        max_video_tasks: 100_000,
         prewarm_accounts: vec![42],
         journal,
         accounts: vec![AccountConfig {

@@ -1,0 +1,12 @@
+{
+  "verified_at": "2026-10-23T11:52:39.356743+08:00",
+  "live_files_verified": 646,
+  "live_changed_files": [],
+  "frozen_before_files": 645,
+  "frozen_after_files": 646,
+  "frozen_source_unchanged": true,
+  "frozen_binary_unchanged": true,
+  "benchmark_wrapper_unchanged": true,
+  "production_files_modified_by_benchmark": [],
+  "user_backup_preserved": true
+}

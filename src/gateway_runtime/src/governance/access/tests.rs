@@ -164,6 +164,8 @@ async fn hot_path_benchmark() {
     let mut p = policy();
     p.tenants[0].account_id = Some(1);
     p.accounting = Some(AccountingConfig {
+        video_models: vec![],
+        max_video_tasks: 100_000,
         prewarm_accounts: vec![1],
         journal: std::env::temp_dir().join(format!(
             "restai-bench-{}-{}.jsonl",
@@ -249,6 +251,8 @@ async fn warmed_funded_admit_and_enqueue_have_zero_allocations() {
     let mut p = policy();
     p.tenants[0].account_id = Some(1);
     p.accounting = Some(AccountingConfig {
+        video_models: vec![],
+        max_video_tasks: 100_000,
         prewarm_accounts: vec![1],
         journal: std::env::temp_dir().join(format!(
             "restai-alloc-{}-{}.jsonl",

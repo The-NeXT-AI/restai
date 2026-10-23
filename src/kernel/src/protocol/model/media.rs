@@ -687,6 +687,7 @@ pub fn reject_shared_references(value: Ref<'_>) -> Result<()> {
                 let wire_container = matches!(
                     key,
                     "messages"
+                        | "generateContentRequest"
                         | "contents"
                         | "content"
                         | "parts"

@@ -33,6 +33,30 @@ cargo run --locked --example custom_plugin -- src/core/examples/plugin.toml
 
 装载 SSE filter 会启用增量 SSE 解析，即使两边协议相同；这会规范化换行和未知 SSE 字段，不再保证 wire byte-exact。模块必须自己判断协议事件，例如 OpenAI 的 `choices: []` usage chunk 和 `[DONE]`。输出扩展受限，但插件本身是可信原生代码，不是隔离沙箱。
 
+## WebSocket 过滤器（Rust / JS）
+
+`openai-responses-ws`、`openai-realtime`、`gemini-live` 及已支持的 OpenAI↔Gemini 实时转换都复用 `Registry::register_module` / 路由 `filters`。为防误用，WS 路由上的每个模块必须显式支持 WS，否则配置拒绝。HTTP/JSON/SSE hooks 不在 WS 上隐式调用。
+
+```rust,ignore
+impl restai::plugin::Filter for MyFilter {
+    fn needs_websocket(&self) -> bool { true }
+    fn on_ws_open(&mut self, ctx: &mut restai::plugin::RequestContext,
+        session: &restai::plugin::WebSocketSession) -> restai::Result<()> {
+        // session: client_protocol/upstream_protocol/model，无认证信息
+        Ok(())
+    }
+    fn on_ws_message(&mut self, ctx: &mut restai::plugin::RequestContext,
+        direction: restai::plugin::WebSocketDirection, message: serde_json::Value)
+        -> restai::Result<Vec<serde_json::Value>> { Ok(vec![message]) }
+    fn on_ws_close(&mut self, ctx: &restai::plugin::RequestContext)
+        -> restai::Result<()> { Ok(()) }
+}
+```
+
+异步实现声明 asynchronous，并覆盖对应 `on_ws_*_async`。open 在上游连接/下游 101 前按顺序执行，message 按顺序处理完整 JSON，可 drop/replace/expand；close 接受后结束时逆序 best-effort 执行，整个链超时 100ms，不能保证取消/握手失败时运行。on_finish 由 RAII 逆序执行，即使任务被取消也会清理持有资源；原生代码仍为受信任模块，不能阻塞线程。
+
+Client 方向在转换前，Upstream 方向在可信用量读取后、转换前。上游计费证据不来自可变 ctx.billing 或脚本；跨协议控制/usage 帧须保持一进一出且完全相同，以免假造终态或丢失 setup。输出最多 64 个 JSON 对象且聚合字节受 max_event_bytes 限制。三种协议的每连接状态独立，Responses 不与语音协议互转。协议、财务与取消边界见 [websocket.md](websocket.md)，JS 签名见 [javascript.md](javascript.md)。
+
 ## 自定义协议
 
 实现公开 `ProtocolAdapter`：
@@ -49,7 +73,7 @@ cargo run --locked --example custom_plugin -- src/core/examples/plugin.toml
 
 StreamDecoder 每次接收完整 `sse::Event`，产生标准 `Delta`；`finish()` 验证 EOF，`is_complete()` 可在收到原生终止标记后请求提前释放上游。StreamEncoder 持有独立请求状态，不能跨连接复用。必须限制工具参数/元数据累积，正确区分 Finish 与 End，不得默默吞掉未知语义。
 
-当前所有适配器都使用固定 POST JSON 上游，未知协议默认采用 Bearer 鉴权。HTTP method 仍固定为 POST；原生适配器现在可通过配置阶段的 `upstream_urls(url, model)`、`upstream_headers(key)` 扩展 stream/non-stream URL 和鉴权头，使用 `validate_client_path` / `path_metadata` 声明 URL 路由元数据，`error_body` 定义脱敏错误 envelope。默认实现保持固定 URL + Bearer 的旧行为，既有实现不必新增方法。未来可以引入版本化 WASM host ABI；当前没有承诺不稳定 Rust dylib ABI。
+当前 HTTP/聊天适配器使用固定 POST JSON 上游（独立 WS transport 见上节），未知协议默认采用 Bearer 鉴权。HTTP method 仍固定为 POST；原生适配器现在可通过配置阶段的 `upstream_urls(url, model)`、`upstream_headers(key)` 扩展 stream/non-stream URL 和鉴权头，使用 `validate_client_path` / `path_metadata` 声明 URL 路由元数据，`error_body` 定义脱敏错误 envelope。默认实现保持固定 URL + Bearer 的旧行为，既有实现不必新增方法。未来可以引入版本化 WASM host ABI；当前没有承诺不稳定 Rust dylib ABI。
 
 协议转换原则是“显式支持的公共子集 + 明确报错 + 同协议透传兜底”，不是声称不同厂商协议无损等价。
 

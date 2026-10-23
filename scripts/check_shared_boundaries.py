@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FORBIDDEN = {
     "restai", "restai-embed", "restai-gateway-runtime", "tokio", "tokio-util",
     "hyper", "hyper-util", "reqwest", "socket2", "rquickjs", "rquickjs-core",
-    "getrandom", "tracing", "toml", "ring", "object_store", "aws-sdk-s3",
+    "getrandom", "tracing", "toml", "ring", "object_store", "aws-sdk-s3", "tokenizers", "minijinja", "minijinja-contrib",
 }
 
 
@@ -15,10 +15,23 @@ FORBIDDEN = {
 SOURCE_LAYOUT = (
     "src/gateway_runtime/src/lib.rs",
     "src/gateway_runtime/src/config/mod.rs",
+    "src/gateway_runtime/src/config/websocket.rs",
+    "src/gateway_runtime/src/gateway/engine/websocket/mod.rs",
+    "src/gateway_runtime/src/gateway/engine/websocket/meter.rs",
+    "src/gateway_runtime/src/governance/access/realtime.rs",
+    "src/kernel/src/billing/realtime.rs",
+    "src/kernel/src/protocol/realtime/mod.rs",
+    "src/kernel/src/protocol/realtime/usage.rs",
     "src/gateway_runtime/src/config/policy.rs",
     "src/gateway_runtime/src/config/secrets.rs",
     "src/gateway_runtime/src/config/byok.rs",
+    "src/gateway_runtime/src/config/simplified.rs",
     "src/gateway_runtime/src/gateway/engine/mod.rs",
+    "src/gateway_runtime/src/gateway/engine/catalog.rs",
+    "src/gateway_runtime/src/gateway/engine/counting.rs",
+    "src/gateway_runtime/src/token_counting/mod.rs",
+    "src/gateway_runtime/src/token_counting/config.rs",
+    "src/gateway_runtime/src/token_counting/local.rs",
     "src/gateway_runtime/src/gateway/engine/operations.rs",
     "src/gateway_runtime/src/gateway/engine/media.rs",
     "src/gateway_runtime/src/storage/mod.rs",
@@ -53,6 +66,7 @@ SOURCE_LAYOUT = (
     "src/kernel/src/codec/events.rs",
     "src/kernel/src/protocol/mod.rs",
     "src/kernel/src/protocol/adapter.rs",
+    "src/kernel/src/protocol/counting.rs",
     "src/kernel/src/protocol/builtin.rs",
     "src/kernel/src/protocol/model/mod.rs",
     "src/kernel/src/protocol/model/media.rs",

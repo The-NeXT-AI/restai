@@ -6,9 +6,9 @@
 
 ## 1. 边界与启用方式
 
-核心 Rust 只内置 OpenAI Chat Completions、Anthropic Messages、Gemini；私有协议由用户实现 JS `protocol` 或 Rust `ProtocolAdapter`，两者都可用作 `client_protocol` / `upstream_protocol`。当前 transport 仍是 POST JSON + HTTP SSE，不包含任意 gRPC/WebSocket/自定义二进制 framing。内置协议可按 Cargo feature 独立裁剪；原生适配器可在路由准备阶段提供 URL/鉴权头，JS 配置仍采用固定上游。
+核心 Rust 只内置 OpenAI Chat Completions、Anthropic Messages、Gemini；私有协议由用户实现 JS `protocol` 或 Rust `ProtocolAdapter`，两者都可用作 `client_protocol` / `upstream_protocol`。JS 自定义协议的 transport 仍是 POST JSON + HTTP SSE，不包含任意 gRPC/WebSocket/自定义二进制 framing。另行实现的 [原生 WebSocket 会话](websocket.md) 支持显式 WS filters，但不经过 JS 聊天 protocol codec 或 SSE hooks。内置协议可按 Cargo feature 独立裁剪；原生适配器可在路由准备阶段提供 URL/鉴权头，JS 配置仍采用固定上游。
 
-默认 feature `javascript` 嵌入 QuickJS（rquickjs 0.12.2）。不需要 Node.js。纯原生构建：
+默认 feature `javascript` 嵌入 QuickJS-NG 0.15.1（rquickjs 0.12.2，含本地原生惰性数据属性补丁）。不需要 Node.js。纯原生构建：
 
 ```sh
 cargo build --locked --no-default-features --features protocols
@@ -160,6 +160,43 @@ export const hooks = {
 
 v1 没有异步 JS `on_finish`：RAII Drop 无法等待网络。Rust `on_finish` 仍可观察完成/失败/取消后的最终 billing；需要最终投递的宿主应自行提供持久化队列/账务服务，不能依赖未 await 的 fetch。
 
+### 按访问惰性输入桥接
+
+插件输入和 `context` 使用自适应桥接：小输入保留直接 Serde → QuickJS 转换；较大的对象/数组使用 QuickJS 原生 AUTOINIT 数据属性，只在读取属性时创建对应 JS 值，子容器继续按需转换。宿主输入不再包装 JS Proxy，真实 Object/Array 保留键、数组长度、原型、描述符与重复访问身份。覆盖/删除未读自有属性可直接丢弃旧值，无需展开全容器；属性定义/冻结仍遵循普通对象语义，数组缩短不会复活旧元素。state 的独立计量 Proxy 和用户创建的 Proxy 不受此项替换影响。
+
+这不是零拷贝，也不是跳过校验：完整输入与 context 仍在执行 hook 前共用字节预算，并检查深度、安全整数。未访问的非法分支同样拒绝。JS 保存旧输入/上下文后，后续 hook 仍读取独立快照，修改不会写回 Rust；返回 undefined 的原样保留规则不变。
+
+QuickJS 不计量 Rust 回调捕获的内存，因此每 VM 另有一个以 `memory_limit` 为上限的宿主快照保留预算，涵盖 arena 容量及保守的回调开销预留；它与 QuickJS heap 预算分别计量，不是总 RSS 上限。快照随最后一个引用/VM 释放；宿主预算不足时回退到原有、由 QuickJS heap 计量的直接桥接，不绕过 `max_value_bytes`。这是额外的有界宿主内存，不应把配置数值理解为两者合计上限。
+
+收益主要面向“大对象、只读取少数字段”。完整遍历仍有快照、逐属性 metadata/回调及输出分配成本，可能比直接桥接慢；未读输出子树可走共享宿主 visitor，不会宣称所有插件自动变快。当前实现、同批对照与限制见 [javascript-quickjs-native-optimization.md](javascript-quickjs-native-optimization.md)，历史 Proxy 实验见 [javascript-lazy-optimization.md](javascript-lazy-optimization.md)。宿主显式 `json.parse/get` 等 API 不因此自动切换为惰性输入。
+
+### WebSocket hooks
+
+三种内置 WS 协议（Responses WS、OpenAI Realtime、Gemini Live）以及已支持的实时跨厂商转换都可用路由 `filters` 挂载以下钩子；旧 JSON/SSE 钩子不自动作用于 WS。
+
+```javascript
+export const hooks = {
+    on_ws_open(info, state, context) {
+        // info = {client_protocol, upstream_protocol, model}，不含凭据
+        state.received = 0;
+    },
+    async on_ws_message({direction, message}, state, context) {
+        // direction = "client" 或 "upstream"；收到该侧的原始厂商 JSON。
+        state.received++;
+        return [message]; // [] 丢弃；[a,b] 扩展；undefined/null 保留原始对象
+    },
+    on_ws_close({phase}, state, context) {
+        state.phase = phase; // best-effort，不是持久财务完成通知
+    }
+};
+```
+
+WS-only 导出有效；每连接持有同一个 VM/state，不同连接不共享模块全局变量。返回必须为对象数组，最多 64 条且聚合字节不超过网关 max_event_bytes；JS 自身 max_value_bytes/超时/实例数等限制仍独立生效。修改 message 后必须返回数组；undefined 不保留对输入对象的原地修改。
+
+上游 usage 先由可信 Rust meter 读取才调用脚本，脚本改写不能篡改结算。跨协议控制帧（setup/终态/usage 等）须原样保留，不允许通过 drop/expand/inject 改变状态机；违规关闭。客户端过滤后还需通过实际供应商模型/计费策略校验。open 可拒绝 101，close 逆序且整个链最多等待 100ms；异常/取消/进程退出并不保证 close 执行，VM 仍走取消安全清理。WS 不调用 HTTP on_billing，不能把 context.billing 当真实 WS 费用。
+
+离线示例：`src/core/examples/websocket-cross.toml`、`src/core/examples/websocket_filter.js`；范围与取消差异见 [websocket.md](websocket.md)。
+
 ### fetch 支持范围
 
 - `fetch(url, {method, headers, body})` 返回 Promise；body 当前只支持字符串，默认 GET。
@@ -214,11 +251,13 @@ export const hooks = {
 - 标准 Rust/Rust stream 继续使用借用融合路径，不为可选 JS 强制构造 Delta/DOM，也不逐 token 装箱原生异步方法。
 - billing 默认关闭。启用时先用 SIMD 字节搜索判断是否可能有 usage，只解析必要事件；不可变输入复制到复用 scratch，不修改透传 wire。
 - Rust→JS 从 Serde 直接创建 JS 对象，不先构造完整中间 DOM 或检查用 JSON Vec；JS→Rust 直接解码 typed 结果，不做 stringify→parse。宿主 JSON API/fetch response.json 使用 simd-json；自写 JSON.parse 仍为 QuickJS 实现。
+- 大型请求／响应 JSON 共享拥有所有权的原始 Rust DOM，按访问生成 JS 属性；未读返回子树可直接从宿主数据解码。首次读取／修改容器即保守取消整棵子树复用；外层用户 Proxy、原型 `toJSON`/getter、输出深度与合并预算仍走正常校验。小输入保持直接桥接；typed SSE/protocol/context 暂不使用这条所有权路径。不是完整零拷贝，详细边界与实测见 [javascript-shared-optimization.md](javascript-shared-optimization.md)。
+- context 投影在脚本安装时准备；inline 直接序列化借用视图，isolated 只复制被选中的字段到拥有所有权的快照，不再先建立完整中间 JSON DOM。每次 hook 的 JS context 仍是新快照；模块保留的旧快照不会被后续请求或 hook 原地更新。
 - state 留在 VM 并按修改增量计量；`restai:state.append` 仅扫描新文本块。输出和 state 仍有合并预算；不能靠删除校验换性能。
 - 默认 isolated 的有界 executor 将 JS/同步宿主 CPU 与网络 reactor 分开；inline 显式牺牲隔离换低调度开销。async 包装不等于 CPU 可抢占。
-- 可信进程内 bytecode cache 最多 128 项/16 MiB，标准库惰性加载。每会话仍有独立 runtime/context/global/closure，执行模块顶层；不加载外部 bytecode，不复用可变 VM；`-s reload` 重新安装源码并切换请求快照，不原地修改活跃 VM。
+- 可信进程内 bytecode 的进程累计预算仍为 16 MiB；128 项查找索引可淘汰，活跃脚本代际直接持有已编译产物，因此超过 128 次脚本更换不再仅因索引已满而永久回退编译。安全 Bundle 要求的静态 bytecode 在进程退出前不回收，索引淘汰不会返还 16 MiB 预算；预算耗尽的新脚本仍走源码编译。内部 state/standard/host/lazy/fetch/call bootstrap 合并为一个可信 bytecode 模块；标准库/loader 描述与不可变配置预计算，标准库实现仍惰性加载。每会话仍有独立 runtime/context/global/closure 并执行模块顶层；不加载外部 bytecode，不复用可变 VM；reload 不原地修改活跃 VM。
 - 请求专用 filter 完成 on_request 后尽早释放 VM。SSE filter/codec 在整条流内复用，不逐 token 创建 VM。可用 on_events/encode_deltas 减少跨语言调用，context_fields/billing_events 避免不必要的快照/事件处理。
 - JS/协议变换仍有对象分配和跨语言复制，默认 isolated 极短热钩子可能因调度变慢；不宣称零拷贝或原生吞吐。实测与模式取舍见 performance.md。
 - 每 VM heap/stack、每钩子执行时间和引擎中断预算、输入/输出/状态大小、事件数量、活跃 VM 数均有界；这些不等于硬实时抢占或整个网关 RSS 上限。
-- 仅安装内置标准库模块加载器，无任意 OS/文件脚本/动态库 loader；fs 只访问显式授权的预打开普通文件，process.env 只含授权快照。嵌入层没有新增自己的 unsafe 代码，QuickJS/rquickjs 等依赖本身含 C/unsafe。
+- 仅安装内置标准库模块加载器，无任意 OS/文件脚本/动态库 loader；fs 只访问显式授权的预打开普通文件，process.env 只含授权快照。runtime crate 仍禁止 unsafe；本地 vendored QuickJS/rquickjs 补丁新增 C 与底层 unsafe FFI，来源、许可证与维护边界见 `vendor/README.md`。
 - Linux/macOS/Windows CI 均配置了默认 JS 与纯 Rust 测试；本次 macOS 结果不代表 Windows 真机执行成功，QuickJS 也需要对应平台 C 工具链。

@@ -43,20 +43,44 @@ shutdown_timeout_secs = 30
 # backend port. Never enable for a directly exposed, unauthenticated gateway.
 # allow_unauthenticated = false
 
-# OpenAI clients -> Anthropic upstream, including SSE/tool calls.
+# Reuse one provider definition across models and client entry points.
+# Choose a model available to your account; this is not a latest-model claim.
+[[providers]]
+name = "anthropic"
+upstream_protocol = "anthropic"
+upstream_url = "https://api.anthropic.com/v1/messages"
+api_key_env = "ANTHROPIC_API_KEY"
+
+# Clients select a public model with: "model": "anthropic/claude-sonnet-4-5".
+# The provider prefix is removed before dispatching upstream.
 [[routes]]
 path = "/v1/chat/completions"
 client_protocol = "openai"
-upstream_protocol = "anthropic"
-upstream_url = "https://api.anthropic.com/v1/messages"
-api_key_env = "ANTHROPIC_API_KEY"
-# Choose a model available to your account. This is an alias, not a latest-model claim.
-upstream_model = "claude-sonnet-4-5"
+models = ["anthropic/claude-sonnet-4-5"]
 
-# Native Anthropic requests; opaque features pass through without conversion.
 [[routes]]
 path = "/v1/messages"
 client_protocol = "anthropic"
-upstream_protocol = "anthropic"
-upstream_url = "https://api.anthropic.com/v1/messages"
-api_key_env = "ANTHROPIC_API_KEY"
+models = ["anthropic/claude-sonnet-4-5"]
+
+# Optional NGINX-inspired access/error logs (independent of observability).
+# See docs/logging.md for rotation, syslog and collector integration.
+# [logging.access]
+# enabled = true
+# format = "json"
+# [[logging.access.output.targets]]
+# type = "file"
+# path = "logs/access.log"
+# max_bytes = 104857600
+# interval_secs = 86400
+# keep = 7
+# [logging.error]
+# enabled = true
+# level = "warn"
+# format = "json"
+# [[logging.error.output.targets]]
+# type = "file"
+# path = "logs/error.log"
+# max_bytes = 104857600
+# interval_secs = 86400
+# keep = 7

@@ -1,3 +1,4 @@
+pub mod websocket;
 use crate::{Error, Result, plugin::Registry};
 use serde::Deserialize;
 use std::{collections::HashSet, net::SocketAddr, path::Path};
@@ -6,8 +7,9 @@ use std::{collections::HashSet, net::SocketAddr, path::Path};
 pub const DEFAULT_CONFIG_PATH: &str = "restai.toml";
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(remote = "Self", default, deny_unknown_fields)]
 pub struct Config {
+    pub websocket: crate::websocket::WebSocketConfig,
     pub listen: SocketAddr,
     pub workers: usize,
     pub max_connections: usize,
@@ -56,13 +58,29 @@ pub struct Config {
     pub access: Option<std::sync::Arc<crate::access::AccessConfig>>,
     pub media_storage: Option<std::sync::Arc<crate::storage::S3Config>>,
     pub routing: crate::routing::RoutingConfig,
+    pub token_counting: crate::token_counting::TokenCountingConfig,
     pub observability: crate::telemetry::ObservabilityConfig,
+    pub logging: crate::logging::LoggingConfig,
     pub routes: Vec<Route>,
     pub javascript: Vec<crate::javascript::ScriptConfig>,
 }
+// Keep the public, normalized Rust configuration unchanged. File-only shorthand
+// is expanded before the strict derived deserializer checks the legacy schema.
+impl<'de> serde::Deserialize<'de> for Config {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        simplified::expand(&mut value).map_err(serde::de::Error::custom)?;
+        Self::deserialize(value).map_err(serde::de::Error::custom)
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
+            websocket: Default::default(),
             listen: "127.0.0.1:8080".parse().expect("literal"),
             workers: 1,
             max_connections: 1024,
@@ -100,7 +118,9 @@ impl Default for Config {
             access: None,
             media_storage: None,
             routing: Default::default(),
+            token_counting: Default::default(),
             observability: Default::default(),
+            logging: Default::default(),
             routes: Vec::new(),
             javascript: Vec::new(),
         }
@@ -121,6 +141,15 @@ pub struct Route {
     pub filters: Vec<String>,
 }
 impl Config {
+    pub(crate) fn video_model(&self, path: &str) -> Option<&crate::access::VideoModelConfig> {
+        self.access
+            .as_ref()?
+            .accounting
+            .as_ref()?
+            .video_models
+            .iter()
+            .find(|m| m.create_route == path || m.resource_routes.iter().any(|p| p == path))
+    }
     pub(crate) fn validate_pool(&self) -> Result<()> {
         if !(1..=16).contains(&self.upstream_pool_shards) {
             return Err(Error::Config("upstream_pool_shards must be 1..=16".into()));
@@ -153,6 +182,10 @@ impl Config {
         Ok(c)
     }
     pub(crate) fn resolve_paths(&mut self, path: &Path) {
+        self.logging
+            .resolve_paths(path.parent().unwrap_or_else(|| Path::new(".")));
+        self.token_counting
+            .resolve_paths(path.parent().unwrap_or_else(|| Path::new(".")));
         if let Some(portal) = self.portal.as_mut() {
             let portal = std::sync::Arc::make_mut(portal);
             if portal.journal.is_relative() {
@@ -199,6 +232,7 @@ impl Config {
         Ok(())
     }
     pub fn validate(&self, registry: &Registry) -> Result<()> {
+        self.websocket.validate(self)?;
         self.validate_listener(self.listen)?;
         if let Some(byok) = &self.byok {
             byok.validate(self, registry)?;
@@ -242,6 +276,7 @@ impl Config {
             }
         }
         self.validate_pool()?;
+        self.token_counting.validate()?;
         if let Some(storage) = &self.media_storage {
             storage.validate(self, registry)?;
         }
@@ -259,6 +294,7 @@ impl Config {
         }
         self.routing.validate(self, registry)?;
         self.observability.validate(self)?;
+        self.logging.validate(self)?;
         if self.javascript.len() > 64 {
             return Err(Error::Config("too many JavaScript modules".into()));
         }
@@ -334,11 +370,16 @@ impl Config {
         if self.routes.is_empty() {
             return Err(Error::Config("at least one route is required".into()));
         }
+        crate::access::accounting::video::validate_routes(self, registry)?;
         let mut paths = HashSet::new();
         for r in &self.routes {
             if !r.path.starts_with('/')
                 || r.path.contains(['?', '#'])
-                || matches!(r.path.as_str(), "/healthz" | "/readyz")
+                || matches!(r.path.as_str(), "/healthz" | "/readyz" | "/v1/models")
+                || !matches!(
+                    crate::protocol::counting::CountEndpoint::parse(&r.path),
+                    Ok(None)
+                )
                 || !paths.insert(&r.path)
             {
                 return Err(Error::Config(format!("invalid/duplicate route {}", r.path)));
@@ -356,6 +397,25 @@ impl Config {
                 .validate_client_path(&r.path)?;
             let upstream = registry.adapter(&r.upstream_protocol)?;
             let client = registry.adapter(&r.client_protocol)?;
+            if let Some(source) = client.websocket_protocol() {
+                let target = upstream.websocket_protocol().ok_or_else(|| {
+                    Error::Config("WebSocket cannot be converted to HTTP/SSE".into())
+                })?;
+                if crate::protocol::realtime::Protocol::parse(&r.client_protocol) != Some(source)
+                    || crate::protocol::realtime::Protocol::parse(&r.upstream_protocol)
+                        != Some(target)
+                    || !source.can_convert(target)
+                {
+                    return Err(Error::Config(
+                        "only audited WS protocol identities and pairs are supported".into(),
+                    ));
+                }
+                registry.validate_websocket_modules(&r.filters)?;
+                continue; // Transport-specific constraints were checked above.
+            }
+            if self.websocket.responses_paths.contains(&r.path) {
+                registry.validate_websocket_modules(&r.filters)?;
+            }
             match (client.operation(), upstream.operation()) {
                 (Some(source), Some(target)) => {
                     if !source.can_convert(target) {
@@ -373,6 +433,7 @@ impl Config {
                     if (source.resource()
                         || source.operation == crate::protocol::operations::Operation::VideoList)
                         && self.access.is_some()
+                        && self.video_model(&r.path).is_none()
                     {
                         return Err(Error::Config("provider resource IDs need host-owned tenant authorization; shared tenant access cannot expose resource operations without an ownership repository".into()));
                     }
@@ -409,8 +470,9 @@ impl Config {
                 a.accounting.is_some() || a.tenants.iter().any(|t| t.tokens_per_minute.is_some())
             });
             let cap = upstream.metering_capabilities();
-            if (strict && !cap.bounded_text_tools)
-                || ((strict || (self.observability.usage && upstream.operation().is_none()))
+            if (strict && self.video_model(&r.path).is_none() && !cap.bounded_text_tools)
+                || (((strict && self.video_model(&r.path).is_none())
+                    || (self.observability.usage && upstream.operation().is_none()))
                     && !cap.trusted_usage)
             {
                 return Err(Error::Config(
@@ -433,6 +495,7 @@ impl Config {
             }
             upstream.upstream_urls(u, r.upstream_model.as_deref())?;
         }
+        self.token_counting.validate_origins(self, registry)?;
         Ok(())
     }
     pub fn validate_secrets(&self) -> Result<()> {
@@ -473,6 +536,7 @@ pub(crate) fn secret(name: &str) -> Result<String> {
 }
 
 mod byok;
+mod simplified;
 pub use byok::{ByokConfig, ByokPrice};
 pub(crate) use byok::{Credential, PreparedByok};
 pub(crate) mod policy;

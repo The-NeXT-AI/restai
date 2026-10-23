@@ -50,6 +50,8 @@ MAJOR.MINOR.(PATCH + github.run_number)
 - **`restai-client-embed-v<VERSION>-wasm32-unknown-unknown.tar.gz`**：baseline / simd 两组 Node 和 Web 生成物、TypeScript 声明和 JS adapters；baseline 是不具备 SIMD 的宿主回退，不会自动替宿主选择。
 - **`restai-sdk-v<VERSION>-source.tar.gz`**：保留 workspace/path dependencies 的 Rust SDK 源码，包含 kernel、gateway runtime、gateway Embed 和客户端 Embed / FFI。普通 Cargo 项目应优先使用这个包，以宿主自己的工具链、features 与依赖图重新编译。
 
+source SDK 同时包含已跟踪的 `vendor/rquickjs-core`、`vendor/rquickjs-sys`、QuickJS C 源码、原始许可证与补丁来源记录，保留相对 path dependency。缺少 vendored manifest 或必需许可证时打包直接失败，不能只打包 workspace 后在下游静默改用未打补丁的 registry 依赖。 解包源码的 smoke 使用独立空构建目录，避免复用其他 checkout 的 Cargo 指纹而误判通过。
+
 共 **20 个产物压缩包**，外加 `release-manifest.json` 与统一 `SHA256SUMS`。每个包内有 `build-info.json`，记录版本、提交 SHA、target 和 `rustc -Vv`。未包含未跟踪文件、本地 .env、账本、target、用户 `.orig` 备份或大体积 benchmark archives。
 
 Windows 使用单一 async acceptor，将已注销 reactor 的非阻塞连接通过有界队列分发到各 current-thread worker；不把共享监听句柄同时放进多个 worker reactor。Unix 保留共享 listener 的 worker 拓扑。

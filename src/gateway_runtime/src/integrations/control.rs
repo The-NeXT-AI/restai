@@ -213,7 +213,13 @@ impl Builder {
                 "embedded telemetry report_file must be absolute".into(),
             ));
         }
-        let config = self.config.legacy(&auth);
+        if self.config.logging.file_paths().any(|p| !p.is_absolute()) {
+            return Err(Error::Config(
+                "embedded logging file paths must be absolute".into(),
+            ));
+        }
+        let mut config = self.config.legacy(&auth);
+        resolve_tokenizer_paths(&mut config, self.base_dir.as_ref())?;
         let mut base_registry = self.registry;
         if let Some(tools) = self.tool_config {
             base_registry.register_server_tools(tools)?;
@@ -261,6 +267,28 @@ impl Builder {
         })
     }
 }
+fn resolve_tokenizer_paths(
+    config: &mut crate::config::Config,
+    base: Option<&PathBuf>,
+) -> Result<()> {
+    if let Some(base) = base {
+        if !base.is_absolute() {
+            return Err(Error::Config("base_dir must be absolute".into()));
+        }
+        config.token_counting.resolve_paths(base);
+    }
+    if config.token_counting.tokenizers.iter().any(|t| {
+        std::iter::once(&t.path)
+            .chain(t.tokenizer_config.iter())
+            .chain(t.chat_template.iter())
+            .any(|p| !p.is_absolute())
+    }) {
+        return Err(Error::Config(
+            "embedded tokenizer paths require absolute paths or an explicit base_dir".into(),
+        ));
+    }
+    Ok(())
+}
 async fn install_registry(
     base: &Registry,
     config: &crate::config::Config,
@@ -296,6 +324,12 @@ fn capabilities(config: &GatewayConfig) -> Capabilities {
     if WireProtocol::Gemini.is_enabled() {
         compiled_protocols.push("gemini-interactions");
     }
+    compiled_protocols.extend(
+        crate::protocol::realtime::Protocol::all()
+            .into_iter()
+            .filter(|p| p.enabled())
+            .map(|p| p.name()),
+    );
     let mut configured_protocols: Vec<_> = config
         .routes
         .iter()
@@ -342,7 +376,7 @@ impl EmbeddedGateway {
     }
     /// Errors before headers are mapped to sanitized HTTP responses. Response
     /// body errors remain transport errors; dropping a request future cancels it.
-    pub async fn handle<B>(&self, request: Request<B>) -> Response<GatewayBody>
+    pub async fn handle<B>(&self, mut request: Request<B>) -> Response<GatewayBody>
     where
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Send,
@@ -381,6 +415,8 @@ impl EmbeddedGateway {
                 .map(|body| GatewayBody::new(body, Some(lease), self.inner.tasks.stop.clone()));
             }
         }
+        // Upgraded sockets must pin the instance/generation beyond the empty 101 body.
+        request.extensions_mut().insert(lease.clone());
         let response = tokio::select! {
             biased;
             _ = self.inner.tasks.stop.cancelled() => None,
@@ -396,6 +432,45 @@ impl EmbeddedGateway {
     }
 }
 impl GatewayControl {
+    /// Trusted host-only inspection. Never expose this method without administrator auth.
+    pub async fn video_task(&self, reservation: &str) -> Result<crate::access::VideoJob> {
+        let ledger = self
+            .inner
+            .resources
+            .access
+            .lock()
+            .map_err(|_| Error::Busy)?
+            .as_ref()
+            .and_then(|a| a.video_accounting())
+            .ok_or_else(|| {
+                Error::Unsupported("native video accounting is not configured".into())
+            })?;
+        ledger.inspect_video(reservation).await
+    }
+    /// Evidence-backed, immutable resolution of an unresolved reservation. Peta = 10^-15.
+    /// This is a privileged financial write; callers must enforce administrator authorization.
+    pub async fn reconcile_video(
+        &self,
+        reservation: &str,
+        charge_peta: &str,
+        evidence: &str,
+    ) -> Result<crate::access::VideoJob> {
+        let ledger = self
+            .inner
+            .resources
+            .access
+            .lock()
+            .map_err(|_| Error::Busy)?
+            .as_ref()
+            .and_then(|a| a.video_accounting())
+            .ok_or_else(|| {
+                Error::Unsupported("native video accounting is not configured".into())
+            })?;
+        ledger
+            .reconcile_video(reservation, charge_peta, evidence)
+            .await
+    }
+
     pub fn metrics(&self) -> String {
         self.inner.live.load().as_ref().map_or_else(
             || self.inner.resources.telemetry.render(),
@@ -548,7 +623,13 @@ impl GatewayControl {
                 "embedded telemetry report_file must be absolute".into(),
             ));
         }
-        let config = next.legacy(&self.inner.auth);
+        if next.logging.file_paths().any(|p| !p.is_absolute()) {
+            return Err(Error::Config(
+                "embedded logging file paths must be absolute".into(),
+            ));
+        }
+        let mut config = next.legacy(&self.inner.auth);
+        resolve_tokenizer_paths(&mut config, self.inner.base_dir.as_ref())?;
         // Cancellation drops candidate async preparation, never the published snapshot.
         let (registry, secrets) = tokio::select! {
             biased;

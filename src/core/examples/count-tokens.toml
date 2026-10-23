@@ -1,0 +1,28 @@
+# Fully offline local-tokenizer demo. The tiny tokenizer is a test fixture,
+# NOT a tokenizer for any production model. Replace paths/model with your model.
+listen = "127.0.0.1:8080"
+
+[[providers]]
+name = "local"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:8000/v1/chat/completions"
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+models = ["local/tiny"]
+
+[[token_counting.tokenizers]]
+id = "tiny-demo"
+path = "../../embed/tests/fixtures/tokenizers/tiny/tokenizer.json"
+models = ["local/tiny"]
+# Defaults to sibling tokenizer_config.json / chat_template.jinja.
+# tokenizer_config = "/absolute/path/to/tokenizer_config.json"
+# chat_template = "/absolute/path/to/chat_template.jinja"
+add_generation_prompt = true
+# template_kwargs = { enable_thinking = false }
+
+# POST /v1/chat/completions/count_tokens:
+# {"model":"local/tiny","messages":[{"role":"user","content":"hello world"}]}
+# -> {"object":"chat.completion.input_tokens","input_tokens":4}
+# The count call stays local and does not require the inference server on 8000.

@@ -15,7 +15,7 @@ use ring::{
 };
 use rquickjs::{
     Ctx, IntoJs, Object, TypedArray, Value,
-    loader::{BuiltinLoader, BuiltinResolver},
+    loader::{BuiltinResolver, ImportAttributes, Loader, Resolver},
     prelude::{Func, Promised},
 };
 use serde_json::{Value as Json, json};
@@ -25,7 +25,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -35,6 +35,15 @@ use tokio_util::sync::CancellationToken;
 
 fn err(message: impl std::fmt::Display) -> rquickjs::Error {
     rquickjs::Error::new_from_js_message("standard library", "value", message.to_string())
+}
+
+// Borrow engine-owned text for synchronous native operations, rather than
+// allocating a Rust String for every operation/encoding/data argument. Check
+// UTF-8 explicitly: QuickJS can represent lone surrogates as WTF-8.
+fn text(value: rquickjs::String<'_>) -> rquickjs::Result<rquickjs::CString<'_>> {
+    let text = value.to_cstring()?;
+    std::str::from_utf8(text.as_bytes()).map_err(err)?;
+    Ok(text)
 }
 
 enum Output {
@@ -56,7 +65,7 @@ impl<'js> IntoJs<'js> for Output {
             Self::Number(v) => v.into_js(ctx),
             Self::Signed(v) => v.into_js(ctx),
             Self::Bool(v) => v.into_js(ctx),
-            Self::Json(v) => super::engine::to_js(ctx, &v, 0).map_err(err),
+            Self::Json(v) => super::host_json::to_js(ctx, &v).map_err(err),
             Self::Null => Ok(Value::new_null(ctx.clone())),
         }
     }
@@ -70,7 +79,7 @@ struct Grant {
 /// Resolved once at installation: scripts never resolve user-supplied OS paths.
 pub(super) struct Capabilities {
     files: HashMap<String, Arc<Grant>>,
-    env: Json,
+    process: Json,
     // Shared across VMs; cancellation cannot release an in-flight OS operation.
     slots: Arc<Semaphore>,
 }
@@ -116,9 +125,21 @@ impl Capabilities {
                 env.insert(name.clone(), Json::String(value));
             }
         }
+        let platform = match std::env::consts::OS {
+            "macos" => "darwin",
+            "windows" => "win32",
+            p => p,
+        };
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "x64",
+            "x86" => "ia32",
+            p => p,
+        };
+        let process = json!({"env":env,"pid":std::process::id(),"platform":platform,"arch":arch,"version":env!("CARGO_PKG_VERSION"),"versions":{"restai":env!("CARGO_PKG_VERSION"),"rquickjs":"0.12.2"}});
         Ok(Arc::new(Self {
             files,
-            env: Json::Object(env),
+            process,
             slots: Arc::new(Semaphore::new(config.filesystem.max_concurrent)),
         }))
     }
@@ -225,10 +246,10 @@ impl Native {
         self.check(len)?;
         Ok(v)
     }
-    fn encode(&self, text: String, encoding: String) -> rquickjs::Result<Output> {
+    fn encode(&self, text: &str, encoding: &str) -> rquickjs::Result<Output> {
         self.check(text.len())?;
-        let out = match encoding.as_str() {
-            "utf8" => text.into_bytes(),
+        let out = match encoding {
+            "utf8" => text.as_bytes().to_vec(),
             "utf16le" => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
             "latin1" | "ascii" => text.encode_utf16().map(|n| n as u8).collect(),
             "hex" => {
@@ -266,10 +287,10 @@ impl Native {
     }
     fn call(
         &self,
-        op: String,
+        op: &str,
         a: TypedArray<'_, u8>,
         b: TypedArray<'_, u8>,
-        arg: String,
+        arg: &str,
         n: i32,
         flag: bool,
     ) -> rquickjs::Result<Output> {
@@ -279,7 +300,7 @@ impl Native {
         self.check(arg.len())?;
         let id = usize::try_from(n).unwrap_or(usize::MAX);
         let output_limit = if matches!(
-            op.as_str(),
+            op,
             "deflate" | "deflateRaw" | "gzip" | "inflate" | "inflateRaw" | "gunzip"
         ) && !arg.is_empty()
         {
@@ -287,45 +308,17 @@ impl Native {
         } else {
             self.limit
         };
-        let result = match op.as_str() {
-            "decode" => Output::Text(match arg.as_str() {
-                "utf8" => String::from_utf8_lossy(a).into_owned(),
-                "utf16le" => String::from_utf16_lossy(
-                    &a.chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .collect::<Vec<_>>(),
-                ),
-                "latin1" => a.iter().map(|n| char::from(*n)).collect(),
-                "ascii" => a.iter().map(|n| char::from(*n & 127)).collect(),
-                "hex" => {
-                    self.check(a.len().saturating_mul(2))?;
-                    const HEX: &[u8] = b"0123456789abcdef";
-                    let mut s = String::with_capacity(a.len() * 2);
-                    for v in a {
-                        s.push(HEX[(v >> 4) as usize] as char);
-                        s.push(HEX[(v & 15) as usize] as char);
-                    }
-                    s
-                }
-                "base64" => {
-                    self.check(a.len().div_ceil(3).saturating_mul(4))?;
-                    STANDARD.encode(a)
-                }
-                "base64url" => {
-                    self.check(a.len().div_ceil(3).saturating_mul(4))?;
-                    URL_SAFE_NO_PAD.encode(a)
-                }
-                _ => return Err(err("unsupported Buffer encoding")),
-            }),
+        let result = match op {
+            "decode" => return self.decode(a, arg),
             "random" => {
                 self.check(id)?;
                 let mut out = vec![0; id];
                 SystemRandom::new().fill(&mut out).map_err(err)?;
                 Output::Bytes(out)
             }
-            "digest" => Output::Bytes(digest::digest(algorithm(&arg)?, a).as_ref().to_vec()),
+            "digest" => Output::Bytes(digest::digest(algorithm(arg)?, a).as_ref().to_vec()),
             "hmac" => Output::Bytes(
-                hmac::sign(&hmac::Key::new(hmac_algorithm(&arg)?, b), a)
+                hmac::sign(&hmac::Key::new(hmac_algorithm(arg)?, b), a)
                     .as_ref()
                     .to_vec(),
             ),
@@ -348,39 +341,12 @@ impl Native {
                 }
                 Output::Bool(bool::from(a.ct_eq(b)))
             }
-            "hash_new" | "hmac_new" => {
-                let mut hashes = self.hashes.lock().map_err(err)?;
-                if hashes.len() >= 64 {
-                    return Err(err("too many live hash contexts"));
-                }
-                let context = if op == "hash_new" {
-                    HashContext::Hash(digest::Context::new(algorithm(&arg)?))
-                } else {
-                    HashContext::Hmac(hmac::Context::with_key(&hmac::Key::new(
-                        hmac_algorithm(&arg)?,
-                        b,
-                    )))
-                };
-                let id = self.next.fetch_add(1, Ordering::Relaxed);
-                hashes.insert(id, context);
-                Output::Number(id)
-            }
+            "hash_new" | "hmac_new" => return self.hash_new(arg, (op == "hmac_new").then_some(b)),
             "hash_update" => {
                 self.hash_update(id, a)?;
                 Output::Null
             }
-            "hash_finish" => {
-                let h = self
-                    .hashes
-                    .lock()
-                    .map_err(err)?
-                    .remove(&id)
-                    .ok_or_else(|| err("invalid or finalized hash"))?;
-                Output::Bytes(match h {
-                    HashContext::Hash(h) => h.finish().as_ref().to_vec(),
-                    HashContext::Hmac(h) => h.sign().as_ref().to_vec(),
-                })
-            }
+            "hash_finish" => return self.hash_finish(id),
             "decoder_label" => {
                 let enc = encoding_rs::Encoding::for_label(arg.as_bytes())
                     .filter(|e| *e != encoding_rs::REPLACEMENT)
@@ -444,7 +410,7 @@ impl Native {
                     0..=9 => Compression::new(n as u32),
                     _ => return Err(err("compression level must be -1..9")),
                 };
-                Output::Bytes(match op.as_str() {
+                Output::Bytes(match op {
                     "deflate" => bounded_read(ZlibEncoder::new(a, level), output_limit)?,
                     "deflateRaw" => bounded_read(DeflateEncoder::new(a, level), output_limit)?,
                     _ => bounded_read(GzEncoder::new(a, level), output_limit)?,
@@ -455,13 +421,79 @@ impl Native {
             "gunzip" => Output::Bytes(bounded_read(MultiGzDecoder::new(a), output_limit)?),
             "xml" => Output::Json(xml(a, self.limit)?),
             "unescape" => Output::Text(
-                percent_encoding::percent_decode_str(&arg)
+                percent_encoding::percent_decode_str(arg)
                     .decode_utf8_lossy()
                     .into_owned(),
             ),
             _ => return Err(err("unknown native standard library operation")),
         };
         self.output(result)
+    }
+    fn decode(&self, a: &[u8], encoding: &str) -> rquickjs::Result<Output> {
+        self.check(a.len())?;
+        self.check(encoding.len())?;
+        let result = Output::Text(match encoding {
+            "utf8" => String::from_utf8_lossy(a).into_owned(),
+            "utf16le" => String::from_utf16_lossy(
+                &a.chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect::<Vec<_>>(),
+            ),
+            "latin1" => a.iter().map(|n| char::from(*n)).collect(),
+            "ascii" => a.iter().map(|n| char::from(*n & 127)).collect(),
+            "hex" => {
+                self.check(a.len().saturating_mul(2))?;
+                const HEX: &[u8] = b"0123456789abcdef";
+                let mut s = String::with_capacity(a.len() * 2);
+                for v in a {
+                    s.push(HEX[(v >> 4) as usize] as char);
+                    s.push(HEX[(v & 15) as usize] as char);
+                }
+                s
+            }
+            "base64" => {
+                self.check(a.len().div_ceil(3).saturating_mul(4))?;
+                STANDARD.encode(a)
+            }
+            "base64url" => {
+                self.check(a.len().div_ceil(3).saturating_mul(4))?;
+                URL_SAFE_NO_PAD.encode(a)
+            }
+            _ => return Err(err("unsupported Buffer encoding")),
+        });
+        self.output(result)
+    }
+    fn hash_new(&self, algorithm_name: &str, key: Option<&[u8]>) -> rquickjs::Result<Output> {
+        self.check(algorithm_name.len())?;
+        if let Some(key) = key {
+            self.check(key.len())?;
+        }
+        let mut hashes = self.hashes.lock().map_err(err)?;
+        if hashes.len() >= 64 {
+            return Err(err("too many live hash contexts"));
+        }
+        let context = match key {
+            None => HashContext::Hash(digest::Context::new(algorithm(algorithm_name)?)),
+            Some(key) => HashContext::Hmac(hmac::Context::with_key(&hmac::Key::new(
+                hmac_algorithm(algorithm_name)?,
+                key,
+            ))),
+        };
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        hashes.insert(id, context);
+        Ok(Output::Number(id))
+    }
+    fn hash_finish(&self, id: usize) -> rquickjs::Result<Output> {
+        let h = self
+            .hashes
+            .lock()
+            .map_err(err)?
+            .remove(&id)
+            .ok_or_else(|| err("invalid or finalized hash"))?;
+        self.output(Output::Bytes(match h {
+            HashContext::Hash(h) => h.finish().as_ref().to_vec(),
+            HashContext::Hmac(h) => h.sign().as_ref().to_vec(),
+        }))
     }
     fn hash_update(&self, id: usize, data: &[u8]) -> rquickjs::Result<()> {
         self.check(data.len())?;
@@ -557,62 +589,74 @@ fn xml(data: &[u8], limit: usize) -> rquickjs::Result<Json> {
     node(doc.root_element(), 0, &mut budget)
 }
 
-pub(super) fn loader() -> (BuiltinResolver, BuiltinLoader) {
-    let mut resolver = BuiltinResolver::default();
-    let mut loader = BuiltinLoader::default();
-    for (name, exports) in [
-        ("buffer", "Buffer"),
-        (
-            "crypto",
-            "createHash,createHmac,randomBytes,randomFillSync,timingSafeEqual,webcrypto",
-        ),
-        ("fs", "promises,readFile,writeFile,appendFile,stat"),
-        (
-            "querystring",
-            "parse,stringify,escape,unescape,encode,decode",
-        ),
-        (
-            "xml",
-            "parse,c14n,exclusiveC14n,serialize,serializeToString",
-        ),
-        (
-            "zlib",
-            "deflateSync,deflateRawSync,inflateSync,inflateRawSync,gzipSync,gunzipSync,constants",
-        ),
-        ("process", "env,pid,platform,arch,version,versions"),
-        ("util", "TextEncoder,TextDecoder"),
-    ] {
-        for alias in [name.to_string(), format!("node:{name}")] {
-            resolver.add_module(&alias);
-            let source = format!(
-                "__stdLoad('{name}');const m=globalThis.__stdModules['{name}'];export default m;export const {{{exports}}}=m;"
-            );
-            loader.add_module(alias, source.into_bytes());
+struct Modules {
+    resolver: Mutex<BuiltinResolver>,
+    programs: HashMap<&'static str, Arc<super::cache::Program>>,
+}
+pub(super) struct ModuleResolver(Arc<Modules>);
+pub(super) struct ModuleLoader(Arc<Modules>);
+impl Resolver for ModuleResolver {
+    fn resolve<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        self.0
+            .resolver
+            .lock()
+            .map_err(err)?
+            .resolve(ctx, base, name, attributes)
+    }
+}
+impl Loader for ModuleLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<rquickjs::Module<'js>> {
+        self.0
+            .programs
+            .get(name)
+            .ok_or_else(|| rquickjs::Error::new_loading(name))?
+            .declare(ctx)
+    }
+}
+pub(super) fn loader() -> (ModuleResolver, ModuleLoader) {
+    static MODULES: OnceLock<Arc<Modules>> = OnceLock::new();
+    let modules=MODULES.get_or_init(||{
+        let mut resolver=BuiltinResolver::default();
+        let mut programs=HashMap::new();
+        for (name,alias,exports) in [
+            ("buffer","node:buffer","Buffer"),
+            ("crypto","node:crypto","createHash,createHmac,randomBytes,randomFillSync,timingSafeEqual,webcrypto"),
+            ("fs","node:fs","promises,readFile,writeFile,appendFile,stat"),
+            ("querystring","node:querystring","parse,stringify,escape,unescape,encode,decode"),
+            ("xml","node:xml","parse,c14n,exclusiveC14n,serialize,serializeToString"),
+            ("zlib","node:zlib","deflateSync,deflateRawSync,inflateSync,inflateRawSync,gzipSync,gunzipSync,constants"),
+            ("process","node:process","env,pid,platform,arch,version,versions"),
+            ("util","node:util","TextEncoder,TextDecoder"),
+        ] {
+            let source:Arc<str>=format!("__stdLoad('{name}');const m=globalThis.__stdModules['{name}'];export default m;export const {{{exports}}}=m;").into();
+            for path in [name,alias] {
+                resolver.add_module(path);
+                programs.insert(path,super::cache::Program::prepare(path,source.clone()));
+            }
         }
-    }
-    for (name, source) in [
-        (
-            "restai:json",
-            "const m=__hostModules.json;export default m;export const {parse,stringify,get,raw,pick,pickRaw,replace,wrap}=m;",
-        ),
-        (
-            "restai:protocol",
-            "const m=__hostModules.protocols;export default m;export const {convertRequest,convertResponse,decodeRequest,encodeRequest,decodeResponse,encodeResponse,createDecoder,createEncoder,createTranscoder}=m;",
-        ),
-        (
-            "restai",
-            "export const {json,protocols,state}=__hostModules;export default __hostModules;",
-        ),
-    ] {
-        resolver.add_module(name);
-        loader.add_module(name, source.as_bytes().to_vec());
-    }
-    resolver.add_module("restai:state");
-    loader.add_module(
-        "restai:state",
-        b"const m=__hostModules.state;export default m;export const {append}=m;".to_vec(),
-    );
-    (resolver, loader)
+        for (name,source) in [
+            ("restai:json","const m=__hostModules.json;export default m;export const {parse,stringify,get,raw,pick,pickRaw,replace,wrap}=m;"),
+            ("restai:protocol","const m=__hostModules.protocols;export default m;export const {convertRequest,convertResponse,decodeRequest,encodeRequest,decodeResponse,encodeResponse,createDecoder,createEncoder,createTranscoder}=m;"),
+            ("restai","export const {json,protocols,state}=__hostModules;export default __hostModules;"),
+            ("restai:state","export const {append}=__hostModules.state;export default __hostModules.state;"),
+        ] {
+            resolver.add_module(name);
+            programs.insert(name,super::cache::Program::prepare(name,Arc::from(source)));
+        }
+        Arc::new(Modules{resolver:Mutex::new(resolver),programs})
+    }).clone();
+    (ModuleResolver(modules.clone()), ModuleLoader(modules))
 }
 
 pub(super) fn install(
@@ -631,18 +675,18 @@ pub(super) fn install(
     let n = native.clone();
     ctx.globals().set(
         "__stdEncode",
-        Func::from(move |s: String, e: String| n.encode(s, e)),
+        Func::from(move |s: rquickjs::String, e: rquickjs::String| n.encode(&text(s)?, &text(e)?)),
     )?;
     let n = native.clone();
     ctx.globals().set(
         "__stdNative",
         Func::from(
-            move |op: String,
+            move |op: rquickjs::String,
                   a: TypedArray<'_, u8>,
                   b: TypedArray<'_, u8>,
-                  arg: String,
+                  arg: rquickjs::String,
                   id: i32,
-                  flag: bool| n.call(op, a, b, arg, id, flag),
+                  flag: bool| n.call(&text(op)?, a, b, &text(arg)?, id, flag),
         ),
     )?;
     let n = native.clone();
@@ -659,32 +703,42 @@ pub(super) fn install(
     let n = native.clone();
     ctx.globals().set(
         "__stdUtf8Length",
-        Func::from(move |text: String| -> rquickjs::Result<usize> {
-            n.check(text.len())?;
-            Ok(text.len())
+        Func::from(move |s: rquickjs::String| -> rquickjs::Result<usize> {
+            let s = text(s)?;
+            n.check(s.len())?;
+            Ok(s.len())
         }),
     )?;
     let n = native.clone();
     ctx.globals().set(
         "__stdHashText",
-        Func::from(move |id: usize, text: String| n.hash_update(id, text.as_bytes())),
+        Func::from(move |id: usize, s: rquickjs::String| n.hash_update(id, text(s)?.as_bytes())),
+    )?;
+    let n = native.clone();
+    ctx.globals().set(
+        "__stdDecode",
+        Func::from(move |a: TypedArray<'_, u8>, e: rquickjs::String| {
+            n.decode(bytes(&a)?, &text(e)?)
+        }),
+    )?;
+    let n = native.clone();
+    ctx.globals().set(
+        "__stdHashNew",
+        Func::from(
+            move |e: rquickjs::String, key: TypedArray<'_, u8>, keyed: bool| {
+                n.hash_new(&text(e)?, keyed.then_some(bytes(&key)?))
+            },
+        ),
+    )?;
+    let n = native.clone();
+    ctx.globals().set(
+        "__stdHashFinish",
+        Func::from(move |id: usize| n.hash_finish(id)),
     )?;
     ctx.globals().set("__stdLimit", config.max_value_bytes)?;
-    let platform = match std::env::consts::OS {
-        "macos" => "darwin",
-        "windows" => "win32",
-        p => p,
-    };
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "x64",
-        "x86" => "ia32",
-        p => p,
-    };
-    let process = json!({"env":caps.env,"pid":std::process::id(),"platform":platform,"arch":arch,"version":env!("CARGO_PKG_VERSION"),"versions":{"restai":env!("CARGO_PKG_VERSION"),"rquickjs":"0.12.2"}});
     ctx.globals().set(
         "__stdProcess",
-        super::engine::to_js(ctx, &process, 0).map_err(err)?,
+        super::host_json::to_js(ctx, &caps.process).map_err(err)?,
     )?;
     let filesystem = Arc::new(Filesystem {
         caps,
@@ -709,11 +763,7 @@ pub(super) fn install(
         }),
     )?;
     ctx.globals().set("__stdLoad", Func::from(load_standard))?;
-    ctx.eval::<(),_>(r#"
-        globalThis.__stdModules=Object.create(null);
-        for(const [name,module] of [['Buffer','buffer'],['TextEncoder','util'],['TextDecoder','util'],['crypto','crypto'],['process','process']])
-            Object.defineProperty(globalThis,name,{configurable:true,get(){__stdLoad(module);return globalThis[name];}});
-    "#)
+    Ok(())
 }
 
 struct Filesystem {
@@ -828,37 +878,52 @@ fn load_standard(ctx: Ctx<'_>, name: String) -> rquickjs::Result<()> {
         for name in ["Buffer", "TextEncoder", "TextDecoder"] {
             ctx.globals().remove(name)?;
         }
-        super::cache::eval(
+        super::cache::eval!(
             &ctx,
             "restai-stdlib-core",
             include_str!("scripts/stdlib/core.js"),
         )?;
     }
-    let source = match name.as_str() {
-        "buffer" | "util" => return Ok(()),
+    match name.as_str() {
+        "buffer" | "util" => Ok(()),
         "crypto" => {
             ctx.globals().remove("crypto")?;
-            include_str!("scripts/stdlib/crypto.js")
+            super::cache::eval!(
+                &ctx,
+                "restai-stdlib-crypto",
+                include_str!("scripts/stdlib/crypto.js")
+            )
         }
         "process" => {
             ctx.globals().remove("process")?;
-            include_str!("scripts/stdlib/process.js")
+            super::cache::eval!(
+                &ctx,
+                "restai-stdlib-process",
+                include_str!("scripts/stdlib/process.js")
+            )
         }
-        "fs" => include_str!("scripts/stdlib/fs.js"),
-        "querystring" => include_str!("scripts/stdlib/querystring.js"),
-        "xml" => include_str!("scripts/stdlib/xml.js"),
-        "zlib" => include_str!("scripts/stdlib/zlib.js"),
-        _ => return Err(err("unknown built-in module")),
-    };
-    let module = match name.as_str() {
-        "crypto" => "restai-stdlib-crypto",
-        "process" => "restai-stdlib-process",
-        "fs" => "restai-stdlib-fs",
-        "querystring" => "restai-stdlib-querystring",
-        "xml" => "restai-stdlib-xml",
-        _ => "restai-stdlib-zlib",
-    };
-    super::cache::eval(&ctx, module, source)
+        "fs" => super::cache::eval!(
+            &ctx,
+            "restai-stdlib-fs",
+            include_str!("scripts/stdlib/fs.js")
+        ),
+        "querystring" => super::cache::eval!(
+            &ctx,
+            "restai-stdlib-querystring",
+            include_str!("scripts/stdlib/querystring.js")
+        ),
+        "xml" => super::cache::eval!(
+            &ctx,
+            "restai-stdlib-xml",
+            include_str!("scripts/stdlib/xml.js")
+        ),
+        "zlib" => super::cache::eval!(
+            &ctx,
+            "restai-stdlib-zlib",
+            include_str!("scripts/stdlib/zlib.js")
+        ),
+        _ => Err(err("unknown built-in module")),
+    }
 }
 
 #[cfg(test)]

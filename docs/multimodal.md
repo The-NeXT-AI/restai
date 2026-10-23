@@ -93,10 +93,10 @@ base64 做无解码分配的字母表、padding 和 padding bits 校验；显式
 - 鉴权在读上传体之前；图片/音频/视频共享执行与 origin 限额、连接池和取消/shutdown 跟踪。非幂等生成请求派发一次；不自动重试、轮询、remix 或下载另一个 URL。
 - 超过 `json_offload_threshold_bytes` 的跨协议媒体 JSON/音频封装进入共享有界 JSON job 池；取消调用后任务的真实预算保留到 CPU 工作结束。
 - 二进制输出按拉取转发，不全量 JSON 化；已知长度的末帧与未知长度的所有未消费帧都保留生命周期。EOF 不代表客户端已消费完；不会提前归还并发容量。
-- **没有内置持久化资源归属库。** 使用 `Config.access` 共享 provider 凭证时，resource/list 路由及状态/file ID 引用默认拒绝；视频创建路由的 GET 列表同样拒绝。HostManaged 或单主体 API key 挂载资源端点时，宿主必须校验资源归属，并在入网关前鉴权。不能把一个 provider job ID 当作租户授权。
+- **通用资源仍没有内置持久化归属库。** 已显式配置 `access.accounting.video_models` 的视频任务例外：采用同一本机账本持久校验归属，见 [视频计费](video-billing.md)。其余端点： 使用 `Config.access` 共享 provider 凭证时，resource/list 路由及状态/file ID 引用默认拒绝；视频创建路由的 GET 列表同样拒绝。HostManaged 或单主体 API key 挂载资源端点时，宿主必须校验资源归属，并在入网关前鉴权。不能把一个 provider job ID 当作租户授权。
 - 媒体引用检查同时覆盖 `image` / `images[]` / `mask` / `input_image_mask`、`instances` 及 reference-image/video 容器；其中的 `file_id` / file URI 与消息中的资源引用一样，在共享租户模式下拒绝。工具 schema、函数业务参数与 metadata 不作为 provider 资源容器递归扫描，避免同名业务字段误报。此检查不是资源归属库，新增供应商资源字段仍需补充协议契约测试。
-- 图片张数、音频时长、视频秒数和工具调用费不是零 token。当前严格 token 财务/TPM 路由拒绝 operation 适配器；未实现媒体单位定价/扣费。可观察供应商元数据不等于已可信结算。
-- 当前未内置实时 WebSocket 音频、媒体编解码器、Range/断点下载、批处理执行器、Responses compact、跨厂商视频任务规范化或全部 LiteLLM 供应商。不要把此版本作为这些功能已上线的依据。
+- 图片张数、音频时长、视频秒数和工具调用费不是零 token。除显式配置的本机 OpenAI/Veo 视频计费路由外，严格 token 财务/TPM 路由仍拒绝 operation 适配器；其他媒体单位定价/扣费及 Portal 视频计费未实现。可观察供应商元数据不等于已可信结算。
+- 原生实时 WebSocket 音频与模态计费另见 [WebSocket 支持范围](websocket.md)，不能把它等同于全部实时模型能力。当前未内置跨厂商实时协议转换、媒体编解码器、Range/断点下载、批处理执行器、Responses compact、跨厂商视频任务规范化或全部 LiteLLM 供应商。不要把此版本作为这些功能已上线的依据。
 
 ## 六、接入与验证
 
@@ -130,4 +130,4 @@ cargo test --locked -p restai-embed --all-features --test multimodal
 
 ## 后续 S3 媒体增量
 
-音频直传与视频私有对象下载现可显式启用 S3 兼容存储，见 [S3 媒体接入](s3-media.md)。这不改变跨协议能力矩阵，也不解除 provider 资源归属和媒体计费限制。
+音频直传与视频私有对象下载现可显式启用 S3 兼容存储，见 [S3 媒体接入](s3-media.md)。这不改变跨协议能力矩阵，不改变其他 provider 资源归属和媒体计费限制；本机受管视频例外见 [视频计费](video-billing.md)。

@@ -161,6 +161,27 @@ upstream_protocol = "{case.protocol}"
 upstream_url = "{base}{case.endpoint}"
 upstream_model = "mock-model"
 '''
+    if kind == 'respan':
+        # Anthropic's SDK base excludes /v1; OpenAI's includes it.
+        respan_base = f'{upstream}/{case.group}/{case.protocol}' + ('' if case.convert else '/v1')
+        upstream_format = 'anthropic-messages' if case.convert else 'openai-chat'
+        return f'''listen = "127.0.0.1:{port}"
+log = "off"
+ui = false
+formats = ["openai-chat"]
+shutdown_grace = "2s"
+[network]
+proxy = false
+[providers.mock]
+formats = ["{upstream_format}"]
+base_url = "{respan_base}"
+key = "mock-only"
+[plugins.routing]
+default = "mock"
+listings = false
+[plugins.responses]
+enabled = false
+'''
     if kind == 'agentgateway':
         return json.dumps({
             'config': {'workerThreads': workers, 'adminAddr': 'off', 'statsAddr': 'off',
@@ -307,7 +328,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bench', type=Path, required=True)
     parser.add_argument('--baseline', type=Path, help='independently frozen pre-change restai binary')
-    for kind in ('restai', 'restai_features', 'restai_observed', 'agentgateway', 'helicone', 'tensorzero'):
+    for kind in ('restai', 'restai_features', 'restai_observed', 'agentgateway', 'helicone', 'tensorzero', 'respan'):
         parser.add_argument('--'+kind.replace('_','-'), dest=kind, type=Path)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--cases', default=','.join(c.name for c in CASES))
@@ -331,7 +352,7 @@ def main():
     cases = [case for case in CASES if case.name in selected]
     if len(cases) != len(selected):
         parser.error('unknown or duplicate cases')
-    binaries = {kind: getattr(args, kind).resolve() for kind in ('restai', 'restai_features', 'restai_observed', 'agentgateway', 'helicone', 'tensorzero')
+    binaries = {kind: getattr(args, kind).resolve() for kind in ('restai', 'restai_features', 'restai_observed', 'agentgateway', 'helicone', 'tensorzero', 'respan')
                 if getattr(args, kind) is not None}
     if args.baseline is not None:
         binaries['restai_before'] = args.baseline.resolve()
@@ -385,10 +406,12 @@ def main():
                     gateway_port = free_port()
                     directory = run/f'{case.name}-{iteration}-{kind}'
                     directory.mkdir()
+                    # Stop dotenv discovery before it can read any ancestor credentials.
+                    (directory/'.env').write_text('# Benchmark: deliberately no external credentials.\n')
                     environment = clean_env(directory/'home', args.workers)
                     try:
                         if kind != 'direct':
-                            config = directory/('gateway.toml' if kind in ('restai', 'restai_before', 'restai_features', 'restai_observed', 'tensorzero') else 'gateway.yaml')
+                            config = directory/('gateway.toml' if kind in ('restai', 'restai_before', 'restai_features', 'restai_observed', 'tensorzero', 'respan') else 'gateway.yaml')
                             config.write_text(gateway_config(kind, case, upstream, gateway_port, args.workers))
                             flag = '-f' if kind == 'agentgateway' else '--config-file' if kind == 'tensorzero' else '--config'
                             logpath = directory/'gateway.log'
@@ -471,7 +494,7 @@ def main():
                                   f'RPS={row["rps"]:9.1f} p99={row["latency_p99_ms"]:9.3f} '
                                   f'CPU={row.get("gateway_cpu_ms_per_request", 0):8.3f} '
                                   f'RSS={row.get("rss_peak_mib", 0):7.1f} errors={row["errors"]}', flush=True)
-                            if measured.returncode or not row['one_upstream_per_request']:
+                            if measured.returncode or not row['one_upstream_per_request'] or not row['upstream_same_stream_mode']:
                                 raise RuntimeError(f'load failure or caching/retry detected: {row}')
                     finally:
                         stop(process)

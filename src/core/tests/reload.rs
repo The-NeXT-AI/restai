@@ -731,3 +731,191 @@ fn public_listener_check_rejects_implicit_anonymous_access() {
         String::from_utf8_lossy(&accepted.stderr)
     );
 }
+
+#[tokio::test]
+async fn provider_shorthand_and_model_discovery_reload_together_over_real_http() {
+    let upstream = upstream().await;
+    let mut instance = Instance::new();
+    let initial = format!(
+        r#"
+listen = "{}"
+workers = 2
+shutdown_timeout_secs = 1
+gateway_api_key_env = "RESTAI_RELOAD_TEST_KEY_A"
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+models = ["provider/model-a", "provider/model-b"]
+[[providers]]
+name = "provider"
+upstream_protocol = "openai"
+upstream_url = "http://{}/upstream"
+api_key_env = "RESTAI_RELOAD_TEST_KEY_B"
+"#,
+        instance.address, upstream.address
+    );
+    instance.write(&initial);
+    // --check uses the same normalized file path but never requires credentials.
+    let checked = instance.command().arg("--check").output().unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    instance.start().await;
+    let http = client();
+    let catalog = format!("http://{}/v1/models", instance.address);
+    assert_eq!(
+        http.get(&catalog).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let r = http
+        .get(&catalog)
+        .bearer_auth("gateway-key-a")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["data"].as_array().unwrap().len(), 2);
+    assert_eq!(v["data"][0]["id"], "provider/model-a");
+    assert_eq!(upstream.accepts.load(Ordering::SeqCst), 0);
+    let response = http
+        .post(format!("http://{}/v1/chat/completions", instance.address))
+        .bearer_auth("gateway-key-a")
+        .json(&json!({"model":"provider/model-b","messages":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let v: Value = response.json().await.unwrap();
+    assert_eq!(v["model"], "model-b");
+    assert_eq!(v["authorization"], "Bearer gateway-key-b");
+    instance.write(&initial.replace("provider/model-b", "provider/model-c"));
+    instance.reload_ok().await;
+    let v: Value = http
+        .get(&catalog)
+        .bearer_auth("gateway-key-a")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["data"][1]["id"], "provider/model-c");
+    instance.write(&initial.replace("provider/model-b", "missing/model-d"));
+    instance.reload_error("unknown provider").await;
+    let v: Value = http
+        .get(&catalog)
+        .bearer_auth("gateway-key-a")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["data"][1]["id"], "provider/model-c");
+}
+
+#[cfg(feature = "local-tokenizers")]
+#[tokio::test]
+async fn tokenizer_count_http_reload_reloads_artifact_contents_and_bad_files_roll_back() {
+    let mut instance = Instance::new();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../embed/tests/fixtures/tokenizers/tiny");
+    fs::copy(
+        fixture.join("tokenizer.json"),
+        instance.directory.join("tokenizer.json"),
+    )
+    .unwrap();
+    fs::copy(
+        fixture.join("tokenizer_config.json"),
+        instance.directory.join("tokenizer_config.json"),
+    )
+    .unwrap();
+    let config = format!(
+        r#"
+listen="{}"
+workers=2
+shutdown_timeout_secs=1
+gateway_api_key_env="RESTAI_RELOAD_TEST_KEY_A"
+[[providers]]
+name="local"
+upstream_protocol="openai"
+upstream_url="http://127.0.0.1:1/v1/chat/completions"
+[[routes]]
+path="/v1/chat/completions"
+client_protocol="openai"
+models=["local/actual"]
+[[token_counting.tokenizers]]
+id="tiny"
+path="tokenizer.json"
+models=["local/actual"]
+"#,
+        instance.address
+    );
+    instance.write(&config);
+    let checked = instance.command().arg("--check").output().unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    instance.start().await;
+    let http = client();
+    let url = format!(
+        "http://{}/v1/chat/completions/count_tokens",
+        instance.address
+    );
+    let request =
+        json!({"model":"local/actual","messages":[{"role":"user","content":"hello world"}]});
+    let response = http
+        .post(&url)
+        .bearer_auth("gateway-key-a")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["x-restai-token-count-source"],
+        "local-tokenizer"
+    );
+    assert_eq!(response.json::<Value>().await.unwrap()["input_tokens"], 4);
+    fs::write(instance.directory.join("tokenizer_config.json"),r#"{"chat_template":"{% for m in messages %}{{m.role}} {{m.content}} {% endfor %}assistant hello"}"#).unwrap();
+    instance.reload_ok().await;
+    assert_eq!(
+        http.post(&url)
+            .bearer_auth("gateway-key-a")
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["input_tokens"],
+        5
+    );
+    fs::write(
+        instance.directory.join("tokenizer.json"),
+        "invalid tokenizer",
+    )
+    .unwrap();
+    instance
+        .reload_error("invalid Hugging Face tokenizer")
+        .await;
+    assert_eq!(
+        http.post(&url)
+            .bearer_auth("gateway-key-a")
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["input_tokens"],
+        5
+    );
+    let checked = instance.command().arg("--check").output().unwrap();
+    assert!(!checked.status.success());
+}

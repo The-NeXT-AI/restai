@@ -68,6 +68,9 @@ impl WireProtocol {
 /// Configuration-time builtin selection, shared by all entry points. Cargo
 /// features are additive: capabilities come from the kernel, not a wrapper.
 pub fn builtin_adapter(name: &str) -> Result<std::sync::Arc<dyn ProtocolAdapter>> {
+    if let Some(protocol) = super::realtime::Protocol::parse(name).filter(|p| p.enabled()) {
+        return Ok(std::sync::Arc::new(super::realtime::Adapter(protocol)));
+    }
     if let Some(adapter) = super::operations::adapter(name) {
         return Ok(adapter);
     }

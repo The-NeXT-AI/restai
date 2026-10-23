@@ -1,11 +1,11 @@
 (() => {
-const {limit,native,nativeEncode,aead,fsHost,hashText,utf8Length,empty,check,op,encoding,encode,raw,data,wrap,Buffer,TextEncoder,TextDecoder}=globalThis.__stdCore;
+const {hashNew,hashFinish,limit,native,nativeEncode,aead,fsHost,hashText,utf8Length,empty,check,op,encoding,encode,raw,data,wrap,Buffer,TextEncoder,TextDecoder}=globalThis.__stdCore;
     const globalEncoding = encoding;
     class Hash {
         #id;
-        constructor(algorithm,key){this.#id=op(key===undefined?'hash_new':'hmac_new',empty,key===undefined?empty:data(key),String(algorithm));}
+        constructor(algorithm,key){const bytes=key===undefined?empty:data(key);this.#id=hashNew(String(algorithm),bytes,key!==undefined);}
         update(value,encoding){if(!this.#id)throw new Error('digest already called');if(typeof value==='string'&&globalEncoding(encoding)==='utf8')hashText(this.#id,value.toWellFormed());else op('hash_update',data(value,encoding),empty,'',this.#id);return this;}
-        digest(enc){if(!this.#id)throw new Error('digest already called');const id=this.#id;this.#id=0;const result=wrap(op('hash_finish',empty,empty,'',id));return enc===undefined?result:result.toString(enc);}
+        digest(enc){if(!this.#id)throw new Error('digest already called');const id=this.#id;this.#id=0;const result=wrap(hashFinish(id));return enc===undefined?result:result.toString(enc);}
     }
     const digestName=v=>{const s=String(typeof v==='string'?v:v?.name).toUpperCase().replace(/-/g,'');const name=({'SHA1':'SHA-1','SHA256':'SHA-256','SHA384':'SHA-384','SHA512':'SHA-512'})[s];if(!name)throw new TypeError('unsupported digest algorithm');return name;};
     const algorithmName=v=>String(typeof v==='string'?v:v?.name).toUpperCase();

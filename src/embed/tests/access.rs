@@ -90,6 +90,8 @@ fn funded(path: PathBuf) -> AccessConfig {
     p.tenants[0].account_id = Some(42);
     p.tenants[0].tokens_per_minute = Some(10000);
     p.accounting = Some(AccountingConfig {
+        video_models: vec![],
+        max_video_tasks: 100_000,
         prewarm_accounts: vec![42],
         journal: path,
         accounts: vec![AccountConfig {

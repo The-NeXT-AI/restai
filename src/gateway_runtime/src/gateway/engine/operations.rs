@@ -2,10 +2,11 @@
 use super::*;
 use crate::protocol::operations::{self as api, Format, Operation};
 pub(super) struct RequestHead {
-    method: http::Method,
-    content_type: Option<http::HeaderValue>,
-    path: String,
-    query: Option<String>,
+    pub(super) method: http::Method,
+    pub(super) content_type: Option<http::HeaderValue>,
+    pub(super) path: String,
+    pub(super) query: Option<String>,
+    pub(super) idempotency: Vec<http::HeaderValue>,
 }
 impl RequestHead {
     pub(super) fn new<B>(req: &Request<B>) -> Self {
@@ -14,6 +15,12 @@ impl RequestHead {
             content_type: req.headers().get(header::CONTENT_TYPE).cloned(),
             path: req.uri().path().into(),
             query: req.uri().query().map(str::to_owned),
+            idempotency: req
+                .headers()
+                .get_all("idempotency-key")
+                .iter()
+                .cloned()
+                .collect(),
         }
     }
 }
@@ -32,6 +39,7 @@ impl PreparedGateway {
         let id = life.ctx.id;
         let source = route.client.operation().expect("operation client");
         if (c.access.is_some() || c.portal.is_some())
+            && c.video_model(&route.config.path).is_none()
             && head.method == http::Method::GET
             && matches!(
                 source.operation,
@@ -156,6 +164,9 @@ impl PreparedGateway {
                         "input_reference",
                     ]
                     .contains(&part.name)
+                        && !(part.name == "input_reference"
+                            && part.filename.is_some()
+                            && c.video_model(&route.config.path).is_some())
                     {
                         return Err(Error::Unsupported(
                             "tenant multipart resource reference needs host authorization".into(),
@@ -236,7 +247,9 @@ impl PreparedGateway {
         budget.resize(output_len as usize)?;
         life.ctx.client_model = model.into();
         life.ctx.state.advance(Phase::Routing)?;
-        if let Some(access) = &mut life.access {
+        if c.video_model(&route.config.path).is_none()
+            && let Some(access) = &mut life.access
+        {
             access
                 .admit_with_adapter(&chain, model, None, route.upstream.as_ref(), false)
                 .await?;
@@ -249,7 +262,7 @@ impl PreparedGateway {
         let resource = api::resource_id(&route.config.path, &head.path)
             .ok_or_else(|| Error::Invalid("invalid operation resource id".into()))?;
         let mut url = api::bind_resource(route.urls[0].clone(), resource)?;
-        if let Some(query) = head.query {
+        if let Some(query) = &head.query {
             url = api::bind_query(
                 url,
                 if source.operation == Operation::VideoCreate && head.method == http::Method::GET {
@@ -257,8 +270,39 @@ impl PreparedGateway {
                 } else {
                     source.operation
                 },
-                &query,
+                query,
             )?;
+        }
+        let mut managed_video = self
+            .prepare_video(index, &head, owner.bytes(), multipart, life)
+            .await?;
+        if let Some(video) = &mut managed_video
+            && let Some(output) = video.list.take()
+        {
+            if output.len() > c.max_response_bytes {
+                return Err(Error::Limit("video list response"));
+            }
+            life._body_budget.resize(output.len())?;
+            life.ctx.state.advance(Phase::Connecting)?;
+            life.ctx.state.advance(Phase::Headers)?;
+            life.ctx.state.advance(Phase::Streaming)?;
+            let mut response = Response::builder().status(video.local_status);
+            if video.creates {
+                response = response.header("x-restai-idempotent-replay", "true");
+                if let Some(job) = &video.job {
+                    response = response.header("x-restai-video-reservation", &job.reservation_id);
+                }
+            }
+            return Ok(response
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "private, no-store")
+                .header(header::CONTENT_LENGTH, output.len())
+                .body(json_body(
+                    output,
+                    None,
+                    slot.take().expect("video list lifecycle"),
+                ))
+                .expect("video list response"));
         }
         let (client, pool_lease) = self.http.select(&url, route.pools[0].as_ref());
         let body = if let Some((audio, store)) = audio.take() {
@@ -313,6 +357,16 @@ impl PreparedGateway {
             );
         }
         if !status.is_success() {
+            if let Some(video) = &managed_video
+                && video.creates
+                && matches!(
+                    status.as_u16(),
+                    400 | 401 | 403 | 404 | 405 | 413 | 415 | 422 | 429
+                )
+                && let Some(job) = &video.job
+            {
+                video.ledger.video_reject(&job.reservation_id).await?;
+            }
             let mut reply = error_response(
                 &Error::Protocol("upstream rejected operation".into()),
                 Some(route.client.as_ref()),
@@ -340,6 +394,11 @@ impl PreparedGateway {
             .is_some_and(|v| v != "identity")
         {
             return Err(Error::Protocol("compressed operation response".into()));
+        }
+        if let Some(video) = managed_video
+            && (video.observe || video.deletes)
+        {
+            return self.video_response(response, video, slot).await;
         }
         if route.s3_video {
             return self.persist_video(response, slot).await;

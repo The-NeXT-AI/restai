@@ -206,13 +206,25 @@ mod bridge;
 #[cfg(feature = "javascript")]
 mod cache;
 #[cfg(feature = "javascript")]
+mod context;
+#[cfg(feature = "javascript")]
 mod engine;
 #[cfg(feature = "javascript")]
 mod executor;
 #[cfg(feature = "javascript")]
 mod host;
 #[cfg(feature = "javascript")]
+mod host_json;
+#[cfg(feature = "javascript")]
+mod lazy;
+#[cfg(feature = "javascript")]
+mod lazy_probe;
+#[cfg(feature = "javascript-profile")]
+mod profile;
+#[cfg(feature = "javascript")]
 mod session;
+#[cfg(feature = "javascript")]
+mod shared;
 #[cfg(feature = "javascript")]
 mod standard;
 

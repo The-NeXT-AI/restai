@@ -3,9 +3,10 @@ fn definition(source: &str, config: ScriptConfig) -> Definition {
     Definition {
         executor: super::super::executor::Executor::shared().unwrap(),
         capabilities: super::super::standard::Capabilities::open(&config, Path::new(".")).unwrap(),
-        config,
-        source: Arc::from(source),
-        hooks: [true, false, false, false],
+        config: Arc::new(config),
+        program: super::super::cache::Program::prepare("restai-user", Arc::from(source)),
+        prepared: Arc::default(),
+        hooks: [true, false, false, false, false, false, false],
         batch_events: false,
         batch_deltas: false,
         http: reqwest::Client::new(),
@@ -16,13 +17,7 @@ async fn run(source: &str) -> Value {
     let def = definition(source, ScriptConfig::default());
     let mut session = def.session().await.unwrap();
     session
-        .call(
-            "hooks",
-            "on_request",
-            &json!({}),
-            &mut json!({}),
-            &json!({}),
-        )
+        .call("hooks", "on_request", &json!({}), &json!({}))
         .await
         .unwrap()
 }
@@ -198,13 +193,7 @@ async fn zlib_roundtrip_and_truncation_crc_options_and_bomb_limits() {
         .unwrap();
     assert!(
         session
-            .call::<_, Value>(
-                "hooks",
-                "on_request",
-                &json!({}),
-                &mut json!({}),
-                &json!({})
-            )
+            .call::<_, Value>("hooks", "on_request", &json!({}), &json!({}))
             .await
             .is_err()
     );
@@ -312,13 +301,7 @@ async fn fs_exact_preopened_grants_async_read_write_stat_and_operation_quota() {
     let def = definition(&source, config);
     let mut session = def.session().await.unwrap();
     let result: Value = session
-        .call(
-            "hooks",
-            "on_request",
-            &json!({}),
-            &mut json!({}),
-            &json!({}),
-        )
+        .call("hooks", "on_request", &json!({}), &json!({}))
         .await
         .unwrap();
     assert_eq!(
@@ -344,13 +327,7 @@ async fn fs_denies_initialization_path_aliases_and_oversized_files() {
     );
     let mut session = definition(&source, config).session().await.unwrap();
     let value: Value = session
-        .call(
-            "hooks",
-            "on_request",
-            &json!({}),
-            &mut json!({}),
-            &json!({}),
-        )
+        .call("hooks", "on_request", &json!({}), &json!({}))
         .await
         .unwrap();
     assert_eq!(value, json!({"large":true,"alias":true}));
@@ -375,13 +352,7 @@ async fn fs_preopened_inode_cannot_be_redirected_by_later_symlink_swap() {
     std::os::unix::fs::symlink(&secret, &read).unwrap();
     let mut session = def.session().await.unwrap();
     let value: Value = session
-        .call(
-            "hooks",
-            "on_request",
-            &json!({}),
-            &mut json!({}),
-            &json!({}),
-        )
+        .call("hooks", "on_request", &json!({}), &json!({}))
         .await
         .unwrap();
     assert_eq!(value, "public");
@@ -410,13 +381,7 @@ async fn native_buffers_remain_accounted_in_vm_heap_budget() {
     let mut session = def.session().await.unwrap();
     assert!(
         session
-            .call::<_, Value>(
-                "hooks",
-                "on_request",
-                &json!({}),
-                &mut json!({}),
-                &json!({})
-            )
+            .call::<_, Value>("hooks", "on_request", &json!({}), &json!({}))
             .await
             .is_err()
     );
@@ -446,13 +411,7 @@ async fn process_environment_uses_explicit_install_time_snapshot() {
     );
     let mut session = def.session().await.unwrap();
     let value: Value = session
-        .call(
-            "hooks",
-            "on_request",
-            &json!({}),
-            &mut json!({}),
-            &json!({}),
-        )
+        .call("hooks", "on_request", &json!({}), &json!({}))
         .await
         .unwrap();
     let expected = std::env::var(name)
@@ -600,13 +559,7 @@ async fn state_budget_accounts_nested_changes_overwrites_and_reentrant_getters()
     config.network.max_response_bytes = 1024;
     let mut session = definition(source, config).session().await.unwrap();
     let value: Value = session
-        .call(
-            "hooks",
-            "on_request",
-            &json!({}),
-            &mut json!({}),
-            &json!({}),
-        )
+        .call("hooks", "on_request", &json!({}), &json!({}))
         .await
         .unwrap();
     assert_eq!(value, json!({"nested":true,"charged":true,"ok":true}));
@@ -620,23 +573,11 @@ async fn trusted_bytecode_cache_preserves_module_and_closure_isolation() {
     for _ in 0..3 {
         let mut s = def.session().await.unwrap();
         let a: Value = s
-            .call(
-                "hooks",
-                "on_request",
-                &json!({}),
-                &mut json!({}),
-                &json!({}),
-            )
+            .call("hooks", "on_request", &json!({}), &json!({}))
             .await
             .unwrap();
         let b: Value = s
-            .call(
-                "hooks",
-                "on_request",
-                &json!({}),
-                &mut json!({}),
-                &json!({}),
-            )
+            .call("hooks", "on_request", &json!({}), &json!({}))
             .await
             .unwrap();
         assert_eq!(a, json!({"count":1,"state":1}));
@@ -658,11 +599,10 @@ async fn isolated_js_cpu_does_not_starve_network_runtime_timer() {
         tokio::time::sleep(Duration::from_millis(5)).await;
         start.elapsed()
     };
-    let mut state = json!({});
     let input = json!({});
     let context = json!({});
     let (result, delay) = tokio::join!(
-        session.call::<_, Value>("hooks", "on_request", &input, &mut state, &context),
+        session.call::<_, Value>("hooks", "on_request", &input, &context),
         timer
     );
     result.unwrap();
@@ -748,13 +688,7 @@ async fn direct_host_stringify_enforces_depth_size_and_reentrant_result_state_bu
     let mut session=definition("export const hooks={on_request(_,state){return {toJSON(){state.large='x'.repeat(700000);return {large:'x'.repeat(700000)};}};}};",ScriptConfig::default()).session().await.unwrap();
     assert!(
         session
-            .call::<_, Value>(
-                "hooks",
-                "on_request",
-                &json!({}),
-                &mut json!({}),
-                &json!({})
-            )
+            .call::<_, Value>("hooks", "on_request", &json!({}), &json!({}))
             .await
             .is_err()
     );
@@ -784,4 +718,35 @@ async fn host_protocol_modules_follow_compile_time_availability() {
     ] {
         assert_eq!(value[protocol.name()], protocol.is_enabled());
     }
+}
+
+#[tokio::test]
+async fn synchronous_native_text_preserves_nul_surrogates_coercion_and_buffer_overrides() {
+    let value = run(r#"
+        import {Buffer as B} from 'node:buffer';
+        import {createHash,createHmac} from 'node:crypto';
+        export const hooks={on_request(){
+            const s='A\0世界😀\ud800';
+            const buf=B.from(s);
+            const hash=createHash('sha256').update(s).digest('hex');
+            const hashBytes=createHash('sha256').update(B.from(s)).digest('hex');
+            const key='x\0密钥';
+            const hmac=createHmac('sha256',key).update(s).digest('hex');
+            const hmacBytes=createHmac('sha256',B.from(key)).update(B.from(s)).digest('hex');
+            let coerced=0;
+            const algorithm={toString(){coerced++;return 'sha256'}};
+            const h=createHash(algorithm).update('abc');
+            const previous=B.prototype.toString;
+            B.prototype.toString=function(enc){return 'override:'+enc};
+            const override=h.digest('hex');
+            B.prototype.toString=previous;
+            let bad=false;try{B.from('x','bad-encoding')}catch{bad=true}
+            return {text:buf.toString(),nul:buf[1],hashSame:hash===hashBytes,hmacSame:hmac===hmacBytes,coerced,override,bad,
+                base64:B.from('YWJj','base64').toString(),empty:B.alloc(0).toString('hex')};
+        }};
+    "#).await;
+    assert_eq!(
+        value,
+        json!({"text":"A\0世界😀�","nul":0,"hashSame":true,"hmacSame":true,"coerced":1,"override":"override:hex","bad":true,"base64":"abc","empty":""})
+    );
 }

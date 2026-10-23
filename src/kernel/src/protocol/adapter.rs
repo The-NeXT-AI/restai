@@ -114,6 +114,9 @@ pub struct RequestMetadata {
     pub include_usage: bool,
 }
 pub trait ProtocolAdapter: Send + Sync {
+    fn websocket_protocol(&self) -> Option<super::realtime::Protocol> {
+        None
+    }
     /// Non-chat endpoint operation, handled by the host with bounded transport.
     fn operation(&self) -> Option<super::operations::Spec> {
         None

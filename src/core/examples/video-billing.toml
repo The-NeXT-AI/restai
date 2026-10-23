@@ -1,0 +1,72 @@
+# Offline/mock configuration: no real model or provider key is used.
+# Export RESTAI_ACCESS_PEPPER (>=32 characters) and RESTAI_VIDEO_KEY (64 hex chars).
+listen = "127.0.0.1:8080"
+workers = 1
+
+[access]
+pepper_secret = "RESTAI_ACCESS_PEPPER"
+[[access.tenants]]
+id = 1
+account_id = 42
+max_reading = 16
+max_inflight = 8
+[[access.keys]]
+id = 7
+tenant_id = 1
+secret_ref = "RESTAI_VIDEO_KEY"
+routes = ["/v1/videos", "/v1/videos/{id}", "/v1/videos/{id}/content", "/v1/videos/{id}/remix"]
+models = ["mock-video"]
+
+[access.accounting]
+journal = "video-billing.jsonl"
+prewarm_accounts = [42]
+models = []
+max_video_tasks = 100000
+max_pending = 256
+[[access.accounting.accounts]]
+id = 42
+currency = "USD"
+initial_quanta = 10000000000 # mock seed: 10 currency units, only for a NEW journal
+grant_quanta = 2000000000  # mock concurrent exposure: 2 currency units
+[[access.accounting.video_models]]
+backend = "mock-openai-video"
+create_route = "/v1/videos"
+resource_routes = ["/v1/videos/{id}", "/v1/videos/{id}/content", "/v1/videos/{id}/remix"]
+[access.accounting.video_models.pricing]
+model = "mock-video"
+provider = "openai"
+currency = "USD"
+price_version = 1
+max_seconds = 8
+max_videos = 1
+# Do NOT enable without a supplier contract establishing these failures are free.
+refund_failed = false
+refund_rejected = false
+[[access.accounting.video_models.pricing.rates]]
+resolution = "720x1280"
+per_second = "0.1" # arbitrary MOCK price, not a vendor price quotation
+
+[[routes]]
+path = "/v1/videos"
+client_protocol = "openai-videos"
+upstream_protocol = "openai-videos"
+upstream_url = "http://127.0.0.1:9090/v1/videos"
+upstream_model = "mock-video"
+[[routes]]
+path = "/v1/videos/{id}"
+client_protocol = "openai-video-get"
+upstream_protocol = "openai-video-get"
+upstream_url = "http://127.0.0.1:9090/v1/videos/{id}"
+upstream_model = "mock-video"
+[[routes]]
+path = "/v1/videos/{id}/content"
+client_protocol = "openai-video-content"
+upstream_protocol = "openai-video-content"
+upstream_url = "http://127.0.0.1:9090/v1/videos/{id}/content"
+upstream_model = "mock-video"
+[[routes]]
+path = "/v1/videos/{id}/remix"
+client_protocol = "openai-video-remix"
+upstream_protocol = "openai-video-remix"
+upstream_url = "http://127.0.0.1:9090/v1/videos/{id}/remix"
+upstream_model = "mock-video"

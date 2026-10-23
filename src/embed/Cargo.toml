@@ -9,6 +9,7 @@ readme = "README.md"
 
 [features]
 default = []
+local-tokenizers = ["restai-gateway-runtime/local-tokenizers"]
 protocols = ["protocol-openai", "protocol-anthropic", "protocol-gemini"]
 protocol-openai = ["restai-gateway-runtime/protocol-openai"]
 protocol-anthropic = ["restai-gateway-runtime/protocol-anthropic"]

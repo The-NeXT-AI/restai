@@ -3,11 +3,13 @@
     'use strict';
     const limit = __stdLimit, native = __stdNative, nativeEncode = __stdEncode, aead = __stdAead, fsHost = __stdFs, hashText = __stdHashText, utf8Length = __stdUtf8Length;
     const empty = new Uint8Array(0);
+    const nativeDecode = __stdDecode, hashNew = __stdHashNew, hashFinish = __stdHashFinish;
+    const encodingNames = {utf8:'utf8',utf16le:'utf16le',ucs2:'utf16le',binary:'latin1',latin1:'latin1',ascii:'ascii',hex:'hex',base64:'base64',base64url:'base64url'};
     const check = n => { if (!Number.isSafeInteger(n) || n < 0 || n > limit) throw new RangeError('byte budget exceeded'); return n; };
     const op = (name, a = empty, b = empty, arg = '', id = 0, flag = false) => native(name, a, b, arg, id, flag);
     const encoding = e => {
         e = String(e ?? 'utf8').toLowerCase().replace(/[-_]/g, '');
-        const name = ({utf8:'utf8',utf16le:'utf16le',ucs2:'utf16le',binary:'latin1',latin1:'latin1',ascii:'ascii',hex:'hex',base64:'base64',base64url:'base64url'})[e];
+        const name = encodingNames[e];
         if (!name) throw new TypeError('unsupported encoding'); return name;
     };
     // Preserve UTF-16 code units (including lone surrogates) for Node encodings.
@@ -59,7 +61,7 @@
         static compare(a,b) {return op('compare',raw(a),raw(b));}
         toString(enc = 'utf8', start = 0, end = this.length) { start=Math.min(this.length,Math.max(0,Math.trunc(Number(start)||0)));end=Math.min(this.length,Math.max(0,Math.trunc(Number(end)||0)));const input=this.subarray(start,Math.max(start,end));enc=encoding(enc);
             if(enc==='utf16le'){const parts=[];for(let i=0;i+1<input.length;i+=2048){const codes=[];for(let j=i;j+1<Math.min(i+2048,input.length);j+=2)codes.push(input[j]|input[j+1]<<8);parts.push(String.fromCharCode(...codes));}return parts.join('');}
-            return op('decode',input,empty,enc); }
+            return nativeDecode(input,enc); }
         toJSON() { return {type:'Buffer', data:Array.from(this)}; }
         subarray(start, end) { return wrap(super.subarray(start,end)); }
         slice(start, end) { return this.subarray(start,end); }
@@ -129,7 +131,8 @@
         }
     }
     globalThis.Buffer=Buffer;globalThis.TextEncoder=TextEncoder;globalThis.TextDecoder=TextDecoder;
-    globalThis.__stdCore=Object.freeze({limit,native,nativeEncode,aead,fsHost,hashText,utf8Length,empty,check,op,encoding,encode,raw,data,wrap,Buffer,TextEncoder,TextDecoder});
+    globalThis.__stdCore=Object.freeze({nativeDecode,hashNew,hashFinish,limit,native,nativeEncode,aead,fsHost,hashText,utf8Length,empty,check,op,encoding,encode,raw,data,wrap,Buffer,TextEncoder,TextDecoder});
     __stdModules.buffer=Object.freeze({Buffer});__stdModules.util=Object.freeze({TextEncoder,TextDecoder});
+    delete globalThis.__stdDecode;delete globalThis.__stdHashNew;delete globalThis.__stdHashFinish;
     delete globalThis.__stdLimit;delete globalThis.__stdNative;delete globalThis.__stdEncode;delete globalThis.__stdAead;delete globalThis.__stdFs;delete globalThis.__stdHashText;delete globalThis.__stdUtf8Length;
 })();

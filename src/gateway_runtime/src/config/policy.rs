@@ -8,6 +8,7 @@ use crate::{
 /// by the configured SecretProvider; only EnvSecrets interprets them as env vars.
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
+    pub websocket: crate::websocket::WebSocketConfig,
     pub byok: Option<std::sync::Arc<crate::config::ByokConfig>>,
     pub portal: Option<std::sync::Arc<crate::portal::PortalConfig>>,
     pub access: Option<std::sync::Arc<crate::access::AccessConfig>>,
@@ -37,7 +38,9 @@ pub struct GatewayConfig {
     pub max_stream_secs: u64,
     pub heartbeat_secs: u64,
     pub routing: crate::routing::RoutingConfig,
+    pub token_counting: crate::token_counting::TokenCountingConfig,
     pub observability: crate::telemetry::ObservabilityConfig,
+    pub logging: crate::logging::LoggingConfig,
     pub routes: Vec<Route>,
     pub javascript: Vec<ScriptConfig>,
 }
@@ -51,6 +54,7 @@ impl From<Config> for GatewayConfig {
     /// settings. Select AuthPolicy separately on the builder.
     fn from(c: Config) -> Self {
         Self {
+            websocket: c.websocket,
             byok: c.byok,
             portal: c.portal,
             access: c.access,
@@ -80,15 +84,26 @@ impl From<Config> for GatewayConfig {
             max_stream_secs: c.max_stream_secs,
             heartbeat_secs: c.heartbeat_secs,
             routing: c.routing,
+            token_counting: c.token_counting,
             observability: c.observability,
+            logging: c.logging,
             routes: c.routes,
             javascript: c.javascript,
         }
     }
 }
 impl GatewayConfig {
+    /// Parse the same provider/model shorthand and legacy TOML as the CLI.
+    /// Listener/auth fields are discarded as in `From<Config>`; choose the
+    /// embedded builder's AuthPolicy explicitly. Server tools use the builder.
+    pub fn from_toml(text: &str) -> crate::Result<Self> {
+        let config: Config =
+            toml::from_str(text).map_err(|e| crate::Error::Config(e.to_string()))?;
+        Ok(config.into())
+    }
     pub(crate) fn legacy(&self, auth: &AuthPolicy) -> Config {
         Config {
+            websocket: self.websocket.clone(),
             byok: self.byok.clone(),
             portal: self.portal.clone(),
             access: self.access.clone(),
@@ -118,7 +133,9 @@ impl GatewayConfig {
             max_stream_secs: self.max_stream_secs,
             heartbeat_secs: self.heartbeat_secs,
             routing: self.routing.clone(),
+            token_counting: self.token_counting.clone(),
             observability: self.observability.clone(),
+            logging: self.logging.clone(),
             routes: self.routes.clone(),
             javascript: self.javascript.clone(),
             gateway_api_key_env: match auth {

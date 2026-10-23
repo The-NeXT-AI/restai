@@ -1,0 +1,154 @@
+{
+  "date": "2026-10-21T14:53:22+0800",
+  "method": "7 fresh processes per gateway, alternating order; warm OS caches; TCP polling 1 ms; first success includes an actual semantic-checked JSON completion; RSS 200 ms after first request; loopback mock; no UI assets built for Respan; not cold reboot",
+  "records": [
+    {
+      "kind": "restai",
+      "round": 0,
+      "tcp_listen_ms": 7.304875005502254,
+      "first_success_ms": 18.041666015051305,
+      "rss_after_first_request_mib": 7.46875,
+      "cpu_including_startup_ms": 5.681499999999999
+    },
+    {
+      "kind": "respan",
+      "round": 0,
+      "tcp_listen_ms": 18.411333003314212,
+      "first_success_ms": 32.87783300038427,
+      "rss_after_first_request_mib": 14.296875,
+      "cpu_including_startup_ms": 13.399874999999998
+    },
+    {
+      "kind": "respan",
+      "round": 1,
+      "tcp_listen_ms": 13.469709025230259,
+      "first_success_ms": 23.30404199892655,
+      "rss_after_first_request_mib": 14.3125,
+      "cpu_including_startup_ms": 10.464624999999998
+    },
+    {
+      "kind": "restai",
+      "round": 1,
+      "tcp_listen_ms": 7.786000001942739,
+      "first_success_ms": 18.509458022890612,
+      "rss_after_first_request_mib": 7.515625,
+      "cpu_including_startup_ms": 6.2041249999999994
+    },
+    {
+      "kind": "restai",
+      "round": 2,
+      "tcp_listen_ms": 7.726708019617945,
+      "first_success_ms": 17.371708003338426,
+      "rss_after_first_request_mib": 7.4375,
+      "cpu_including_startup_ms": 5.847291666666666
+    },
+    {
+      "kind": "respan",
+      "round": 2,
+      "tcp_listen_ms": 12.949958996614441,
+      "first_success_ms": 22.576791991014034,
+      "rss_after_first_request_mib": 14.28125,
+      "cpu_including_startup_ms": 8.980374999999999
+    },
+    {
+      "kind": "respan",
+      "round": 3,
+      "tcp_listen_ms": 11.95858299615793,
+      "first_success_ms": 21.638707985403016,
+      "rss_after_first_request_mib": 14.328125,
+      "cpu_including_startup_ms": 8.560583333333334
+    },
+    {
+      "kind": "restai",
+      "round": 3,
+      "tcp_listen_ms": 7.370084000285715,
+      "first_success_ms": 16.619500005617738,
+      "rss_after_first_request_mib": 7.421875,
+      "cpu_including_startup_ms": 5.648208333333333
+    },
+    {
+      "kind": "restai",
+      "round": 4,
+      "tcp_listen_ms": 12.285791977774352,
+      "first_success_ms": 23.068874987075105,
+      "rss_after_first_request_mib": 7.40625,
+      "cpu_including_startup_ms": 8.208499999999999
+    },
+    {
+      "kind": "respan",
+      "round": 4,
+      "tcp_listen_ms": 20.1399160141591,
+      "first_success_ms": 32.26791601628065,
+      "rss_after_first_request_mib": 14.265625,
+      "cpu_including_startup_ms": 14.361249999999998
+    },
+    {
+      "kind": "respan",
+      "round": 5,
+      "tcp_listen_ms": 21.544375020312145,
+      "first_success_ms": 32.32254201429896,
+      "rss_after_first_request_mib": 14.28125,
+      "cpu_including_startup_ms": 11.494333333333332
+    },
+    {
+      "kind": "restai",
+      "round": 5,
+      "tcp_listen_ms": 9.59500001044944,
+      "first_success_ms": 20.26637500966899,
+      "rss_after_first_request_mib": 7.453125,
+      "cpu_including_startup_ms": 7.2580833333333326
+    },
+    {
+      "kind": "restai",
+      "round": 6,
+      "tcp_listen_ms": 8.545292017515749,
+      "first_success_ms": 19.21591701102443,
+      "rss_after_first_request_mib": 7.46875,
+      "cpu_including_startup_ms": 6.160041666666666
+    },
+    {
+      "kind": "respan",
+      "round": 6,
+      "tcp_listen_ms": 15.08408400695771,
+      "first_success_ms": 25.175416987622157,
+      "rss_after_first_request_mib": 14.296875,
+      "cpu_including_startup_ms": 10.035166666666667
+    }
+  ],
+  "summary": [
+    {
+      "kind": "restai",
+      "rounds": 7,
+      "binary_bytes": 15042304,
+      "tcp_listen_ms": 7.786000001942739,
+      "tcp_listen_ms_min": 7.304875005502254,
+      "tcp_listen_ms_max": 12.285791977774352,
+      "first_success_ms": 18.509458022890612,
+      "first_success_ms_min": 16.619500005617738,
+      "first_success_ms_max": 23.068874987075105,
+      "rss_after_first_request_mib": 7.453125,
+      "rss_after_first_request_mib_min": 7.40625,
+      "rss_after_first_request_mib_max": 7.515625,
+      "cpu_including_startup_ms": 6.160041666666666,
+      "cpu_including_startup_ms_min": 5.648208333333333,
+      "cpu_including_startup_ms_max": 8.208499999999999
+    },
+    {
+      "kind": "respan",
+      "rounds": 7,
+      "binary_bytes": 20036800,
+      "tcp_listen_ms": 15.08408400695771,
+      "tcp_listen_ms_min": 11.95858299615793,
+      "tcp_listen_ms_max": 21.544375020312145,
+      "first_success_ms": 25.175416987622157,
+      "first_success_ms_min": 21.638707985403016,
+      "first_success_ms_max": 32.87783300038427,
+      "rss_after_first_request_mib": 14.296875,
+      "rss_after_first_request_mib_min": 14.265625,
+      "rss_after_first_request_mib_max": 14.328125,
+      "cpu_including_startup_ms": 10.464624999999998,
+      "cpu_including_startup_ms_min": 8.560583333333334,
+      "cpu_including_startup_ms_max": 14.361249999999998
+    }
+  ]
+}

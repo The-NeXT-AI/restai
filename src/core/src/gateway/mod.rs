@@ -119,6 +119,7 @@ impl Gateway {
     }
     pub(crate) fn commit_prepared_state(&self) {
         self.engine.commit_prepared_state();
+        crate::logging::set_error_logs(self.engine.logs());
     }
     pub(crate) async fn flush_telemetry(&self) {
         let _ = self
@@ -239,9 +240,13 @@ impl Gateway {
                     let source = source.clone();
                     let shutdown = stop.clone();
                     tasks.spawn(async move {
-                        let _permit = permit;
+                        let connection_permit = Arc::new(permit);
+                        let _permit = connection_permit.clone();
+                        let websocket_shutdown = shutdown.clone();
                         let service = service_fn(move |mut req: Request<Incoming>| {
                             req.extensions_mut().insert(restai_gateway_runtime::access::TransportPeer(peer));
+                            req.extensions_mut().insert(restai_gateway_runtime::websocket::Shutdown(websocket_shutdown.clone()));
+                            req.extensions_mut().insert(restai_gateway_runtime::websocket::ConnectionLease(connection_permit.clone()));
                             source.current().handle(req)
                         });
                         let mut builder = hyper::server::conn::http1::Builder::new();
@@ -250,7 +255,7 @@ impl Gateway {
                         let connection = builder.serve_connection(
                             TokioIo::new(transport::TimedIo::new(socket, Duration::from_secs(write_timeout))),
                             service,
-                        );
+                        ).with_upgrades();
                         tokio::pin!(connection);
                         tokio::select! {
                             result = &mut connection => {
@@ -268,7 +273,15 @@ impl Gateway {
             }
         }
         let grace = source.current().config.shutdown_timeout_secs;
-        let drain = async { while tasks.join_next().await.is_some() {} };
+        let drain = async {
+            while tasks.join_next().await.is_some() {}
+            source
+                .current()
+                .resources
+                .shared
+                .drain_request_tasks()
+                .await;
+        };
         if timeout(Duration::from_secs(grace), drain).await.is_err() {
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
@@ -276,6 +289,23 @@ impl Gateway {
         Ok(())
     }
     async fn handle(
+        self: Arc<Self>,
+        request: Request<Incoming>,
+    ) -> std::result::Result<Response<WireBody>, Infallible> {
+        let path = request.uri().path();
+        if matches!(path, "/healthz" | "/readyz")
+            || self.config.observability.metrics_path.as_deref() == Some(path)
+        {
+            let log = self.engine.begin_request(&request);
+            let response = self.handle_local(request).await?;
+            return Ok(match log {
+                Some(log) => log.response(response),
+                None => response,
+            });
+        }
+        self.engine.clone().handle(request, None).await
+    }
+    async fn handle_local(
         self: Arc<Self>,
         request: Request<Incoming>,
     ) -> std::result::Result<Response<WireBody>, Infallible> {

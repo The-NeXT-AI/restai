@@ -1,8 +1,11 @@
 //! Immutable API-key snapshots, shared atomic admission and funded local escrow.
-mod accounting;
+pub(crate) mod accounting;
 mod config;
 pub(crate) mod limits;
-pub use accounting::{AccountingStatus, CompletionRecord, Outcome, TokenCounts};
+mod realtime;
+pub use accounting::{
+    AccountingStatus, CompletionRecord, Outcome, TokenCounts, VideoJob, VideoModelConfig,
+};
 pub use config::*;
 pub use limits::Gcra;
 /// Trusted transport peer supplied by the CLI listener or an authenticated host.
@@ -394,9 +397,14 @@ impl PreparedAccess {
                 if key.tenant.tokens.is_some()
                     && key.models.iter().any(|id| {
                         model_bindings
-                            .values()
-                            .find(|b| b.id == *id)
-                            .is_none_or(|b| b.priced.is_none())
+                            .iter()
+                            .find(|(_, b)| b.id == *id)
+                            .is_none_or(|(name, b)| {
+                                b.priced.is_none()
+                                    && !config.accounting.as_ref().is_some_and(|a| {
+                                        a.video_models.iter().any(|m| m.pricing.model == *name)
+                                    })
+                            })
                     })
                 {
                     return Err(Error::Config(
@@ -454,6 +462,26 @@ impl PreparedAccess {
         headers: &HeaderMap,
         route: Option<usize>,
     ) -> std::result::Result<usize, Rejection> {
+        let index = self.authenticate_key(headers)?;
+        if !self.key_allows_route(index, route) {
+            return Err(Rejection::Forbidden);
+        }
+        Ok(index)
+    }
+    pub(crate) fn key_allows_route(&self, index: usize, route: Option<usize>) -> bool {
+        route.is_some_and(|route| {
+            route < 256 && self.keys[index].routes[route / 64] & (1u64 << (route % 64)) != 0
+        })
+    }
+    pub(crate) fn key_allows_model(&self, index: usize, model: &str) -> bool {
+        self.model_bindings
+            .get(model)
+            .is_some_and(|m| self.keys[index].models.binary_search(&m.id).is_ok())
+    }
+    pub(crate) fn authenticate_key(
+        &self,
+        headers: &HeaderMap,
+    ) -> std::result::Result<usize, Rejection> {
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
         let value = values.next().ok_or(Rejection::Unauthorized)?;
         if values.next().is_some() {
@@ -474,10 +502,6 @@ impl PreparedAccess {
         let key = &self.keys[index];
         hmac::verify(&self.hmac, supplied.as_bytes(), key.tag.as_ref())
             .map_err(|_| Rejection::Unauthorized)?;
-        let route = route.ok_or(Rejection::Forbidden)?;
-        if route >= 256 || key.routes[route / 64] & (1u64 << (route % 64)) == 0 {
-            return Err(Rejection::Forbidden);
-        }
         Ok(index)
     }
     pub(crate) fn begin(self: &Arc<Self>, index: usize) -> std::result::Result<Ticket, Rejection> {
@@ -530,12 +554,30 @@ pub(crate) struct Ticket {
 }
 impl Ticket {
     pub(crate) fn allows_model(&self, model: &str) -> bool {
-        self.snapshot.model_bindings.get(model).is_some_and(|m| {
-            self.snapshot.keys[self.key]
-                .models
-                .binary_search(&m.id)
-                .is_ok()
-        })
+        self.snapshot.key_allows_model(self.key, model)
+    }
+
+    pub(crate) fn admit_video(&mut self, model: &str) -> Result<(Arc<Accounting>, usize, u64)> {
+        if !self.allows_model(model) {
+            return Err(Rejection::Forbidden.error());
+        }
+        let key = &self.snapshot.keys[self.key];
+        self.execution = Some(key.tenant.execution.acquire().map_err(Rejection::error)?);
+        let index = key
+            .account_index
+            .ok_or_else(|| Rejection::Forbidden.error())?;
+        let accounting = self
+            .snapshot
+            .shared
+            .accounting
+            .clone()
+            .ok_or_else(|| Rejection::Forbidden.error())?;
+        let account_id = key
+            .tenant
+            .config
+            .account_id
+            .ok_or_else(|| Rejection::Forbidden.error())?;
+        Ok((accounting, index, account_id))
     }
 
     pub(crate) fn metered(&self) -> bool {
@@ -759,6 +801,9 @@ impl Ticket {
 impl SharedState {
     pub(crate) fn accounting_status(&self) -> Option<AccountingStatus> {
         self.accounting.as_ref().map(|a| a.status())
+    }
+    pub(crate) fn video_accounting(&self) -> Option<Arc<Accounting>> {
+        self.accounting.clone()
     }
     pub(crate) fn stop_accounting(&self) {
         if let Some(a) = &self.accounting {

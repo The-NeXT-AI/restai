@@ -1,6 +1,7 @@
 /target
 .env
 *.log
+*.log.[0-9]*
 .DS_Store
 __pycache__/
 *.control.json
@@ -11,3 +12,6 @@ src/core/examples/access-ledger.accounting.lock
 
 # Local optional telemetry output.
 src/core/examples/gateway-reports.jsonl
+
+# Local editor/merge backups stay on disk, not in releases.
+*.orig

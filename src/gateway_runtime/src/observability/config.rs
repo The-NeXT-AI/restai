@@ -124,7 +124,11 @@ impl ObservabilityConfig {
             && (!path.starts_with('/')
                 || path.len() > 256
                 || path.contains(['?', '#'])
-                || matches!(path.as_str(), "/healthz" | "/readyz")
+                || matches!(path.as_str(), "/healthz" | "/readyz" | "/v1/models")
+                || !matches!(
+                    crate::protocol::counting::CountEndpoint::parse(path),
+                    Ok(None)
+                )
                 || c.routes.iter().any(|r| r.path == *path)
                 || self.metrics_key_env.as_ref().is_none_or(|s| s.is_empty()))
         {
