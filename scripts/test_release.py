@@ -389,6 +389,24 @@ class WorkflowContract(unittest.TestCase):
         wasm = workflow.split("  wasm-and-source:\n", 1)[1].split("  publish:\n", 1)[0]
         self.assertLess(wasm.index("cargo fetch --locked"), wasm.index("bash src/client_embed/scripts/build.sh"))
 
+    def test_ci_compacts_debug_artifacts_without_weakening_release_or_checks(self):
+        workflow = (release.ROOT / ".github/workflows/ci.yml").read_text()
+        for setting in ("CARGO_PROFILE_DEV_DEBUG: '0'", "CARGO_PROFILE_TEST_DEBUG: '0'",
+                        "CARGO_INCREMENTAL: '0'", "CARGO_BUILD_JOBS: '4'"):
+            self.assertIn(setting, workflow)
+        self.assertIn("ci-compact-debug-v1", workflow)
+        self.assertIn("Report Linux runner resources after checks", workflow)
+        for required in ("cargo test --locked --workspace --all-features --all-targets",
+                         "cargo test --locked --no-default-features --all-targets",
+                         "-D warnings", "python scripts/smoke.py"):
+            self.assertIn(required, workflow)
+        for forbidden in ("continue-on-error", "DEBUG_ASSERTIONS", "OVERFLOW_CHECKS",
+                          "CARGO_PROFILE_RELEASE", "--exclude"):
+            self.assertNotIn(forbidden, workflow)
+        publishing = (release.ROOT / ".github/workflows/release.yml").read_text()
+        self.assertNotIn("CARGO_PROFILE_", publishing)
+        self.assertNotIn("CARGO_INCREMENTAL", publishing)
+
     def test_publish_is_gated_by_all_ci_jobs_and_only_main(self):
         workflow = (release.ROOT / ".github/workflows/ci.yml").read_text()
         block = workflow.split("  release:\n", 1)[1]

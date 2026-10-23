@@ -10,6 +10,13 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # CI runs many feature sets on small hosted runners. Keep test assertions,
+  # but do not retain full DWARF or incremental objects for every feature set.
+  # Published artifacts use the separate release workflow/profile unchanged.
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '4'
 jobs:
   check:
     timeout-minutes: 45
@@ -28,6 +35,13 @@ jobs:
         with:
           python-version: '3.13'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: ci-compact-debug-v1
+      - name: Report Linux runner resources before the build matrix
+        if: runner.os == 'Linux'
+        run: |
+          df -h .
+          free -h
       - name: Verify reviewed protocol fixture bytes
         run: python scripts/check_protocol_fixtures.py
       - name: Run Python regressions including Windows-style checkout
@@ -57,6 +71,12 @@ jobs:
           RESTAI_S3_SECRET_ACCESS_KEY: local-only-test-secret
       - run: python scripts/smoke.py
       - run: python scripts/gateway_features_smoke.py
+      - name: Report Linux runner resources after checks
+        if: always() && runner.os == 'Linux'
+        run: |
+          df -h .
+          free -h
+          if [ -d target ]; then du -sh target; fi
 
   protocol-modules:
     runs-on: ubuntu-latest

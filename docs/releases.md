@@ -11,6 +11,8 @@
 
 Rust 工具链固定为 **1.95.0**，CI 与 release job 显式使用相同版本，仓库及 source SDK 的 `rust-toolchain.toml` 也同步固定。升级时应同时修改工具链文件与两个工作流，并重新验证全部矩阵；不跟随 `stable` 自动漂移，也不放宽 `-D warnings`。
 
+CI 的 Debug/test 构建不保留完整调试符号与增量编译对象，并将 Cargo 构建并行度限制为 4，降低多 feature 矩阵的磁盘／内存压力；测试断言、溢出检查、Clippy 严格级别和测试范围不变。Linux 综合检查前后记录磁盘与内存状态。正式 release workflow 的 profile 与优化配置不受这些仅用于 CI 的设置影响。
+
 每次 main 更新分别构建、分别发布，不用会取消或替换待执行更新的全局 concurrency group。PR、非 main 分支和失败的 CI 不会创建版本或 Release。手动重跑同一 workflow run 不会生成第二个版本。
 
 ## 自动版本规则
