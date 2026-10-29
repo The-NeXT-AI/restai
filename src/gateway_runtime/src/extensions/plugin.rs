@@ -180,6 +180,7 @@ pub struct Registry {
     adapters: HashMap<String, Arc<dyn ProtocolAdapter>>,
     modules: HashMap<String, Arc<dyn Module>>,
     selectors: HashMap<String, Arc<dyn crate::routing::DeploymentSelector>>,
+    strategies: HashMap<String, Arc<dyn crate::routing::RoutingStrategyFactory>>,
     server_tools: Option<Arc<crate::server_tools::ServerToolsConfig>>,
 }
 impl Registry {
@@ -269,8 +270,9 @@ impl Registry {
     ) -> Result<()> {
         let name = selector.name();
         if name.is_empty()
-            || matches!(name, "weighted" | "least_inflight" | "priority")
+            || matches!(name, "weighted" | "least_inflight" | "priority" | "fixed")
             || self.selectors.contains_key(name)
+            || self.strategies.contains_key(name)
         {
             return Err(Error::Config(
                 "duplicate/reserved deployment selector".into(),
@@ -287,6 +289,31 @@ impl Registry {
             .get(name)
             .cloned()
             .ok_or_else(|| Error::Config(format!("unknown deployment selector {name}")))
+    }
+    pub fn register_strategy(
+        &mut self,
+        factory: Arc<dyn crate::routing::RoutingStrategyFactory>,
+    ) -> Result<()> {
+        let name = factory.name();
+        if name.is_empty()
+            || name.len() > 128
+            || matches!(name, "weighted" | "least_inflight" | "priority" | "fixed")
+            || self.selectors.contains_key(name)
+            || self.strategies.contains_key(name)
+        {
+            return Err(Error::Config("duplicate/reserved routing strategy".into()));
+        }
+        self.strategies.insert(name.into(), factory);
+        Ok(())
+    }
+    pub(crate) fn strategy(
+        &self,
+        name: &str,
+    ) -> Result<Arc<dyn crate::routing::RoutingStrategyFactory>> {
+        self.strategies
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::Config(format!("unknown routing strategy {name}")))
     }
     pub fn register_module(&mut self, m: Arc<dyn Module>) -> Result<()> {
         if self.modules.contains_key(m.name()) {

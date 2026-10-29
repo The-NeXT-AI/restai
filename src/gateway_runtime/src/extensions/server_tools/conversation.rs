@@ -43,28 +43,6 @@ pub(crate) fn project(
                 }
             }
         }
-        "anthropic" => {
-            if let Some(parts) = view.get_mut("content").and_then(Value::as_array_mut) {
-                if strict
-                    && parts.iter().any(|p| {
-                        matches!(
-                            p.get("type").and_then(Value::as_str),
-                            Some("thinking" | "redacted_thinking")
-                        )
-                    })
-                {
-                    return Err(Error::Protocol(
-                        "funded MCP continuation does not support thinking blocks".into(),
-                    ));
-                }
-                parts.retain(|p| {
-                    !matches!(
-                        p.get("type").and_then(Value::as_str),
-                        Some("thinking" | "redacted_thinking")
-                    )
-                });
-            }
-        }
         "openai-responses" => {
             if let Some(output) = view.get_mut("output").and_then(Value::as_array_mut) {
                 if strict
@@ -176,4 +154,51 @@ pub(crate) fn append(
         _ => return Err(Error::Unsupported("MCP conversation protocol".into())),
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "protocol-openai", feature = "protocol-anthropic"))]
+mod reasoning_tests {
+    use super::*;
+    #[test]
+    fn funded_chat_turn_keeps_reasoning_in_projection_and_continuation() {
+        let adapter = crate::protocol::builtin_adapter("openai").unwrap();
+        let raw = json!({"id":"c","model":"m","choices":[{"message":{"role":"assistant","content":null,"reasoning_content":"preserve exactly","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":5}});
+        let c = project(adapter.as_ref(), &raw, true, 0).unwrap();
+        assert!(
+            c.content
+                .iter()
+                .any(|p| matches!(p,Content::Reasoning{text,..} if text=="preserve exactly"))
+        );
+        let mut wire = json!({"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","clear_thinking":false}});
+        append(
+            &mut wire,
+            "openai",
+            &raw,
+            &[("c1".into(), "f".into(), json!({"ok":true}))],
+        )
+        .unwrap();
+        assert_eq!(wire["messages"][1], raw["choices"][0]["message"]);
+        assert_eq!(wire["messages"][2]["tool_call_id"], "c1");
+        assert_eq!(wire["thinking"]["clear_thinking"], false);
+    }
+    #[test]
+    fn funded_messages_turn_keeps_omitted_signature_and_redacted_state() {
+        let adapter = crate::protocol::builtin_adapter("anthropic").unwrap();
+        let raw = json!({"id":"c","model":"m","content":[{"type":"thinking","thinking":"","signature":"opaque"},{"type":"redacted_thinking","data":"ciphertext"},{"type":"tool_use","id":"c1","name":"f","input":{}}],"stop_reason":"tool_use","usage":{"input_tokens":3,"output_tokens":5}});
+        let c = project(adapter.as_ref(), &raw, true, 0).unwrap();
+        assert_eq!(c.content.len(), 3);
+        let mut wire = json!({"messages":[]});
+        append(
+            &mut wire,
+            "anthropic",
+            &raw,
+            &[("c1".into(), "f".into(), json!({"ok":true}))],
+        )
+        .unwrap();
+        assert_eq!(wire["messages"][0]["content"], raw["content"]);
+        assert_eq!(
+            adapter.encode_response(&c).unwrap()["content"],
+            raw["content"]
+        );
+    }
 }

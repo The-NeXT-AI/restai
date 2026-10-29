@@ -125,7 +125,7 @@ S3 音视频链路通过 `GatewayConfig.media_storage` 与同一 `SecretProvider
 
 ## 请求级 BYOK
 
-`GatewayConfig.byok: Option<Arc<ByokConfig>>` 与 CLI 共用请求引擎。将入口路径加入 `ByokConfig.routes`，配置凭据来源 `header` 与 `prices: Vec<ByokPrice>`，并启用 observability 的 enabled/usage；通过 `Observer::on_report` 或 `ReportQueue` 接收包含 `byok`、缓存 Token、`estimated_cost`、`cost_currency` 的请求报告。Key 只用于当前请求，不通过 SecretProvider 托管或跨请求缓存。独立网关认证时改用 `x-restai-upstream-key`，不要复用 Authorization。价格缺失或用量不完整时金额为空；记录为 best-effort，不是供应商结算账本。完整配置、安全边界与示例见 [BYOK](../../docs/byok.md)。
+`GatewayConfig.byok: Option<Arc<ByokConfig>>` 与 CLI 共用请求引擎。在渠道上打开开关——直接入口路由 `Route.byok` 或模型路由 `DeploymentConfig.byok`——并在 `[byok]` 配置凭据来源 `header` 与 `prices: Vec<ByokPrice>`，同时启用 observability 的 enabled/usage；通过 `Observer::on_report` 或 `ReportQueue` 接收包含 `byok`（反映实际选中渠道）、缓存 Token、`estimated_cost`、`cost_currency` 的请求报告。Key 只用于当前请求，不通过 SecretProvider 托管或跨请求缓存。独立网关认证时改用 `x-restai-upstream-key`，不要复用 Authorization。价格缺失或用量不完整时金额为空；记录为 best-effort，不是供应商结算账本。完整配置、安全边界与示例见 [BYOK](../../docs/byok.md)。
 
 ## Provider / 多模型 TOML 与模型发现
 
@@ -140,3 +140,11 @@ S3 音视频链路通过 `GatewayConfig.media_storage` 与同一 `SecretProvider
 ## 原生 WebSocket
 
 `GatewayConfig.websocket` 与 CLI 共用策略和账本；安装内置 Registry 后可挂载原生 Responses/Realtime/Gemini Live。宿主必须保留 HTTP Upgrade 扩展，裸 Hyper 使用 `.with_upgrades()`；升级后的连接会继续固定实例和旧快照，不能用空 101 响应体的完成代替会话完成。范围、计费和示例见 [WebSocket](../../docs/websocket.md)。
+
+### HTTP → WS 语音桥接
+
+`GatewayConfig.speech_bridge` 与 CLI 共享限额和校验。`openai-transcriptions → dashscope-asr-ws` / `openai-speech → dashscope-tts-ws` 使用普通 HTTP 请求，无需宿主支持下游 Upgrade。限制与示例见 [语音桥接](../../docs/speech-bridge.md)。支持 `access.accounting.speech_models` 按 ASR 秒数 / TTS 字符数进行本机持久扣费，与普通请求共用余额；缺失可信终态用量保留冻结。token TPM / Portal 仍不支持，不会用音频字节估算账单。
+
+### 原生 WS 实时 ASR/TTS
+
+`dashscope-asr-ws` / `dashscope-tts-ws` 可同时用作客户端和上游协议，直接转发 PCM 音频、识别中间结果与分段 TTS。与 CLI 共用执行器和单位账本，不增加模型专用后端。宿主必须支持 HTTP Upgrade（裸 Hyper `.with_upgrades()`）；详见 [实时语音链路](../../docs/speech-websocket.md)。

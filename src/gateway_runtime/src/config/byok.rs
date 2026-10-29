@@ -10,17 +10,14 @@ use std::{
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ByokConfig {
-    /// Entry routes that require a caller-supplied provider key; no static fallback.
-    pub routes: Vec<String>,
     /// Authorization: Bearer by default. Other supported headers carry a raw key.
     pub header: String,
-    /// Display estimates keyed by actual upstream protocol and model, not client aliases.
+    /// Display estimates keyed by supplier origin, upstream protocol and actual model.
     pub prices: Vec<ByokPrice>,
 }
 impl Default for ByokConfig {
     fn default() -> Self {
         Self {
-            routes: Vec::new(),
             header: "authorization".into(),
             prices: Vec::new(),
         }
@@ -30,17 +27,20 @@ impl Default for ByokConfig {
 #[serde(deny_unknown_fields)]
 pub struct ByokPrice {
     pub protocol: String,
+    /// Canonical supplier origin; omitted legacy rates require one origin per protocol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     pub model: String,
     pub pricing: Pricing,
 }
 impl ByokConfig {
-    pub(crate) fn includes(&self, path: &str) -> bool {
-        self.routes.iter().any(|p| p == path)
+    pub(crate) fn any_channel(config: &Config) -> bool {
+        config.routes.iter().any(|r| r.byok) || config.routing.deployments.iter().any(|d| d.byok)
     }
     pub(crate) fn validate(&self, config: &Config, registry: &Registry) -> Result<()> {
         let fail = |message: &str| Error::Config(message.into());
-        if self.routes.is_empty() || self.routes.len() > 1024 || self.prices.len() > 4096 {
-            return Err(fail("invalid BYOK route/price capacity"));
+        if self.prices.len() > 4096 {
+            return Err(fail("invalid BYOK price capacity"));
         }
         if !matches!(
             self.header.as_str(),
@@ -57,14 +57,17 @@ impl ByokConfig {
                 "BYOK Authorization conflicts with gateway authentication; use x-restai-upstream-key",
             ));
         }
-        if config.portal.is_some()
-            || config
-                .access
-                .as_ref()
-                .is_some_and(|a| a.accounting.is_some())
+        // Portal coexistence is channel-scoped: BYOK channels bypass portal
+        // grants/settle entirely (observation only) while static channels keep
+        // prepaid accounting, so mixing cannot double-charge a balance. Local
+        // access accounting stays exclusive: it has no per-channel bypass.
+        if config
+            .access
+            .as_ref()
+            .is_some_and(|a| a.accounting.is_some())
         {
             return Err(fail(
-                "BYOK cost observation cannot be combined with prepaid accounting",
+                "BYOK cost observation cannot be combined with local prepaid accounting",
             ));
         }
         if !config.observability.enabled || !config.observability.usage {
@@ -72,75 +75,118 @@ impl ByokConfig {
                 "BYOK requires observability.enabled and observability.usage",
             ));
         }
-        let mut paths = HashSet::new();
-        for path in &self.routes {
+        for d in config.routing.deployments.iter().filter(|d| d.byok) {
+            if !config
+                .routing
+                .models
+                .iter()
+                .any(|m| m.deployments.iter().any(|id| id == &d.id))
+            {
+                return Err(fail("BYOK deployment is not referenced by any model route"));
+            }
+        }
+        // A caller key authorizes exactly one upstream origin per routing scope.
+        // Direct entry routes share one scope (any channel may be picked), while
+        // model-routed BYOK deployments are pinned per explicit model rule — the
+        // requested model selects the channel, so different models on one entry
+        // path may dial different providers. Wildcard rules receive unmatched
+        // models and therefore keep the strict per-path scope.
+        let mut origins: HashMap<String, String> = HashMap::new();
+        let mut protocol_origins: HashMap<&str, HashSet<String>> = HashMap::new();
+        let mut byok_origin = |scope: &str, url: &reqwest::Url| -> Result<()> {
+            let origin = url.origin().ascii_serialization();
+            match origins.get(scope) {
+                Some(seen) if seen != &origin => Err(fail(
+                    "BYOK channels of one routing scope must share a single upstream origin",
+                )),
+                Some(_) => Ok(()),
+                None => {
+                    origins.insert(scope.to_owned(), origin);
+                    Ok(())
+                }
+            }
+        };
+        let mut channels = 0usize;
+        for route in config.routes.iter().filter(|r| r.byok) {
+            if config.routing.models.iter().any(|m| m.path == route.path) {
+                return Err(fail(
+                    "model-routed paths set byok on deployments, not the entry route",
+                ));
+            }
+            let url = validate_channel(
+                registry,
+                &route.client_protocol,
+                &route.upstream_protocol,
+                &route.upstream_url,
+                route.api_key_env.as_ref(),
+                route.upstream_model.as_deref(),
+            )?;
+            protocol_origins
+                .entry(&route.upstream_protocol)
+                .or_default()
+                .insert(url.origin().ascii_serialization());
+            byok_origin(&route.path, &url)?;
+            channels += 1;
+        }
+        for rule in &config.routing.models {
             let route = config
                 .routes
                 .iter()
-                .find(|r| &r.path == path)
+                .find(|r| r.path == rule.path)
                 .ok_or_else(|| fail("BYOK references an unknown entry route"))?;
-            if !paths.insert(path) || route.api_key_env.is_some() {
-                return Err(fail(
-                    "BYOK routes must be unique and cannot have static provider credentials",
-                ));
-            }
-            if registry
-                .adapter(&route.client_protocol)?
-                .operation()
-                .is_some()
-                || registry
-                    .adapter(&route.upstream_protocol)?
-                    .operation()
-                    .is_some()
-                || !registry
-                    .adapter(&route.upstream_protocol)?
-                    .metering_capabilities()
-                    .trusted_usage
-            {
-                return Err(fail("BYOK requires an upstream with trusted token usage"));
-            }
-            let url = reqwest::Url::parse(&route.upstream_url)
-                .map_err(|_| fail("invalid BYOK upstream URL"))?;
-            let loopback = url.host_str().is_some_and(|host| {
-                host == "localhost"
-                    || host
-                        .trim_matches(['[', ']'])
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.to_canonical().is_loopback())
-            });
-            if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
-                return Err(fail(
-                    "BYOK requires HTTPS upstreams (HTTP is only allowed on loopback)",
-                ));
-            }
-            let origin = url.origin();
-            // A caller authorizes one provider origin, not arbitrary failover targets.
-            for rule in config.routing.models.iter().filter(|r| r.path == *path) {
-                for id in &rule.deployments {
-                    let deployment = config
-                        .routing
-                        .deployments
-                        .iter()
-                        .find(|d| d.id == *id)
-                        .ok_or_else(|| fail("unknown BYOK deployment"))?;
-                    let target = reqwest::Url::parse(&deployment.url)
-                        .map_err(|_| fail("invalid BYOK deployment URL"))?;
-                    if deployment.api_key_env.is_some()
-                        || deployment.protocol != route.upstream_protocol
-                        || target.origin() != origin
-                    {
-                        return Err(fail(
-                            "BYOK deployments must use the same upstream protocol/origin and no static key",
-                        ));
-                    }
+            // Explicit model rules scope per model; the wildcard keeps the path scope.
+            let scope = if rule.model == "*" {
+                rule.path.clone()
+            } else {
+                format!("{}\u{0}{}", rule.path, rule.model)
+            };
+            for id in &rule.deployments {
+                let deployment = config
+                    .routing
+                    .deployments
+                    .iter()
+                    .find(|d| &d.id == id)
+                    .ok_or_else(|| fail("unknown BYOK deployment"))?;
+                if !deployment.byok {
+                    continue;
                 }
+                let url = validate_channel(
+                    registry,
+                    &route.client_protocol,
+                    &deployment.protocol,
+                    &deployment.url,
+                    deployment.api_key_env.as_ref(),
+                    deployment.model.as_deref(),
+                )?;
+                protocol_origins
+                    .entry(&deployment.protocol)
+                    .or_default()
+                    .insert(url.origin().ascii_serialization());
+                byok_origin(&scope, &url)?;
+                channels += 1;
             }
+        }
+        // Portal-managed entries may legitimately have zero BYOK channels
+        // while the catalog is empty: pre-merge routes still declare
+        // portal_models, and post-merge configs carry the applied marker.
+        if channels == 0 && !config.portal_catalog_applied && !config.wants_portal_catalog() {
+            return Err(fail("BYOK configured without any byok channel"));
         }
         let mut prices = HashSet::new();
         for price in &self.prices {
+            let origin = price.origin.as_deref().map(price_origin).transpose()?;
+            if origin.is_none()
+                && protocol_origins
+                    .get(price.protocol.as_str())
+                    .is_some_and(|o| o.len() > 1)
+            {
+                return Err(fail(
+                    "BYOK prices require origin when a protocol uses multiple supplier origins",
+                ));
+            }
             if price.model.is_empty()
                 || price.model.len() > 256
-                || !prices.insert((&price.protocol, &price.model))
+                || !prices.insert((&price.protocol, &price.model, origin))
             {
                 return Err(fail("invalid/duplicate BYOK model price"));
             }
@@ -156,28 +202,175 @@ impl ByokConfig {
         Ok(())
     }
 }
+/// One upstream channel (direct entry route or routing deployment): the caller
+/// key replaces static credentials, so usage metering must stay trusted and the
+/// endpoint must not downgrade to plain HTTP off loopback.
+fn validate_channel(
+    registry: &Registry,
+    client_protocol: &str,
+    upstream_protocol: &str,
+    url: &str,
+    static_key: Option<&String>,
+    model: Option<&str>,
+) -> Result<reqwest::Url> {
+    let fail = |message: &str| Error::Config(message.into());
+    if static_key.is_some() {
+        return Err(fail(
+            "BYOK channels cannot have static provider credentials",
+        ));
+    }
+    let client = registry.adapter(client_protocol)?;
+    let upstream = registry.adapter(upstream_protocol)?;
+    // System One is the only audited native operation with a token
+    // usage contract. Do not open BYOK for media/jobs or conversions.
+    let allowed_operation = match (client.operation(), upstream.operation()) {
+        (None, None) => true,
+        (Some(source), Some(target)) => {
+            use crate::protocol::operations::{Format, Operation};
+            source.operation == Operation::SystemOne
+                && target.operation == Operation::SystemOne
+                && source.format == Format::Typesafe
+                && target.format == Format::Typesafe
+        }
+        _ => false,
+    };
+    if !allowed_operation || !upstream.metering_capabilities().trusted_usage {
+        return Err(fail("BYOK requires an upstream with trusted token usage"));
+    }
+    let url = reqwest::Url::parse(url).map_err(|_| fail("invalid BYOK upstream URL"))?;
+    let loopback = url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.to_canonical().is_loopback())
+    });
+    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+        return Err(fail(
+            "BYOK requires HTTPS upstreams (HTTP is only allowed on loopback)",
+        ));
+    }
+    for actual in upstream.upstream_urls(url.clone(), model)? {
+        if actual.origin() != url.origin() {
+            return Err(fail(
+                "BYOK adapter URLs must preserve the configured origin",
+            ));
+        }
+    }
+    Ok(url)
+}
 
+fn price_origin(text: &str) -> Result<String> {
+    let url =
+        reqwest::Url::parse(text).map_err(|_| Error::Config("invalid BYOK price origin".into()))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::Config(
+            "BYOK price origin must be an absolute origin without credentials, path or query"
+                .into(),
+        ));
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+type OriginPrices = HashMap<String, Arc<Pricing>>;
 pub(crate) struct PreparedByok {
     header: HeaderName,
-    prices: HashMap<String, HashMap<String, Arc<Pricing>>>,
+    prices: HashMap<String, HashMap<String, OriginPrices>>,
+    // None records explicit static-only models so they do not fall through to
+    // a wildcard's provider when request hooks subsequently rewrite a model.
+    origins: HashMap<String, HashMap<String, Option<String>>>,
 }
 impl PreparedByok {
-    pub(crate) fn new(config: &ByokConfig) -> Self {
-        let mut prices: HashMap<String, HashMap<String, Arc<Pricing>>> = HashMap::new();
+    pub(crate) fn new(config: &ByokConfig, gateway: &Config) -> Self {
+        let mut prices: HashMap<String, HashMap<String, OriginPrices>> = HashMap::new();
         for p in &config.prices {
             prices
                 .entry(p.protocol.clone())
                 .or_default()
-                .insert(p.model.clone(), Arc::new(p.pricing.clone()));
+                .entry(p.model.clone())
+                .or_default()
+                .insert(
+                    p.origin
+                        .as_deref()
+                        .map(price_origin)
+                        .transpose()
+                        .expect("validated origin")
+                        .unwrap_or_default(),
+                    Arc::new(p.pricing.clone()),
+                );
+        }
+        let mut origins: HashMap<String, HashMap<String, Option<String>>> = HashMap::new();
+        for route in gateway.routes.iter().filter(|r| r.byok) {
+            origins.entry(route.path.clone()).or_default().insert(
+                "*".into(),
+                Some(
+                    reqwest::Url::parse(&route.upstream_url)
+                        .expect("validated URL")
+                        .origin()
+                        .ascii_serialization(),
+                ),
+            );
+        }
+        for rule in &gateway.routing.models {
+            let origin = rule
+                .deployments
+                .iter()
+                .find_map(|id| {
+                    gateway
+                        .routing
+                        .deployments
+                        .iter()
+                        .find(|d| &d.id == id && d.byok)
+                })
+                .map(|d| {
+                    reqwest::Url::parse(&d.url)
+                        .expect("validated URL")
+                        .origin()
+                        .ascii_serialization()
+                });
+            origins
+                .entry(rule.path.clone())
+                .or_default()
+                .insert(rule.model.clone(), origin);
         }
         Self {
             header: HeaderName::from_bytes(config.header.as_bytes())
                 .expect("validated BYOK header"),
             prices,
+            origins,
         }
     }
-    pub(crate) fn price(&self, protocol: &str, model: &str) -> Option<Arc<Pricing>> {
-        self.prices.get(protocol)?.get(model).cloned()
+    pub(crate) fn price(
+        &self,
+        protocol: &str,
+        model: &str,
+        url: &reqwest::Url,
+    ) -> Option<Arc<Pricing>> {
+        let prices = self.prices.get(protocol)?.get(model)?;
+        prices
+            .get(&url.origin().ascii_serialization())
+            .or_else(|| prices.get(""))
+            .cloned()
+    }
+    pub(crate) fn bind_request(
+        &self,
+        credential: &mut Credential,
+        path: &str,
+        model: &str,
+    ) -> Result<()> {
+        if let Some(models) = self.origins.get(path)
+            && let Some(Some(origin)) = models.get(model).or_else(|| models.get("*"))
+        {
+            credential.bind(origin)?;
+        }
+        Ok(())
     }
     pub(crate) fn credential(&self, headers: &HeaderMap) -> Result<Credential> {
         let invalid = || Error::Policy {
@@ -207,13 +400,59 @@ impl PreparedByok {
         }
         let mut key = HeaderValue::from_str(key).map_err(|_| invalid())?;
         key.set_sensitive(true);
-        Ok(Credential(key))
+        let mut values = headers.get_all("x-restai-upstream-origin").iter();
+        let origin = values
+            .next()
+            .map(|v| {
+                v.to_str()
+                    .ok()
+                    .filter(|s| s.len() <= 2048)
+                    .and_then(|s| price_origin(s).ok())
+                    .ok_or_else(Credential::origin_error)
+            })
+            .transpose()?;
+        if values.next().is_some() {
+            return Err(Credential::origin_error());
+        }
+        Ok(Credential { key, origin })
+    }
+    /// Mixed-channel paths: a missing header routes to static channels, while a
+    /// present-but-malformed one still fails closed.
+    pub(crate) fn optional_credential(&self, headers: &HeaderMap) -> Result<Option<Credential>> {
+        if headers.get(&self.header).is_none() {
+            return Ok(None);
+        }
+        self.credential(headers).map(Some)
     }
 }
 /// No Debug/Serialize/Clone: raw secrets stay in their request lifecycle only.
-pub(crate) struct Credential(HeaderValue);
+pub(crate) struct Credential {
+    key: HeaderValue,
+    origin: Option<String>,
+}
 impl Credential {
     pub(crate) fn key(&self) -> &str {
-        self.0.to_str().expect("validated BYOK key")
+        self.key.to_str().expect("validated BYOK key")
+    }
+    fn bind(&mut self, origin: &str) -> Result<()> {
+        if self.origin.as_deref().is_some_and(|bound| bound != origin) {
+            return Err(Self::origin_error());
+        }
+        self.origin = Some(origin.into());
+        Ok(())
+    }
+    pub(crate) fn authorize(&self, url: &reqwest::Url) -> Result<()> {
+        if self.origin.as_deref() == Some(url.origin().ascii_serialization().as_str()) {
+            Ok(())
+        } else {
+            Err(Self::origin_error())
+        }
+    }
+    fn origin_error() -> Error {
+        Error::Policy {
+            status: http::StatusCode::FORBIDDEN,
+            reason: "byok_origin_mismatch",
+            retry_after: None,
+        }
     }
 }

@@ -28,7 +28,11 @@ pub(super) fn expand(value: &mut Value) -> Result<()> {
     let shorthand = root
         .get("routes")
         .and_then(Value::as_array)
-        .is_some_and(|routes| routes.iter().any(|r| r.get("models").is_some()));
+        .is_some_and(|routes| {
+            routes
+                .iter()
+                .any(|r| r.get("models").is_some() || r.get("portal_models").is_some())
+        });
     if supplied.is_none() && !shorthand {
         return Ok(());
     }
@@ -83,6 +87,45 @@ pub(super) fn expand(value: &mut Value) -> Result<()> {
         let Some(route) = route.as_object_mut() else {
             return Err(invalid("route must be a table"));
         };
+        if route.get("portal_models").and_then(Value::as_bool) == Some(true) {
+            // Portal-managed entries declare only the client surface; upstream
+            // channels arrive via the catalog push. A sentinel upstream keeps
+            // the strict route schema valid pre-merge; the merge either fills
+            // it from the catalog or drops the route (fail-closed).
+            for field in [
+                "models",
+                "upstream_protocol",
+                "upstream_url",
+                "upstream_model",
+                "api_key_env",
+                "byok",
+            ] {
+                if route.contains_key(field) {
+                    return Err(invalid(format!(
+                        "portal_models entries cannot declare {field}; the portal catalog owns upstream channels"
+                    )));
+                }
+            }
+            let client = route
+                .get("client_protocol")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("route requires client_protocol"))?
+                .to_owned();
+            if client == "gemini" {
+                return Err(invalid(
+                    "portal_models entries require JSON model selection; Gemini client URL routes must use explicit routing",
+                ));
+            }
+            route.insert(
+                "upstream_protocol".into(),
+                json!(super::catalog::PENDING_UPSTREAM_URL_PLACEHOLDER_PROTOCOL),
+            );
+            route.insert(
+                "upstream_url".into(),
+                json!(super::catalog::PENDING_UPSTREAM_URL),
+            );
+            continue;
+        }
         let Some(models) = route.remove("models") else {
             continue;
         };

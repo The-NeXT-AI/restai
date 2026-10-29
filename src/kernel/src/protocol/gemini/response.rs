@@ -65,6 +65,10 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
             .iter()
             .map(|p| {
                 Ok(match p {
+                    Content::Reasoning {
+                        text,
+                        signature: None,
+                    } => json!({"text":text,"thought":true}),
                     Content::Text(t) => json!({"text":t}),
                     Content::ToolCall {
                         id,

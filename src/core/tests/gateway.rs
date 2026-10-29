@@ -87,8 +87,10 @@ fn config(url: &str, client: &str, upstream: &str) -> Config {
             upstream_url: format!("{url}/upstream"),
             upstream_model: Some("provider-model".into()),
             api_key_env: None,
+            byok: false,
             stream: None,
             filters: Vec::new(),
+            portal_models: false,
         }],
         ..Config::default()
     }
@@ -2501,17 +2503,23 @@ async fn byok_native_http_converts_auth_and_exports_estimated_cost() {
             .as_nanos()
     ));
     let mut c = config(&upstream.url, "openai", "anthropic");
+    c.routes[0].byok = true;
     c.byok = Some(Arc::new(restai::config::ByokConfig {
-        routes: vec!["/v1/chat/completions".into()],
         prices: vec![restai::config::ByokPrice {
             protocol: "anthropic".into(),
+            origin: None,
             model: "provider-model".into(),
             pricing: restai::billing::Pricing {
                 currency: "USD".into(),
-                input_per_million: "1".into(),
-                output_per_million: "2".into(),
+                input_per_million: Some("1".into()),
+                output_per_million: Some("2".into()),
                 cached_input_per_million: None,
                 cache_creation_per_million: None,
+                cache_writes: None,
+                context_tiers: None,
+                media_tiers: None,
+                max_units: None,
+                minimum_units: None,
             },
         }],
         ..Default::default()
@@ -2564,4 +2572,353 @@ async fn byok_native_http_converts_auth_and_exports_estimated_cost() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn upstream_error_messages_are_returned_for_json_and_stream_requests() {
+    for protocol in ["openai", "anthropic", "gemini"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let upstream = mock(move |_| {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                Response::builder()
+                    .status(402)
+                    .header("retry-after", "7")
+                    .body(full(
+                        json!({"error":{"message":"Insufficient credits for this model", "code":402,
+                        "metadata":{"raw":"private provider payload"}},"secret":"not forwarded"}),
+                    ))
+                    .unwrap()
+            }
+        })
+        .await;
+        let mut c = config(&upstream.url, "openai", protocol);
+        if protocol == "gemini" {
+            c.routes[0].upstream_model = None;
+            c.routes[0].upstream_url = format!(
+                "{}/v1beta/models/provider-model:generateContent",
+                upstream.url
+            );
+        }
+        let server = gateway(c, Registry::builtins()).await;
+        for streaming in [false, true] {
+            let response = client()
+                .post(format!("{}/v1/chat/completions", server.url))
+                .json(&chat(streaming))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 402);
+            assert_eq!(response.headers()["retry-after"], "7");
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(
+                body["error"]["message"],
+                "Insufficient credits for this model"
+            );
+            assert!(!body.to_string().contains("private provider payload"));
+            assert!(!body.to_string().contains("not forwarded"));
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "do not retry billable requests"
+        );
+    }
+}
+
+#[tokio::test]
+async fn upstream_error_redacts_byok_credentials_but_keeps_diagnostics() {
+    let upstream = mock(|request| async move {
+        assert_eq!(request.headers()["authorization"], "Bearer current-request-key");
+        Response::builder().status(401).body(full(json!({"error":{"message":
+            "Invalid API key current-request-key; Bearer another-private-key; key sk-or-v1-masked***1234"}}))).unwrap()
+    }).await;
+    let mut c = config(&upstream.url, "openai", "openai");
+    c.routes[0].byok = true;
+    c.byok = Some(Arc::new(restai::config::ByokConfig {
+        header: "x-restai-upstream-key".into(),
+        ..Default::default()
+    }));
+    c.observability.enabled = true;
+    c.observability.usage = true;
+    let server = gateway(c, Registry::builtins()).await;
+    let response = client()
+        .post(format!("{}/v1/chat/completions", server.url))
+        .header("x-restai-upstream-key", "current-request-key")
+        .json(&chat(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    let body: Value = response.json().await.unwrap();
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("Invalid API key"));
+    assert!(message.contains("[REDACTED]"));
+    for key in [
+        "current-request-key",
+        "another-private-key",
+        "sk-or-v1-masked",
+    ] {
+        assert!(!message.contains(key), "credential leaked: {message}");
+    }
+}
+
+#[tokio::test]
+async fn upstream_error_invalid_oversized_and_truncated_bodies_keep_status() {
+    let cases = [
+        Bytes::new(),
+        Bytes::from_static(b"<html>secret details</html>"),
+        Bytes::from_static(br#"{"error":{"message":"incomplete"}"#),
+        Bytes::from(
+            json!({"error":{"message":"too large to expose", "raw":"x".repeat(20*1024)}})
+                .to_string(),
+        ),
+    ];
+    for data in cases {
+        let upstream = mock(move |_| {
+            let data = data.clone();
+            async move {
+                Response::builder()
+                    .status(429)
+                    .header("retry-after", "Wed, 21 Oct 2037 07:28:00 GMT")
+                    .body(
+                        Full::new(data)
+                            .map_err(|never: Infallible| match never {})
+                            .boxed_unsync(),
+                    )
+                    .unwrap()
+            }
+        })
+        .await;
+        let server = gateway(
+            config(&upstream.url, "openai", "openai"),
+            Registry::builtins(),
+        )
+        .await;
+        let response = client()
+            .post(format!("{}/v1/chat/completions", server.url))
+            .json(&chat(false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 429);
+        assert_eq!(
+            response.headers()["retry-after"],
+            "Wed, 21 Oct 2037 07:28:00 GMT"
+        );
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["message"], "upstream returned HTTP 429");
+    }
+}
+
+#[tokio::test]
+async fn upstream_error_slow_body_does_not_hide_status_or_stall_client() {
+    let upstream = mock(|_| async {
+        Response::builder()
+            .status(503)
+            .header("retry-after", "2")
+            .body(stream(async_stream::try_stream! {
+                yield Frame::data(Bytes::from_static(br#"{"error":{"message":"partial"#));
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }))
+            .unwrap()
+    })
+    .await;
+    let server = gateway(
+        config(&upstream.url, "openai", "openai"),
+        Registry::builtins(),
+    )
+    .await;
+    let body = timeout(Duration::from_secs(2), async {
+        let response = client()
+            .post(format!("{}/v1/chat/completions", server.url))
+            .json(&chat(false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()["retry-after"], "2");
+        response.json::<Value>().await.unwrap()
+    })
+    .await
+    .expect("error-body reads must be bounded");
+    assert_eq!(body["error"]["message"], "upstream returned HTTP 503");
+}
+
+#[tokio::test]
+async fn upstream_error_redacts_static_provider_key_and_bounds_unicode_message() {
+    let upstream = mock(|_| async {
+        Response::builder().status(403).body(full(json!({"error":{"message":
+            format!("Model permission denied for {}: {}", std::env::var("PATH").unwrap(), "余额不足".repeat(800))}}))).unwrap()
+    }).await;
+    let mut c = config(&upstream.url, "openai", "openai");
+    c.routes[0].api_key_env = Some("PATH".into());
+    let server = gateway(c, Registry::builtins()).await;
+    let response = client()
+        .post(format!("{}/v1/chat/completions", server.url))
+        .json(&chat(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    let body: Value = response.json().await.unwrap();
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("Model permission denied for [REDACTED]"));
+    assert!(message.len() <= 2051);
+    assert!(message.ends_with("..."));
+    assert!(!message.contains(&std::env::var("PATH").unwrap()));
+}
+
+#[tokio::test]
+async fn gemini_url_routes_resolve_provider_prefixed_public_ids() {
+    let upstream = mock(move |req| {
+        async move {
+            let _ = req.into_body().collect().await.unwrap().to_bytes();
+            Response::new(full(json!({
+                "id": "chatcmpl-x", "object": "chat.completion", "model": "glm-5.3",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "好"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+            })))
+        }
+    })
+    .await;
+    let c = Config {
+        routes: vec![Route {
+            path: "/v1beta/models/bigmodel/glm-5.3:generateContent".into(),
+            client_protocol: "gemini".into(),
+            upstream_protocol: "openai".into(),
+            upstream_url: format!("{}/upstream", upstream.url),
+            upstream_model: Some("glm-5.3".into()),
+            api_key_env: None,
+            byok: false,
+            stream: None,
+            filters: Vec::new(),
+            portal_models: false,
+        }],
+        routing: restai::routing::RoutingConfig {
+            deployments: vec![restai::routing::DeploymentConfig {
+                id: "bigmodel-glm53".into(),
+                protocol: "openai".into(),
+                url: format!("{}/upstream", upstream.url),
+                model: Some("glm-5.3".into()),
+                metering_model: Some("bigmodel/glm-5.3".into()),
+                api_key_env: None,
+                byok: false,
+                weight: 1,
+                max_inflight: 256,
+                failure_threshold: 3,
+                cooldown_ms: 1000,
+                rate: None,
+                tokens: None,
+                quota: None,
+            }],
+            models: vec![restai::routing::ModelRoute {
+                path: "/v1beta/models/bigmodel/glm-5.3:generateContent".into(),
+                model: "bigmodel/glm-5.3".into(),
+                deployments: vec!["bigmodel-glm53".into()],
+                strategy: "weighted".into(),
+            }],
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    // Provider-prefixed public ids keep their full form in the URL model slot.
+    let pm = restai::protocol::builtin_adapter("gemini")
+        .unwrap()
+        .path_metadata("/v1beta/models/bigmodel/glm-5.3:generateContent")
+        .unwrap()
+        .expect("metadata");
+    assert_eq!(pm.model, "bigmodel/glm-5.3");
+    assert!(!pm.stream);
+    let pm = restai::protocol::builtin_adapter("gemini")
+        .unwrap()
+        .path_metadata("/v1beta/models/gemini-2.0:streamGenerateContent")
+        .unwrap()
+        .expect("metadata");
+    assert_eq!(pm.model, "gemini-2.0");
+    assert!(pm.stream);
+    let server = gateway(c, Registry::builtins()).await;
+    let response = client()
+        .post(format!(
+            "{}/v1beta/models/bigmodel/glm-5.3:generateContent",
+            server.url
+        ))
+        .header("Content-Type", "application/json")
+        .body(r#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":64}}"#)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["candidates"][0]["content"]["parts"][0]["text"], "好");
+    assert_eq!(body["usageMetadata"]["promptTokenCount"], 3);
+}
+
+#[tokio::test]
+async fn protocol_native_credentials_authenticate_their_own_entries() {
+    let upstream = mock(|_| async { Response::new(full(anthropic_reply())) }).await;
+    let key = std::env::var("PATH").unwrap();
+    let mut gemini = config(&upstream.url, "gemini", "anthropic");
+    gemini.routes[0].path = "/v1beta/models/glm-x:generateContent".into();
+    gemini.gateway_api_key_env = Some("PATH".into());
+    let gemini_server = gateway(gemini, Registry::builtins()).await;
+    let mut messages = config(&upstream.url, "anthropic", "anthropic");
+    messages.routes[0].path = "/v1/messages".into();
+    messages.gateway_api_key_env = Some("PATH".into());
+    let messages_server = gateway(messages, Registry::builtins()).await;
+    let mut chat = config(&upstream.url, "openai", "anthropic");
+    chat.gateway_api_key_env = Some("PATH".into());
+    let chat_server = gateway(chat, Registry::builtins()).await;
+    let http = client();
+
+    // Gemini entries accept x-goog-api-key; anthropic entries x-api-key.
+    let ok = http
+        .post(format!("{}/v1beta/models/glm-x:generateContent", gemini_server.url))
+        .header("x-goog-api-key", &key)
+        .header("Content-Type", "application/json")
+        .body(r#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":64}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ok.status(),
+        StatusCode::OK,
+        "{}",
+        ok.text().await.unwrap()
+    );
+    let ok = http
+        .post(format!("{}/v1/messages", messages_server.url))
+        .header("x-api-key", &key)
+        .header("Content-Type", "application/json")
+        .body(r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":8}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // The native header of ANOTHER protocol is not a credential here.
+    let denied = http
+        .post(format!("{}/v1/chat/completions", chat_server.url))
+        .header("x-goog-api-key", &key)
+        .json(&chat_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    // Bearer keeps working on every entry.
+    let ok = http
+        .post(format!("{}/v1/chat/completions", chat_server.url))
+        .bearer_auth(&key)
+        .json(&chat_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
+fn chat_body(stream: bool) -> Value {
+    json!({"model":"client-model","messages":[{"role":"user","content":"hi"}],"max_tokens":32,"stream":stream})
 }

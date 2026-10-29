@@ -11,7 +11,8 @@ readme = "README.md"
 default = []
 tower = ["dep:tower-service"]
 local-tokenizers = ["dep:tokenizers", "dep:minijinja", "dep:minijinja-contrib", "serde_json/preserve_order", "minijinja/preserve_order"]
-protocols = ["protocol-openai", "protocol-anthropic", "protocol-gemini"]
+protocols = ["protocol-openai", "protocol-anthropic", "protocol-gemini", "protocol-typesafe"]
+protocol-typesafe = ["restai-kernel/protocol-typesafe"]
 protocol-openai = ["restai-kernel/protocol-openai"]
 protocol-anthropic = ["restai-kernel/protocol-anthropic"]
 protocol-gemini = ["restai-kernel/protocol-gemini"]
@@ -19,6 +20,8 @@ javascript-profile = ["javascript"]
 javascript = ["dep:rquickjs", "dep:subtle", "dep:flate2", "dep:encoding_rs", "dep:percent-encoding"]
 
 [dependencies]
+hashbrown = { version = "=0.16.1", default-features = false }
+rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled", "cache"] }
 hyper = { version = "1.8", features = ["server", "http1"] }
 hyper-util = { version = "0.1.20", features = ["tokio"] }
 tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
@@ -59,4 +62,5 @@ minijinja = { version = "=2.19.0", features = ["loader", "json", "fuel", "loop_c
 minijinja-contrib = { version = "=2.19.0", default-features = false, features = ["pycompat"], optional = true }
 
 [dev-dependencies]
+lru = "=0.16.3"
 allocation-counter = "0.8.1"

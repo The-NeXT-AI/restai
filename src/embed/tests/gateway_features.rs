@@ -44,6 +44,7 @@ fn deployment(id: &str, url: &str, protocol: &str) -> DeploymentConfig {
         tokens: None,
         quota: None,
         api_key_env: None,
+        byok: false,
         weight: 1,
         max_inflight: 8,
         failure_threshold: 1,
@@ -53,6 +54,8 @@ fn deployment(id: &str, url: &str, protocol: &str) -> DeploymentConfig {
 }
 fn route(c: &mut GatewayConfig, ds: Vec<DeploymentConfig>) {
     c.routing = RoutingConfig {
+        binding: None,
+        policies: Vec::new(),
         quotas: Vec::new(),
         models: vec![ModelRoute {
             path: "/custom".into(),
@@ -424,7 +427,7 @@ async fn tpm_cancel_without_final_usage_never_refunds_sent_reservation() {
     assert_eq!(g.handle(authed(true)).await.status(), 429);
 }
 #[tokio::test]
-async fn metered_stream_forces_usage_upstream_but_hides_it_from_client_when_requested() {
+async fn metered_stream_forces_usage_upstream_and_delivers_it_to_client_by_default() {
     let server=mock(|req|async move{let v:Value=serde_json::from_slice(&req.into_body().collect().await.unwrap().to_bytes()).unwrap();assert_eq!(v["stream_options"]["include_usage"],true);Response::builder().header("content-type","text/event-stream").body(full("data: {\"id\":\"c\",\"model\":\"alias\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n")).unwrap()}).await;
     let g = quota_gateway(cfg(&server.url), quota()).await;
     let mut r = authed(true);
@@ -435,7 +438,8 @@ async fn metered_stream_forces_usage_upstream_but_hides_it_from_client_when_requ
     let text = std::str::from_utf8(&bytes).unwrap();
     assert!(text.contains("hi"));
     assert!(text.contains("[DONE]"));
-    assert!(!text.contains("prompt_tokens"));
+    assert!(text.contains("\"prompt_tokens\":3"));
+    assert!(text.contains("\"completion_tokens\":2"));
 }
 #[tokio::test]
 async fn malformed_new_configuration_rolls_back_without_resetting_metrics_or_live_requests() {

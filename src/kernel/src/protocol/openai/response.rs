@@ -22,12 +22,23 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
         .as_object()
         .ok_or_else(|| Error::Protocol("completion message must be object".into()))?;
     for key in fields.keys() {
-        if !["role", "content", "tool_calls", "refusal"].contains(&key) {
+        if ![
+            "role",
+            "content",
+            "tool_calls",
+            "refusal",
+            "reasoning_content",
+            "reasoning",
+            "reasoning_details",
+        ]
+        .contains(&key)
+        {
             return Err(Error::Unsupported(format!(
                 "completion message field {key}"
             )));
         }
     }
+    super::super::reasoning::chat_content(m, &mut c.content)?;
     if let Some(refusal) = m.get("refusal").filter(|r| !r.is_null()) {
         c.content.push(Content::Refusal(
             refusal
@@ -91,6 +102,7 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
         let mut refusal = None;
         for part in &c.content {
             match part {
+                Content::Reasoning{..}|Content::RedactedThinking(_)|Content::ReasoningDetails(_)=>{},
                 Content::Text(t)=>text.push_str(t),
                 Content::Refusal(t)=>{if refusal.replace(t).is_some(){return Err(Error::Unsupported("multiple refusal blocks cannot become one Chat refusal".into()));}},
                 Content::ToolCall{id,name,arguments}=>tools.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::json::to_string(arguments)?}})),
@@ -98,6 +110,12 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
             }
         }
         let mut m = json!({"role":"assistant","content":if text.is_empty()&&(!tools.is_empty()||refusal.is_some()){Value::Null}else{json!(text)}});
+        m.as_object_mut().unwrap().extend(
+            super::super::reasoning::chat_fields(&c.content)?
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
         if let Some(refusal) = refusal {
             m["refusal"] = json!(refusal);
         }

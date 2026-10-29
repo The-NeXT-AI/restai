@@ -8,6 +8,15 @@ pub enum Content {
     Text(String),
     Media(super::media::Media),
     Refusal(String),
+    /// Visible provider reasoning, never ordinary answer text. Signatures are
+    /// opaque Anthropic state and must not be invented or dropped.
+    Reasoning {
+        text: String,
+        signature: Option<String>,
+    },
+    RedactedThinking(String),
+    /// OpenRouter's structured, potentially encrypted reasoning sequence.
+    ReasoningDetails(Vec<Value>),
     ToolCall {
         id: String,
         name: String,
@@ -35,6 +44,9 @@ pub struct Tool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenerateRequest {
+    /// Exact validated controls, tagged with their originating wire protocol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<super::super::reasoning::ReasoningConfig>,
     pub model: String,
     pub messages: Vec<Message>,
     #[serde(default)]

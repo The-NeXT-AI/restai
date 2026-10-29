@@ -18,6 +18,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
             "store",
             "background",
             "metadata",
+            "reasoning",
         ],
     )?;
     if v.at("store").as_bool() == Some(true)
@@ -34,6 +35,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
         }
     }
     let mut r = base(v);
+    r.reasoning = super::super::reasoning::decode(v, "openai-responses", &["reasoning"])?;
     r.model = string(v, "model")?;
     r.max_tokens = opt_u64(v, "max_output_tokens")?;
     r.temperature = opt_f64(v, "temperature")?;
@@ -108,6 +110,36 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
                         }],
                     });
                 }
+                "reasoning" => {
+                    // Reasoning history echoed back by clients: visible
+                    // summaries become assistant reasoning and ride chat
+                    // upstreams as reasoning_content. Encrypted provider state
+                    // stays native-only (rejected by the field allowlist).
+                    allowed(item, &["type", "id", "summary"])?;
+                    let summary = array(item, "summary")?;
+                    if summary.is_empty() {
+                        return Err(unsupported(
+                            "encrypted/empty reasoning history needs native Responses items",
+                        ));
+                    }
+                    let mut content = Vec::new();
+                    for part in summary.iter() {
+                        allowed(part, &["type", "text"])?;
+                        if part.at("type") != "summary_text" || !part.at("text").is_string() {
+                            return Err(unsupported(
+                                "reasoning summary part needs native Responses items",
+                            ));
+                        }
+                        content.push(Content::Reasoning {
+                            text: string(part, "text")?.into(),
+                            signature: None,
+                        });
+                    }
+                    r.messages.push(Message {
+                        role: "assistant".into(),
+                        content,
+                    });
+                }
                 _ => {
                     return Err(unsupported(
                         "Responses item requires native Responses endpoint",
@@ -157,6 +189,8 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         };
         for c in &m.content {
             match c{
+            Content::Reasoning{signature:None,text}=>{flush(&mut input,&mut parts);input.push(json!({"type":"reasoning","id":format!("rs_{}",input.len()),"summary":[{"type":"summary_text","text":text}]}));},
+            Content::Reasoning{signature:Some(_),..}|Content::RedactedThinking(_)|Content::ReasoningDetails(_)=>return Err(unsupported("reasoning history requires native Responses items")),
             Content::Text(text)=>parts.push(json!({"type":if m.role=="assistant"{"output_text"}else{"input_text"},"text":text})),
             Content::Media(media)=>parts.push(media::encode_openai(media,true)?),
             Content::Refusal(text)=>parts.push(json!({"type":"refusal","refusal":text})),
@@ -187,5 +221,6 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
             json!({"type":"function","name":t["function"]["name"]})
         };
     }
+    super::super::reasoning::encode(&r.reasoning, "openai-responses", &mut v)?;
     Ok(v)
 }

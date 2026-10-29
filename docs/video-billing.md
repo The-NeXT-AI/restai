@@ -2,7 +2,7 @@
 
 实现日期：2026-10-21。适用于 CLI 和 Gateway Embed 的 **`access.accounting` 本机账户模式**。沿用唯一 kernel 定价实现和现有独占账本；不创建第二套余额，不把视频秒数伪装成 Token。
 
-> Portal 的在线 grant/settle 协议目前只接受 Token 价目表和 Token 用量。本次视频账本不是 Portal 服务实现；`portal` 模式仍拒绝付费视频。不能把本机视频 journal 导入旧的 Portal Token ingestion，不能宣称管理界面、跨节点视频任务或中心媒体对账已经上线。
+> 2026-10-26 更新：Portal 在线协议已支持媒体价目（按秒/分辨率档）与 `units`/`tier` 用量结算，kernel 计价两端一致；但视频任务引擎从本机账本切换到 Portal 授权/结算尚未完成（任务型跨请求 grant 与档位桥接待做），`portal` 模式当前仍拒绝付费视频。不能把本机视频 journal 导入旧的 Portal Token ingestion，不能宣称跨节点视频任务或中心媒体对账已经上线。
 
 ## 支持范围
 

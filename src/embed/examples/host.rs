@@ -16,6 +16,8 @@ async fn main() -> restai_embed::Result<()> {
             upstream_url: "http://127.0.0.1:9000/v1/chat/completions".into(),
             upstream_model: None,
             api_key_env: None,
+            byok: false,
+            portal_models: false,
             stream: None,
             filters: vec![],
         }],

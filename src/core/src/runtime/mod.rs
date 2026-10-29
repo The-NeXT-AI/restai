@@ -255,8 +255,10 @@ mod tests {
                 upstream_url: "http://127.0.0.1:9/unused".into(),
                 upstream_model: None,
                 api_key_env: None,
+                byok: false,
                 stream: None,
                 filters: Vec::new(),
+                portal_models: false,
             }],
             ..Config::default()
         }

@@ -29,13 +29,19 @@ use support::*;
 fn price(protocol: &str, model: &str) -> ByokPrice {
     ByokPrice {
         protocol: protocol.into(),
+        origin: None,
         model: model.into(),
         pricing: billing_sdk::Pricing {
             currency: "USD".into(),
-            input_per_million: "1".into(),
-            output_per_million: "2".into(),
+            input_per_million: Some("1".into()),
+            output_per_million: Some("2".into()),
             cached_input_per_million: None,
             cache_creation_per_million: None,
+            cache_writes: None,
+            context_tiers: None,
+            media_tiers: None,
+            max_units: None,
+            minimum_units: None,
         },
     }
 }
@@ -55,7 +61,6 @@ fn cfg(url: &str, client: &str, upstream: &str, streaming: bool) -> GatewayConfi
     };
     GatewayConfig {
         byok: Some(Arc::new(ByokConfig {
-            routes: vec![path.clone()],
             prices: vec![price(upstream, "fixture-model")],
             ..Default::default()
         })),
@@ -71,8 +76,10 @@ fn cfg(url: &str, client: &str, upstream: &str, streaming: bool) -> GatewayConfi
             upstream_url: format!("{url}{endpoint}"),
             upstream_model: (upstream != "gemini").then(|| "fixture-model".into()),
             api_key_env: None,
+            byok: true,
             stream: None,
             filters: vec![],
+            portal_models: false,
         }],
         ..Default::default()
     }
@@ -323,7 +330,7 @@ async fn separate_gateway_auth_and_raw_byok_headers_do_not_cross_boundaries() {
 }
 
 #[tokio::test]
-async fn openai_stream_usage_is_requested_but_hidden_when_client_did_not_request_it() {
+async fn openai_stream_usage_is_delivered_by_default_when_client_did_not_request_it() {
     let server = mock(|r| async move {
         let input: Value =
             serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -343,12 +350,54 @@ async fn openai_stream_usage_is_requested_but_hidden_when_client_did_not_request
         .insert("authorization", "Bearer provider-secret".parse().unwrap());
     let output = text(g.handle(req).await).await;
     assert!(output.contains("[DONE]"));
+    let mut usage = None;
     for event in parse_chunks([output.as_bytes()]).unwrap() {
         if event.data != "[DONE]" {
             let json: Value = serde_json::from_slice(&event.data).unwrap();
-            assert!(json.get("usage").is_none_or(Value::is_null));
+            if let Some(u) = json.get("usage").filter(|u| !u.is_null()) {
+                assert!(json["choices"].as_array().is_some_and(Vec::is_empty));
+                usage = Some(u.clone());
+            }
         }
     }
+    let usage = usage.expect("usage chunk delivered without client opt-in");
+    assert_eq!(usage["prompt_tokens"], 11);
+    assert_eq!(usage["completion_tokens"], 7);
+    assert_eq!(usage["total_tokens"], 18);
+    assert_eq!(report(&reports).estimated_cost.as_deref(), Some("0.000025"));
+}
+
+#[tokio::test]
+async fn cross_protocol_stream_delivers_usage_by_default_when_client_did_not_request_it() {
+    let server = mock(|_| async {
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(full(wire(&events(&fixture("anthropic"), false))))
+            .unwrap()
+    })
+    .await;
+    let c = cfg(&server.url, "openai", "anthropic", true);
+    let (g, reports) = build(c.clone()).await;
+    let mut input = fixture("openai")["request"].clone();
+    input.as_object_mut().unwrap().remove("stream_options");
+    let mut req = request_at(&c.routes[0].path, input);
+    req.headers_mut()
+        .insert("authorization", "Bearer provider-secret".parse().unwrap());
+    let output = text(g.handle(req).await).await;
+    assert!(output.contains("[DONE]"));
+    let mut usage = None;
+    // Converted streams may interleave SSE comments (heartbeats) with empty data.
+    for event in parse_chunks([output.as_bytes()]).unwrap() {
+        if event.data != "[DONE]" && !event.data.is_empty() {
+            let json: Value = serde_json::from_slice(&event.data).unwrap();
+            if let Some(u) = json.get("usage").filter(|u| !u.is_null()) {
+                usage = Some(u.clone());
+            }
+        }
+    }
+    let usage = usage.expect("converted stream carries usage without client opt-in");
+    assert_eq!(usage["prompt_tokens"], 11);
+    assert_eq!(usage["completion_tokens"], 7);
     assert_eq!(report(&reports).estimated_cost.as_deref(), Some("0.000025"));
 }
 
@@ -433,7 +482,7 @@ async fn cached_tokens_use_configured_rates_and_reload_reprices_only_new_request
     assert_eq!(r.estimated_cost.as_deref(), Some("0.000012"));
     Arc::make_mut(c.byok.as_mut().unwrap()).prices[0]
         .pricing
-        .output_per_million = "4".into();
+        .output_per_million = Some("4".into());
     g.control().reload(c.clone()).await.unwrap();
     assert_eq!(
         g.handle(call(&c, false, Some("new-provider-secret")))
@@ -456,6 +505,8 @@ async fn model_routing_prices_the_selected_upstream_not_the_client_alias() {
     .await;
     let mut c = cfg(&server.url, "openai", "openai", false);
     Arc::make_mut(c.byok.as_mut().unwrap()).prices[0].model = "actual-model".into();
+    // The path is model-routed, so the caller-key channel is the deployment.
+    c.routes[0].byok = false;
     c.routing.deployments = vec![routing::DeploymentConfig {
         id: "d".into(),
         protocol: "openai".into(),
@@ -463,6 +514,7 @@ async fn model_routing_prices_the_selected_upstream_not_the_client_alias() {
         model: Some("actual-model".into()),
         metering_model: Some("unrelated-billing-alias".into()),
         api_key_env: None,
+        byok: true,
         weight: 1,
         max_inflight: 8,
         failure_threshold: 3,
@@ -506,6 +558,7 @@ async fn reload_keeps_inflight_price_snapshots_and_non_byok_routes_keep_static_a
     let mut static_route = c.routes[0].clone();
     static_route.path = "/static".into();
     static_route.api_key_env = Some("static-ref".into());
+    static_route.byok = false;
     c.routes.push(static_route);
     let reports = Arc::new(ReportQueue::new(16).unwrap());
     let g = EmbeddedGateway::builder(c.clone())
@@ -524,7 +577,7 @@ async fn reload_keeps_inflight_price_snapshots_and_non_byok_routes_keep_static_a
     assert!(reports.is_empty(), "old report belongs to held response");
     let next = Arc::make_mut(c.byok.as_mut().unwrap());
     next.header = "x-restai-upstream-key".into();
-    next.prices[0].pricing.output_per_million = "4".into();
+    next.prices[0].pricing.output_per_million = Some("4".into());
     g.control().reload(c.clone()).await.unwrap();
     assert_eq!(
         g.handle(call(&c, false, Some("provider-secret")))
@@ -557,6 +610,235 @@ async fn reload_keeps_inflight_price_snapshots_and_non_byok_routes_keep_static_a
         "new-provider-secret".parse().unwrap(),
     );
     assert_eq!(g.handle(req).await.status(), 200);
+}
+
+#[tokio::test]
+async fn mixed_channel_path_bills_caller_key_only_on_the_byok_deployment() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let server = mock(move |req| {
+        let count = count.clone();
+        async move {
+            let authorization = req.headers()["authorization"].to_str().unwrap();
+            // Exactly one deployment owns each request: the caller key never
+            // reaches the static pool, and the static key never covers a
+            // caller-keyed request.
+            assert!(["Bearer provider-secret", "Bearer static-pool-key"].contains(&authorization));
+            count.fetch_add(1, Ordering::Relaxed);
+            Response::new(json_body(fixture("openai")["response"].clone()))
+        }
+    })
+    .await;
+    let mut c = cfg(&server.url, "openai", "openai", false);
+    Arc::make_mut(c.byok.as_mut().unwrap()).header = "x-restai-upstream-key".into();
+    c.routes[0].byok = false;
+    c.routing.deployments = vec![
+        routing::DeploymentConfig {
+            id: "caller-keyed".into(),
+            protocol: "openai".into(),
+            url: c.routes[0].upstream_url.clone(),
+            model: Some("fixture-model".into()),
+            metering_model: None,
+            api_key_env: None,
+            byok: true,
+            weight: 1,
+            max_inflight: 8,
+            failure_threshold: 3,
+            cooldown_ms: 1000,
+            rate: None,
+            tokens: None,
+            quota: None,
+        },
+        routing::DeploymentConfig {
+            id: "static-pool".into(),
+            protocol: "openai".into(),
+            url: c.routes[0].upstream_url.clone(),
+            model: Some("fixture-model".into()),
+            metering_model: None,
+            api_key_env: Some("pool-ref".into()),
+            byok: false,
+            weight: 1,
+            max_inflight: 8,
+            failure_threshold: 3,
+            cooldown_ms: 1000,
+            rate: None,
+            tokens: None,
+            quota: None,
+        },
+    ];
+    c.routing.models = vec![routing::ModelRoute {
+        path: c.routes[0].path.clone(),
+        model: "fixture-model".into(),
+        deployments: vec!["caller-keyed".into(), "static-pool".into()],
+        strategy: "fixed".into(),
+    }];
+    // fixed strategies come from routing.policies; pin the caller channel first.
+    c.routing.policies = vec![routing::RoutingPolicyConfig {
+        name: "pin-caller".into(),
+        selector: "fixed".into(),
+        options: serde_json::json!({"deployment": "caller-keyed"}),
+        binding: None,
+        migrate_on: vec![],
+    }];
+    c.routing.models[0].strategy = "pin-caller".into();
+    let reports = Arc::new(ReportQueue::new(16).unwrap());
+    let g = EmbeddedGateway::builder(c.clone())
+        .auth(AuthPolicy::HostManaged)
+        .registry(plugin::Registry::builtins())
+        .observer(reports.clone())
+        .secrets(Arc::new(MapSecrets(HashMap::from([(
+            "pool-ref".into(),
+            "static-pool-key".into(),
+        )]))))
+        .build()
+        .await
+        .unwrap();
+
+    // A missing key on a fixed caller-keyed channel is a caller failure.
+    assert_eq!(g.handle(call(&c, false, None)).await.status(), 401);
+    let refused = reports.pop().expect("refused request report");
+    assert!(!refused.byok);
+
+    // With the key, the pinned caller-keyed channel bills it and reports BYOK.
+    let mut keyed = call(&c, false, None);
+    keyed
+        .headers_mut()
+        .insert("x-restai-upstream-key", "provider-secret".parse().unwrap());
+    assert_eq!(g.handle(keyed).await.status(), 200);
+    assert_eq!(report(&reports).deployment.as_deref(), Some("caller-keyed"));
+
+    // Re-pin to the static channel: same path, no key offered, gateway key used.
+    c.routing.policies[0]
+        .options
+        .as_object_mut()
+        .unwrap()
+        .insert("deployment".into(), serde_json::json!("static-pool"));
+    g.control().reload(c.clone()).await.unwrap();
+    assert_eq!(g.handle(call(&c, false, None)).await.status(), 200);
+    let static_report = reports.pop().expect("static channel report");
+    assert!(!static_report.byok);
+    assert_eq!(static_report.deployment.as_deref(), Some("static-pool"));
+    assert_eq!(hits.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn wildcard_rule_routes_unlisted_models_to_the_byok_channel() {
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let captured = seen.clone();
+    let server = mock(move |req| {
+        let captured = captured.clone();
+        async move {
+            let auth = req.headers()["authorization"].to_str().unwrap().to_owned();
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let model = serde_json::from_slice::<Value>(&body).unwrap()["model"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            captured.lock().unwrap().push((auth, model));
+            Response::new(json_body(fixture("openai")["response"].clone()))
+        }
+    })
+    .await;
+    let mut c = cfg(&server.url, "openai", "openai", false);
+    Arc::make_mut(c.byok.as_mut().unwrap()).header = "x-restai-upstream-key".into();
+    c.routes[0].byok = false;
+    let channel = |id: &str, byok: bool| routing::DeploymentConfig {
+        id: id.into(),
+        protocol: "openai".into(),
+        url: c.routes[0].upstream_url.clone(),
+        model: None,
+        metering_model: None,
+        api_key_env: (!byok).then(|| "pool-ref".into()),
+        byok,
+        weight: 1,
+        max_inflight: 8,
+        failure_threshold: 3,
+        cooldown_ms: 1000,
+        rate: None,
+        tokens: None,
+        quota: None,
+    };
+    c.routing.deployments = vec![
+        channel("wildcard-caller", true),
+        channel("static-pool", false),
+    ];
+    c.routing.models = vec![
+        // The fixed pool keeps serving its listed model with or without a key.
+        routing::ModelRoute {
+            path: c.routes[0].path.clone(),
+            model: "fixture-model".into(),
+            deployments: vec!["static-pool".into()],
+            strategy: "weighted".into(),
+        },
+        // Every unlisted model belongs to the caller-keyed channel.
+        routing::ModelRoute {
+            path: c.routes[0].path.clone(),
+            model: "*".into(),
+            deployments: vec!["wildcard-caller".into()],
+            strategy: "weighted".into(),
+        },
+    ];
+    let reports = Arc::new(ReportQueue::new(16).unwrap());
+    let g = EmbeddedGateway::builder(c)
+        .auth(AuthPolicy::HostManaged)
+        .registry(plugin::Registry::builtins())
+        .observer(reports.clone())
+        .secrets(Arc::new(MapSecrets(HashMap::from([(
+            "pool-ref".into(),
+            "static-pool-key".into(),
+        )]))))
+        .build()
+        .await
+        .unwrap();
+
+    // Unlisted model without a key: the only candidate is caller-keyed.
+    let mut unlisted = call_keyless("unlisted-vendor/model-x");
+    assert_eq!(g.handle(unlisted.clone()).await.status(), 401);
+    let refused = reports.pop().expect("refused report");
+    assert!(!refused.byok);
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Unlisted model with the key: wildcard channel, caller model preserved.
+    unlisted
+        .headers_mut()
+        .insert("x-restai-upstream-key", "provider-secret".parse().unwrap());
+    assert_eq!(g.handle(unlisted).await.status(), 200);
+    let keyed = reports.pop().expect("keyed report");
+    assert!(keyed.byok);
+    assert_eq!(keyed.deployment.as_deref(), Some("wildcard-caller"));
+    assert_eq!(
+        keyed.client_model.as_deref(),
+        Some("unlisted-vendor/model-x")
+    );
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        &(
+            "Bearer provider-secret".into(),
+            "unlisted-vendor/model-x".into()
+        )
+    );
+
+    // Listed model ignores the wildcard rule: static pool, static credential,
+    // and an offered caller key is never consumed by the static channel.
+    let mut listed = call_keyless("fixture-model");
+    listed
+        .headers_mut()
+        .insert("x-restai-upstream-key", "provider-secret".parse().unwrap());
+    assert_eq!(g.handle(listed).await.status(), 200);
+    let listed_report = reports.pop().expect("listed report");
+    assert!(!listed_report.byok);
+    assert_eq!(listed_report.deployment.as_deref(), Some("static-pool"));
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        &("Bearer static-pool-key".into(), "fixture-model".into())
+    );
+}
+
+fn call_keyless(model: &str) -> Request<Full<Bytes>> {
+    let mut body = fixture("openai")["request"].clone();
+    body["model"] = json!(model);
+    body["stream"] = json!(false);
+    request_at("/v1/chat/completions", body)
 }
 
 #[tokio::test]

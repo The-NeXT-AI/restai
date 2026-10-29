@@ -1,6 +1,7 @@
 """Release contract tests: no GitHub access, no real publication, no platform toolchains."""
 import io
 import json
+import re
 from pathlib import Path
 import tarfile
 import tempfile
@@ -375,6 +376,31 @@ class Publication(Temporary):
 
 
 class WorkflowContract(unittest.TestCase):
+    def test_local_tokenizers_are_opt_in_without_removing_the_feature(self):
+        cli = tomllib.loads((release.ROOT / "src/core/Cargo.toml").read_text())
+        self.assertEqual(cli["features"]["default"], ["protocols", "javascript"])
+        self.assertEqual(cli["features"]["local-tokenizers"],
+                         ["restai-gateway-runtime/local-tokenizers"])
+        runtime = tomllib.loads((release.ROOT / "src/gateway_runtime/Cargo.toml").read_text())
+        for dependency in ("tokenizers", "minijinja", "minijinja-contrib"):
+            self.assertTrue(runtime["dependencies"][dependency]["optional"])
+            self.assertIn(f"dep:{dependency}", runtime["features"]["local-tokenizers"])
+
+    def test_cli_release_does_not_unify_full_sdk_features(self):
+        workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
+        native = workflow.split("  native:\n", 1)[1].split("  wasm-and-source:\n", 1)[0]
+        builds = re.findall(r"^\s*(cargo build [^\n]+)$", native, re.MULTILINE)
+        self.assertEqual(len(builds), 2)
+        sdk, cli = builds
+        self.assertIn("-p restai-embed -p restai-client-embed-ffi --all-features", sdk)
+        self.assertNotRegex(sdk, r"-p restai(?:\s|$)")
+        self.assertIn("-p restai --bin restai", cli)
+        for option in ("--all-features", "--features", "--no-default-features", "--workspace"):
+            self.assertNotIn(option, cli)
+        self.assertIn('tee -a "$RUNNER_TEMP/release-build.jsonl"', native)
+        self.assertIn("cargo test --locked -p restai --test tokenizer_features",
+                      self.ci_job("check"))
+
     def test_release_matrix_matches_packaging_inventory(self):
         import re
         workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
@@ -407,11 +433,79 @@ class WorkflowContract(unittest.TestCase):
         self.assertNotIn("CARGO_PROFILE_", publishing)
         self.assertNotIn("CARGO_INCREMENTAL", publishing)
 
+    def ci_job(self, job):
+        workflow = (release.ROOT / ".github/workflows/ci.yml").read_text()
+        match = re.search(r"^  " + re.escape(job) + r":\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)", workflow, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(match, job)
+        return match.group(1)
+
+    def test_release_contracts_run_in_parallel_with_debug_on_all_three_systems(self):
+        debug, contracts = self.ci_job("check"), self.ci_job("release-contracts")
+        for block in (debug, contracts):
+            self.assertIn("os: [ubuntu-latest, macos-latest, windows-latest]", block)
+            self.assertNotIn("    needs:", block)
+            self.assertIn("fail-fast: false", block)
+            self.assertIn("toolchain: '1.95.0'", block)
+        commands = (
+            "cargo test --locked --release -p restai-kernel --test json --test metering --test protocols --test multimodal --test operations --test conformance --test operation_conformance --test interactions --test session",
+            "cargo test --locked --release -p restai --test modules",
+        )
+        for command in commands:
+            self.assertEqual(contracts.count(command), 1)
+            self.assertNotIn(command, debug)
+        self.assertNotIn("--no-default-features", contracts)
+        self.assertIn("ci-release-contracts-v1", contracts)
+        profile = tomllib.loads((release.ROOT / "Cargo.toml").read_text())["profile"]["release"]
+        self.assertEqual(profile["lto"], "thin")
+        self.assertEqual(profile["codegen-units"], 1)
+
+    def test_feature_matrices_keep_all_combinations_with_one_writer_per_cache_family(self):
+        expected = ["protocol-openai", "protocol-anthropic", "protocol-gemini", "protocol-typesafe",
+                    "protocol-openai,protocol-anthropic", "protocol-openai,protocol-gemini",
+                    "protocol-anthropic,protocol-gemini", "protocols"]
+        protocols = self.ci_job("protocol-modules")
+        features = re.findall(r"^          - (.*)$", protocols, re.MULTILINE)
+        self.assertEqual(features, expected + ["javascript", "javascript,protocol-openai",
+                                              "javascript,protocol-anthropic", "javascript,protocol-gemini"])
+        self.assertIn("key: ${{ startsWith(matrix.features, 'javascript') && 'javascript' || 'native' }}", protocols)
+        self.assertIn("save-if: ${{ github.ref == 'refs/heads/main' && (matrix.features == 'protocols' || matrix.features == 'javascript,protocol-openai') }}", protocols)
+        self.assertIn('--no-default-features --features "${{ matrix.features }}" --all-targets', protocols)
+        kernel = self.ci_job("kernel-protocol-contracts")
+        self.assertEqual(re.findall(r"^          - (.*)$", kernel, re.MULTILINE), ['""'] + expected)
+        self.assertIn("save-if: ${{ github.ref == 'refs/heads/main' && matrix.features == 'protocols' }}", kernel)
+        self.assertIn("--test conformance --test operation_conformance", kernel)
+
+    def test_wasm_tool_cache_is_isolated_version_checked_and_shared_by_ci_and_release(self):
+        client = self.ci_job("client-wasm")
+        publishing = (release.ROOT / ".github/workflows/release.yml").read_text()
+        wasm = publishing.split("  wasm-and-source:\n", 1)[1].split("  publish:\n", 1)[0]
+        for block in (client, wasm):
+            self.assertIn("uses: ./.github/actions/setup-wasm-bindgen", block)
+            self.assertIn("cache-bin: false", block)
+            self.assertNotIn("cargo install wasm-bindgen-cli", block)
+            self.assertLess(block.index("uses: ./.github/actions/setup-wasm-bindgen"), block.index("bash src/client_embed/scripts/build.sh"))
+        action = (release.ROOT / ".github/actions/setup-wasm-bindgen/action.yml").read_text()
+        self.assertIn("using: composite", action)
+        self.assertIn("${{ runner.temp }}/restai-wasm-bindgen-cli-0.2.129", action)
+        self.assertIn("${{ runner.os }}-${{ runner.arch }}-${{ steps.platform.outputs.image }}-0.2.129", action)
+        self.assertIn("--version 0.2.129", action)
+        self.assertIn("github.ref == 'refs/heads/main'", action)
+        self.assertNotIn("restore-keys:", action)
+        self.assertNotIn(".cargo", action)
+        self.assertNotIn("hashFiles", action)
+        for external in re.findall(r"uses: (actions/[^\s]+)", action):
+            self.assertRegex(external, r"@[0-9a-f]{40}$")
+        packages = tomllib.loads((release.ROOT / "Cargo.lock").read_text())["package"]
+        self.assertEqual({p["version"] for p in packages if p["name"] == "wasm-bindgen"}, {"0.2.129"})
+
     def test_publish_is_gated_by_all_ci_jobs_and_only_main(self):
         workflow = (release.ROOT / ".github/workflows/ci.yml").read_text()
         block = workflow.split("  release:\n", 1)[1]
-        for job in ("check", "protocol-modules", "client-wasm", "kernel-protocol-contracts", "workflow-check"):
-            self.assertIn(job, block.split("permissions:", 1)[0])
+        needs = re.search(r"^    needs: \[([^\]]+)\]$", block, re.MULTILINE)
+        self.assertIsNotNone(needs)
+        self.assertEqual({job.strip() for job in needs.group(1).split(",")},
+                         {"check", "release-contracts", "protocol-modules", "client-wasm",
+                          "kernel-protocol-contracts", "workflow-check"})
         self.assertIn("github.ref == 'refs/heads/main'", block)
         self.assertIn("uses: ./.github/workflows/release.yml", block)
         self.assertNotIn("cancel-in-progress: true", workflow)

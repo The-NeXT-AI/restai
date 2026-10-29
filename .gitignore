@@ -12,6 +12,8 @@ src/core/examples/access-ledger.accounting.lock
 
 # Local optional telemetry output.
 src/core/examples/gateway-reports.jsonl
+src/core/examples/openrouter-byok-requests.jsonl
 
 # Local editor/merge backups stay on disk, not in releases.
 *.orig
+docs/benchmarks

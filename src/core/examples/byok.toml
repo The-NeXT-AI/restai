@@ -8,7 +8,6 @@ usage = true
 report_file = "byok-requests.jsonl"
 
 [byok]
-routes = ["/v1/chat/completions"]
 header = "authorization"
 
 # EXAMPLE prices only: replace the model/rates with your provider contract.
@@ -22,9 +21,12 @@ output_per_million = "15"
 cached_input_per_million = "0.3"
 cache_creation_per_million = "3.75"
 
+# byok = true marks this channel as caller-keyed: requests must carry the
+# provider key in the [byok] header; there is no static fallback.
 [[routes]]
 path = "/v1/chat/completions"
 client_protocol = "openai"
 upstream_protocol = "anthropic"
 upstream_url = "https://api.anthropic.com/v1/messages"
 upstream_model = "your-anthropic-model"
+byok = true

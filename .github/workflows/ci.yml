@@ -55,8 +55,9 @@ jobs:
       - run: cargo test --locked --workspace --all-features --all-targets
       - run: cargo test --locked --no-default-features --all-targets
       - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
-      - run: cargo test --locked --release -p restai-kernel --test json --test metering --test protocols --test multimodal --test operations --test conformance --test operation_conformance --test interactions --test session
-      - run: cargo test --locked --release -p restai --test modules
+      - run: cargo test --locked -p restai --test tokenizer_features
+      - name: Test standalone Jev feature and native HTTP contracts
+        run: cargo test --locked -p restai-kernel -p restai-embed -p restai --no-default-features --features protocol-typesafe --test typesafe
       - run: cargo build --locked --bins --examples
       - run: cargo run --locked -- --config src/core/examples/host_protocol.toml --check
       - run: cargo run --locked -- --config src/core/examples/standard_library.toml --check
@@ -64,6 +65,8 @@ jobs:
       - run: cargo run --locked -- --config src/core/examples/byok.toml --check
       - run: cargo run --locked -- --config src/core/examples/multimodal.toml --check
       - run: cargo run --locked -- --config src/core/examples/gemini-interactions.toml --check
+      - run: cargo run --locked -- --config src/core/examples/typesafe.toml --check
+      - run: cargo run --locked -- --config src/core/examples/typesafe-byok.toml --check
       - run: cargo run --locked -- --config src/core/examples/s3-media.toml --check
         env:
           RESTAI_GATEWAY_KEY: local-gateway-test
@@ -78,6 +81,26 @@ jobs:
           free -h
           if [ -d target ]; then du -sh target; fi
 
+  # Keep production-profile contracts off the Debug job's serial critical path.
+  # Both OS matrices remain required before the release workflow may start.
+  release-contracts:
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.95.0'
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: ci-release-contracts-v1
+      - run: cargo test --locked --release -p restai-kernel --test json --test metering --test protocols --test multimodal --test operations --test conformance --test operation_conformance --test interactions --test session
+      - run: cargo test --locked --release -p restai --test modules
+
   protocol-modules:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -88,6 +111,7 @@ jobs:
           - protocol-openai
           - protocol-anthropic
           - protocol-gemini
+          - protocol-typesafe
           - protocol-openai,protocol-anthropic
           - protocol-openai,protocol-gemini
           - protocol-anthropic,protocol-gemini
@@ -103,6 +127,11 @@ jobs:
           toolchain: '1.95.0'
           components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          # Share common dependencies, not nineteen copies of the whole target.
+          # One main-branch writer per family prevents immutable-cache races.
+          key: ${{ startsWith(matrix.features, 'javascript') && 'javascript' || 'native' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && (matrix.features == 'protocols' || matrix.features == 'javascript,protocol-openai') }}
       - run: cargo clippy --locked --no-default-features --features "${{ matrix.features }}" --all-targets -- -D warnings
       - run: cargo test --locked --no-default-features --features "${{ matrix.features }}" --all-targets
 
@@ -123,11 +152,13 @@ jobs:
         with:
           python-version: '3.13'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          cache-bin: false
       - run: cargo fetch --locked
       - run: python3 scripts/check_shared_boundaries.py
       - run: cargo check --locked -p restai-kernel -p restai-client-embed --all-features --target wasm32-unknown-unknown
       - run: cargo check --locked -p restai-kernel -p restai-client-embed --no-default-features --features wasm --target wasm32-unknown-unknown
-      - run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
+      - uses: ./.github/actions/setup-wasm-bindgen
       - run: bash src/client_embed/scripts/build.sh
       - run: node --test src/client_embed/tests/js.test.mjs src/client_embed/tests/conformance.test.mjs
       - run: CLIENT_EMBED_PROFILE=release CLIENT_EMBED_SIMD=1 bash src/client_embed/scripts/build.sh
@@ -144,6 +175,7 @@ jobs:
           - protocol-openai
           - protocol-anthropic
           - protocol-gemini
+          - protocol-typesafe
           - protocol-openai,protocol-anthropic
           - protocol-openai,protocol-gemini
           - protocol-anthropic,protocol-gemini
@@ -155,6 +187,8 @@ jobs:
           toolchain: '1.95.0'
           components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.features == 'protocols' }}
       - run: cargo test --locked -p restai-kernel --no-default-features --features "${{ matrix.features }}" --test conformance --test operation_conformance
       - run: cargo clippy --locked -p restai-kernel --no-default-features --features "${{ matrix.features }}" --all-targets -- -D warnings
 
@@ -176,7 +210,7 @@ jobs:
   release:
     name: Build and publish release
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    needs: [check, protocol-modules, client-wasm, kernel-protocol-contracts, workflow-check]
+    needs: [check, release-contracts, protocol-modules, client-wasm, kernel-protocol-contracts, workflow-check]
     permissions:
       contents: write
     uses: ./.github/workflows/release.yml

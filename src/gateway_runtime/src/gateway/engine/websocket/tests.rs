@@ -164,8 +164,10 @@ fn config(url: &str, protocol: Protocol) -> GatewayConfig {
         upstream_url: url.into(),
         upstream_model: Some("model".into()),
         api_key_env: Some("upstream".into()),
+        byok: false,
         stream: None,
         filters: vec![],
+        portal_models: false,
     });
     c.websocket.models.push(policy(protocol));
     c.stream_idle_timeout_secs = 5;
@@ -215,12 +217,18 @@ fn access(path: PathBuf) -> AccessConfig {
                 max_output_tokens: 1000,
                 pricing: crate::kernel::Pricing {
                     currency: "USD".into(),
-                    input_per_million: "2".into(),
-                    output_per_million: "4".into(),
+                    input_per_million: Some("2".into()),
+                    output_per_million: Some("4".into()),
                     cached_input_per_million: Some("0.2".into()),
                     cache_creation_per_million: None,
+                    cache_writes: None,
+                    context_tiers: None,
+                    media_tiers: None,
+                    max_units: None,
+                    minimum_units: None,
                 },
             }],
+            speech_models: vec![],
             video_models: vec![],
             max_video_tasks: 10,
             max_pending: 16,

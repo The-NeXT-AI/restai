@@ -2,7 +2,7 @@
 """Reproducible offline protocol audit; no API keys or paid inference.
 
 Default: focused kernel and localhost HTTP contracts. --full additionally runs
-all workspace tests, Rust lint/format, eight kernel feature selections, release
+all workspace tests, Rust lint/format, nine kernel feature selections, release
 protocol regressions, and existing Python tests. --wasm adds actual baseline and
 SIMD WASM builds/Node tests. Logs and report.json are kept
 under target/protocol-conformance/<UTC run id>/; never overwrite source fixtures.
@@ -37,8 +37,9 @@ def commands(full, wasm=False):
             ("kernel-contracts", test + ["-p", "restai-kernel", "--all-features", "--test", "conformance", "--test", "operation_conformance"]),
             ("http-contracts", test + ["-p", "restai-embed", "--all-features", "--test", "conformance"]),
         ])
+    result.append(("typesafe-native", test + ["-p", "restai-kernel", "-p", "restai-embed", "-p", "restai", "--no-default-features", "--features", "protocol-typesafe", "--test", "typesafe"]))
     if full:
-        for features in ["", "protocol-openai", "protocol-anthropic", "protocol-gemini", "protocol-openai,protocol-anthropic", "protocol-openai,protocol-gemini", "protocol-anthropic,protocol-gemini", "protocols"]:
+        for features in ["", "protocol-openai", "protocol-anthropic", "protocol-gemini", "protocol-typesafe", "protocol-openai,protocol-anthropic", "protocol-openai,protocol-gemini", "protocol-anthropic,protocol-gemini", "protocols"]:
             name = features.replace("protocol-", "").replace(",", "-") or "none"
             flags = ["-p", "restai-kernel", "--no-default-features", "--features", features]
             result.append((f"features-{name}", test + flags + ["--test", "conformance", "--test", "operation_conformance"]))

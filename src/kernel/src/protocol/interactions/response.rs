@@ -52,6 +52,46 @@ pub(super) fn usage(b: &mut BillingRecord, v: Ref<'_>) -> Result<()> {
     b.merge(update);
     Ok(())
 }
+pub(super) fn summary_text<'a>(part: Ref<'a>) -> Result<&'a str> {
+    super::super::request_support::allowed(part, &["type", "text", "annotations"])?;
+    if part.at("type") != "text"
+        || part
+            .get("annotations")
+            .is_some_and(|a| a.as_array().is_none_or(|a| !a.is_empty()))
+    {
+        return Err(Error::Unsupported(
+            "Interactions nontext/annotated thought requires native passthrough".into(),
+        ));
+    }
+    part.at("text")
+        .as_str()
+        .ok_or_else(|| Error::Protocol("Interactions thought text missing".into()))
+}
+
+pub(super) fn thought(step: Ref<'_>) -> Result<Content> {
+    super::super::request_support::allowed(step, &["type", "summary", "signature"])?;
+    // Provider-bound signatures are not portable between vendors. Never
+    // relabel one vendor's signature as another vendor's authentication state.
+    if step.get("signature").is_some() {
+        return Err(Error::Unsupported(
+            "signed Interactions thought requires native passthrough".into(),
+        ));
+    }
+    let mut text = String::new();
+    if let Some(summary) = step.get("summary") {
+        for part in summary
+            .as_array()
+            .ok_or_else(|| Error::Protocol("Interactions thought summary must be array".into()))?
+        {
+            text.push_str(summary_text(part)?);
+        }
+    }
+    Ok(Content::Reasoning {
+        text,
+        signature: None,
+    })
+}
+
 pub(super) fn content(steps: Ref<'_>) -> Result<Vec<Content>> {
     let mut out = Vec::new();
     for step in steps
@@ -59,6 +99,7 @@ pub(super) fn content(steps: Ref<'_>) -> Result<Vec<Content>> {
         .ok_or_else(|| Error::Protocol("Interactions steps must be array".into()))?
     {
         match step.at("type").as_str() {
+            Some("thought") => out.push(thought(step)?),
             Some("model_output") => {
                 super::super::request_support::allowed(step, &["type", "content"])?;
                 for p in step.at("content").as_array().ok_or_else(|| {
@@ -116,7 +157,7 @@ pub(super) fn content(steps: Ref<'_>) -> Result<Vec<Content>> {
             }
             _ => {
                 return Err(Error::Unsupported(
-                    "Interactions thought/provider step requires native passthrough".into(),
+                    "Interactions provider step requires native passthrough".into(),
                 ));
             }
         }
@@ -182,6 +223,12 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
     let mut steps = Vec::new();
     for p in &c.content {
         steps.push(match p {
+            Content::Reasoning {
+                text,
+                signature: None,
+            } => {
+                json!({"type":"thought","summary":[{"type":"text","text":text}]})
+            }
             Content::Text(t) => json!({"type":"model_output","content":[{"type":"text","text":t}]}),
             Content::ToolCall {
                 id,

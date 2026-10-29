@@ -6,6 +6,11 @@ pub struct PortalConfig {
     pub url: String,
     pub service_token_env: String,
     pub node_id: String,
+    pub environment: String,
+    pub node_group: String,
+    pub catalog_poll_secs: u64,
+    pub status_interval_secs: u64,
+    pub control_max_stale_secs: u64,
     pub journal: PathBuf,
     pub cache_capacity: usize,
     pub cache_max_bytes: usize,
@@ -31,6 +36,11 @@ impl Default for PortalConfig {
             url: "http://127.0.0.1:3000".into(),
             service_token_env: "RESTAI_PORTAL_TOKEN".into(),
             node_id: "gateway-1".into(),
+            environment: "default".into(),
+            node_group: "default".into(),
+            catalog_poll_secs: 30,
+            status_interval_secs: 10,
+            control_max_stale_secs: 120,
             journal: "portal-usage.jsonl".into(),
             cache_capacity: 100_000,
             cache_max_bytes: 64 * 1024 * 1024,
@@ -70,7 +80,18 @@ impl PortalConfig {
                 "portal URL must be HTTPS, or loopback HTTP, origin only".into(),
             ));
         }
-        if self.service_token_env.is_empty()
+        if !(1..=86400).contains(&self.control_max_stale_secs)
+            || self.control_max_stale_secs < self.catalog_poll_secs
+            || !(1..=300).contains(&self.catalog_poll_secs)
+            || !(1..=300).contains(&self.status_interval_secs)
+            || [&self.environment, &self.node_group].iter().any(|s| {
+                s.is_empty()
+                    || s.len() > 128
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            })
+            || self.service_token_env.is_empty()
             || self.node_id.is_empty()
             || self.node_id.len() > 64
             || !self

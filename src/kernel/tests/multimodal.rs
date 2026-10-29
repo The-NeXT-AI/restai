@@ -143,7 +143,6 @@ fn stateful_provider_tools_and_options_are_not_silently_discarded() {
         ("previous_response_id", json!("resp_1")),
         ("background", json!(true)),
         ("store", json!(true)),
-        ("reasoning", json!({"effort":"high"})),
         ("text", json!({"format":{"type":"json_schema"}})),
     ] {
         let mut v = response_request();
@@ -293,6 +292,7 @@ fn responses_text_function_proof_is_explicit_but_images_rejected() {
 #[test]
 fn can_construct_media_requests_without_wire_json() {
     let _ = GenerateRequest {
+        reasoning: None,
         model: "test".into(),
         messages: vec![Message {
             role: "user".into(),
@@ -455,4 +455,53 @@ fn responses_no_argument_tools_have_consistent_deltas_done_and_terminal() {
     }
     decoder.finish().unwrap();
     assert_eq!(arguments, "{}");
+}
+#[test]
+fn metered_caps_are_optional_and_field_errors_stay_precise() {
+    // The output cap is optional in the proof; callers fall back to verified
+    // model limits. Present-but-zero stays rejected.
+    for name in ["openai", "anthropic", "gemini"] {
+        let v = match name {
+            "openai" => json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
+            "anthropic" => json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
+            _ => json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{}}),
+        };
+        let proof =
+            protocol::inspect_metered(name, restai_kernel::json::Ref::Compat(&v), false, "m")
+                .unwrap();
+        assert_eq!(proof.output_cap, None, "{name}");
+    }
+    let err = protocol::responses::Adapter
+        .inspect_metered_request(
+            restai_kernel::json::Ref::Compat(&json!({"model":"m","input":"hi","stream":false})),
+            false,
+            "m",
+        )
+        .unwrap();
+    assert_eq!(err.output_cap, None);
+    let zero = json!({"model":"m","max_tokens":0,"messages":[{"role":"user","content":"hi"}]});
+    assert!(
+        protocol::inspect_metered("openai", restai_kernel::json::Ref::Compat(&zero), false, "m")
+            .is_err()
+    );
+    // Field-name mapping for the caller-side "bound required" error.
+    assert_eq!(
+        protocol::output_cap_field("openai"),
+        "\"max_tokens\"/\"max_completion_tokens\""
+    );
+    assert_eq!(protocol::output_cap_field("openai-responses"), "\"max_output_tokens\"");
+    assert_eq!(protocol::output_cap_field("anthropic"), "\"max_tokens\"");
+    assert_eq!(
+        protocol::output_cap_field("gemini"),
+        "\"generationConfig.maxOutputTokens\""
+    );
+    // Unsupported fields are still named instead of a generic capability error.
+    let err = protocol::inspect_metered(
+        "openai",
+        restai_kernel::json::Ref::Compat(&json!({"model":"m","max_tokens":8,"web_search":{},"messages":[{"role":"user","content":"hi"}]})),
+        false,
+        "m",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("web_search"), "{err}");
 }

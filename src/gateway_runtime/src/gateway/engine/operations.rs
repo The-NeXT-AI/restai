@@ -7,10 +7,22 @@ pub(super) struct RequestHead {
     pub(super) path: String,
     pub(super) query: Option<String>,
     pub(super) idempotency: Vec<http::HeaderValue>,
+    provider_opt_ins: http::HeaderMap,
 }
 impl RequestHead {
-    pub(super) fn new<B>(req: &Request<B>) -> Self {
-        Self {
+    pub(super) fn new<B>(req: &Request<B>, spec: api::Spec) -> Result<Self> {
+        #[cfg(feature = "protocol-typesafe")]
+        let provider_opt_ins = if spec.format == Format::Typesafe {
+            api::typesafe::opt_in_headers(req.headers())?
+        } else {
+            http::HeaderMap::new()
+        };
+        #[cfg(not(feature = "protocol-typesafe"))]
+        let provider_opt_ins = {
+            let _ = spec;
+            http::HeaderMap::new()
+        };
+        Ok(Self {
             method: req.method().clone(),
             content_type: req.headers().get(header::CONTENT_TYPE).cloned(),
             path: req.uri().path().into(),
@@ -21,7 +33,8 @@ impl RequestHead {
                 .iter()
                 .cloned()
                 .collect(),
-        }
+            provider_opt_ins,
+        })
     }
 }
 impl PreparedGateway {
@@ -37,6 +50,9 @@ impl PreparedGateway {
         let c = &self.config;
         let life = slot.as_mut().expect("operation lifecycle");
         let id = life.ctx.id;
+        // Operations run on the entry route's direct channel; a caller key is
+        // only consumed when that channel opted into BYOK.
+        life.byok_active = route.byok;
         let source = route.client.operation().expect("operation client");
         if (c.access.is_some() || c.portal.is_some())
             && c.video_model(&route.config.path).is_none()
@@ -96,7 +112,9 @@ impl PreparedGateway {
                         model,
                         None,
                         route.upstream.as_ref(),
+                        &route.config.client_protocol,
                         false,
+                        route.byok,
                     )
                     .await?;
             }
@@ -147,6 +165,46 @@ impl PreparedGateway {
                 ));
             }
             (crate::buffer::BufferChain::default(), None)
+        } else if source.format == Format::Typesafe {
+            #[cfg(feature = "protocol-typesafe")]
+            {
+                let model_json = route.model_json.as_ref().expect("operation model JSON");
+                if multipart {
+                    let boundary = api::multipart::boundary(content_type)?;
+                    if c.access.is_some() || c.portal.is_some() {
+                        for part in api::multipart::parse(owner.bytes(), boundary)? {
+                            if part.name == "request" {
+                                crate::json::with_slice(
+                                    &owner.bytes()[part.data],
+                                    crate::protocol::media::reject_shared_references,
+                                )?;
+                            }
+                        }
+                    }
+                    (
+                        api::typesafe::rewrite_multipart(
+                            owner.bytes().clone(),
+                            boundary,
+                            model,
+                            model_json,
+                            c.max_request_bytes,
+                        )?,
+                        head.content_type.clone(),
+                    )
+                } else {
+                    (
+                        api::typesafe::rewrite_json(
+                            owner.bytes().clone(),
+                            model,
+                            model_json,
+                            c.max_request_bytes,
+                        )?,
+                        Some(http::HeaderValue::from_static("application/json")),
+                    )
+                }
+            }
+            #[cfg(not(feature = "protocol-typesafe"))]
+            return Err(Error::Config("protocol typesafe is not compiled".into()));
         } else if multipart {
             if source.format != target.format || !source.upload() {
                 return Err(Error::Unsupported(
@@ -251,13 +309,27 @@ impl PreparedGateway {
             && let Some(access) = &mut life.access
         {
             access
-                .admit_with_adapter(&chain, model, None, route.upstream.as_ref(), false)
+                .admit_with_adapter(
+                    &chain,
+                    model,
+                    None,
+                    route.upstream.as_ref(),
+                    &route.config.client_protocol,
+                    false,
+                    route.byok,
+                )
                 .await?;
         }
         if let Some(o) = &mut life.observation {
             o.report.client_model = Some(model.into());
             o.report.upstream_model = Some(model.into());
             o.report.metering_model = Some(model.into());
+            if life.byok_active {
+                o.pricing = self
+                    .byok
+                    .as_ref()
+                    .and_then(|b| b.price(route.upstream.name(), model, &route.urls[0]));
+            }
         }
         let resource = api::resource_id(&route.config.path, &head.path)
             .ok_or_else(|| Error::Invalid("invalid operation resource id".into()))?;
@@ -325,7 +397,11 @@ impl PreparedGateway {
         if let Some(content_type) = upstream_content_type {
             request = request.header(header::CONTENT_TYPE, content_type);
         }
-        for (name, value) in &route.headers {
+        for (name, value) in route
+            .request_headers(life.byok_active.then_some(life.byok.as_ref()).flatten())?
+            .iter()
+            .chain(head.provider_opt_ins.iter())
+        {
             request = request.header(name, value.clone());
         }
         if let Some(trace) = life.observation.as_ref().and_then(|o| o.report.trace) {
@@ -367,25 +443,15 @@ impl PreparedGateway {
             {
                 video.ledger.video_reject(&job.reservation_id).await?;
             }
-            let mut reply = error_response(
-                &Error::Protocol("upstream rejected operation".into()),
-                Some(route.client.as_ref()),
-            );
-            *reply.status_mut() = status;
-            if let Some(retry) = response.headers().get(header::RETRY_AFTER) {
-                reply
-                    .headers_mut()
-                    .insert(header::RETRY_AFTER, retry.clone());
-            }
+            let error = self
+                .upstream_error(
+                    response,
+                    route,
+                    life.byok_active.then_some(life.byok.as_ref()).flatten(),
+                )
+                .await;
+            let reply = error_response(&error, Some(route.client.as_ref()));
             life.ctx.state.advance(Phase::Failed)?;
-            let version = response.version();
-            upstream::recycle(
-                &self.resources,
-                response.bytes_stream(),
-                version,
-                c.upstream_drain_timeout_ms,
-                c.upstream_drain_max_bytes,
-            );
             return Ok(reply);
         }
         if response
@@ -409,7 +475,8 @@ impl PreparedGateway {
         {
             return Err(Error::UpstreamLimit("operation response bytes"));
         }
-        if source.format == target.format {
+        let observe_native = source.format == Format::Typesafe && life.wants_usage();
+        if source.format == target.format && !observe_native {
             let content_type = response
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -457,6 +524,7 @@ impl PreparedGateway {
             }
             return Ok(reply.body(body).expect("operation headers"));
         }
+        let native_content_type = response.headers().get(header::CONTENT_TYPE).cloned();
         let mut upstream = response.bytes_stream();
         let mut bytes = self.pool.checkout();
         timeout(Duration::from_secs(c.body_timeout_secs), async {
@@ -476,6 +544,72 @@ impl PreparedGateway {
         })
         .await
         .map_err(|_| Error::Timeout("operation response body"))??;
+        if observe_native {
+            let content_type = native_content_type
+                .unwrap_or_else(|| http::HeaderValue::from_static("application/octet-stream"));
+            let is_json = content_type.to_str().ok().is_some_and(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            });
+            let observed = if bytes.data_mut().len() >= c.json_offload_threshold_bytes {
+                let job = self
+                    .resources
+                    .json_jobs
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::Busy)?;
+                let activity = self
+                    .resources
+                    .tasks
+                    .enter(crate::integrations::tasks::Kind::Json);
+                let adapter = route.upstream.clone();
+                let budget =
+                    std::mem::replace(&mut life._body_budget, self.resources.bodies.lease());
+                let (returned, budget, observed) = tokio::task::spawn_blocking(move || {
+                    let _job = job;
+                    let _activity = activity;
+                    let observed =
+                        observe_native_usage(adapter.as_ref(), bytes.data_mut(), is_json);
+                    (bytes, budget, observed)
+                })
+                .await
+                .map_err(|_| Error::Protocol("operation usage observation job failed".into()))?;
+                bytes = returned;
+                life._body_budget = budget;
+                observed
+            } else {
+                observe_native_usage(route.upstream.as_ref(), bytes.data_mut(), is_json)
+            };
+            match observed {
+                Ok(trusted) => life.observe_usage(&trusted, true)?,
+                Err(_) => {
+                    if let Some(o) = &mut life.observation {
+                        o.report.error = Some("invalid_optional_usage");
+                    }
+                }
+            }
+            // Supplier completion is independent of downstream cancellation.
+            // Keep native bytes, pooled owner and budget until delivery/drop.
+            life.upstream_complete = true;
+            let (output, owner) = response_bytes(bytes, None);
+            let length = output.len();
+            life.ctx.state.advance(Phase::Streaming)?;
+            return Ok(Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CONTENT_LENGTH, length)
+                .header("x-request-id", id.to_string())
+                .body(json_body(
+                    output,
+                    owner,
+                    slot.take().expect("operation lifecycle"),
+                ))
+                .expect("observed native operation response"));
+        }
         let original = request_json.take().expect("conversion request");
         let (output, content_type) = if bytes.data_mut().len() >= c.json_offload_threshold_bytes {
             let job = self
@@ -593,4 +727,19 @@ fn decode_response(
             ))
         }
     })
+}
+
+fn observe_native_usage(
+    adapter: &dyn ProtocolAdapter,
+    bytes: &[u8],
+    is_json: bool,
+) -> Result<crate::billing::BillingRecord> {
+    if !is_json {
+        return Err(Error::Protocol(
+            "expected JSON for native token usage".into(),
+        ));
+    }
+    let mut trusted = crate::billing::BillingRecord::default();
+    adapter.observe_usage(&mut trusted, bytes)?;
+    Ok(trusted)
 }

@@ -73,7 +73,7 @@ let gateway = restai_embed::EmbeddedGateway::builder(GatewayConfig {
 
 funded 请求支持经验证的 OpenAI/Anthropic/Gemini **单候选、有明确输出上限的文本和客户端函数工具**；未知计费扩展、图像、provider tools 等拒绝，不使用“假设费用为零”的透传。上界来自受信模型能力配置；不把字节数/4、SSE 事件数当作 token 证明。
 
-上游为 OpenAI 的付费/TPM SSE 会在实际出站强制 `stream_options.include_usage=true`，不要求客户端手工设置；下游展示与可信计量分离。Anthropic 等自然上报用量的上游，其计量不受下游 include_usage 展示开关影响。原始 model/stream/usage 改写已融合成一个有界 Bytes 切片链。
+上游为 OpenAI 的付费/TPM SSE 会在实际出站强制 `stream_options.include_usage=true`，不要求客户端手工设置；计量已获取的 usage 默认透传给下游，客户端无需显式设置 include_usage 也能在流式响应中拿到最终 usage。Anthropic 等自然上报用量的上游，其计量不受下游 include_usage 展示开关影响。原始 model/stream/usage 改写已融合成一个有界 Bytes 切片链。
 
 定点价格由 kernel `Pricing::compile()` 准备，单价只解析一次；精确计费单位 `10^-15 currency`，JSONL 的 `charge_peta` 以十进制字符串保存。四类 input/output/cache read/cache write 使用同一纯计算，缓存输入不双计。
 

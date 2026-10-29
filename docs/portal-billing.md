@@ -4,7 +4,7 @@
 
 ## 真实流程
 
-用户在 Portal 登录、创建账户并充值、创建 API Key；客户端只发送 `Authorization: Bearer rk_<id>.<256-bit-secret>`。网关按需向 Portal 验证 Key，取得最小账户/模型/路由映射。不加载用户目录或全量 Key，不接收客户端指定的计费账户。
+用户在 Portal 登录、创建账户并充值、创建 API Key；客户端默认发送 `Authorization: Bearer rk_<id>.<256-bit-secret>`。凭据呈现遵循入口协议方言：Gemini 入口同样接受原生 `x-goog-api-key` 头、Anthropic 入口接受 `x-api-key`（显式 Authorization 优先，重复/歧义头失败关闭）。网关按需向 Portal 验证 Key，取得最小账户/模型/路由映射。不加载用户目录或全量 Key，不接收客户端指定的计费账户。
 
 Portal 的 `GATEWAY_SERVICE_TOKEN` 与网关 `RESTAI_PORTAL_TOKEN` 必须一致，且独立于浏览器管理凭据、旧用量导入凭据、Key pepper。`GATEWAY_KEY_PEPPER` 只在 Portal，用于 Key verifier；网关不会得到它。原始 Key 只在创建响应显示一次和当前请求中使用，不进入缓存、WAL、日志或 outbox。HTTP 仅允许 loopback；远端部署必须 HTTPS，并在网络层限制服务接口。
 
@@ -31,7 +31,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 - 分片有界 L1 缓存，以完整 Key 的进程随机 HMAC 摘要索引；条数和估算字节数双预算；过期、失效或按需淘汰。
 - 冷 miss 有并发上限、相同 hash lane 合并与等待超时；无效 Key 有 500ms 有界负缓存。缓存总有效期不超过 Portal 返回时效和本地配置。
 - Portal 变更流按游标读取并失效缓存；查询与失效使用 epoch 检查。用户停用在缓存有效期内生效；不能承诺网络分区下即时撤销。已发送请求不因普通撤销自动抹掉费用。
-- 路由和实际 `metering_model` 必须授权；价格是不可变版本，grant 固定快照。发布新价格不追溯改价，已存在的有效 grant 继续使用旧报价直到退役。
+- 路由和实际 `metering_model` 必须授权；价格是不可变版本，grant 固定快照。发布新价格不追溯改价，已存在的有效 grant 继续使用旧报价直到退役。resolve 绑定中空的 `routes` 数组表示不限制路由（放行全部入口路径）；`models` 数组仍为显式 allowlist——“不限制模型”由 Portal 在 resolve 时展开为全量价格快照（含 BYOK 条目，上限 256，超出失败关闭）。静态 `access` 配置的 Key allowlist 不受影响，仍要求非空。
 - JSON/SSE/MCP 复用唯一 kernel 计量。计量先于可变插件输出；客户端隐藏 usage 不关闭服务端计量。MCP profile 在 portal 模式同样需要显式 tenant/key allowlist，租户 ID 可从受保护 resolve 接口取得。
 
 ## 预授权额度
@@ -104,6 +104,23 @@ Portal 已提供 PG 默认优化路径及 ClickHouse、Kafka、Redis、S3 兼容
 
 新网关在 grant 请求声明 `event_id_format = "grant-v1"`，请求关联头和 WAL 终态/回退意图的事件 ID 都绑定 `boot:grantUUID:sequence`。Portal 校验真实授权 ID，避免关闭授权、回收活动幂等回执后把旧请求重新提交到另一授权。先升级 Portal，后升级网关，再启用 compact。旧 WAL 仍按保存的原始 delivery 重放，不转换事件 ID、不删除未确认数据。PG/外部存储的选择不改变网关 kernel 计价、资金守恒和 durable_request 语义。
 
-## 视频计费边界（2026-10-21）
+## 多模态计费（2026-10-26 更新）
 
-[视频生成本机计费](video-billing.md) 通过 `access.accounting.video_models` 使用本机唯一账户账本。它不是 Portal 的 Token grant/settle 扩展，当前 Portal 仍不接受视频秒数/档位或跨请求任务结算。不得把本机视频 journal 交给旧 Token ingestion，也不要同时开本机和 Portal 钱包造成重复授信；需要在同级 Portal 仓库配套实现中心媒体价目表、任务归属和账务协议后才能宣称端到端上线。
+Portal 价目表与 settle 协议已扩展多模态：`governance/portal` 的模型快照解析 `kind`/`unit`/`cache_writes`（TTL 档）/`context_tiers`/`media_tiers`/`max_units`，`max_input_tokens`/`max_output_tokens` 与四个 Token 费率变为可空；settle 记录新增 `units`/`tier`/`cache_writes`。kernel `Pricing` 与 Portal TS 引擎逐位一致（整单上下文档、TTL 写入 fail-closed、媒体 `units × 档内单价`）。带 `volume_tiers` 的价目网关按无折扣上界声明 `charge_peta`，Portal 按月累计权威折价。同步 HTTP 请求路径对媒体模型显式拒绝（`media_requests_require_task_billing`）。
+
+## 视频计费边界（2026-10-21，2026-10-26 更新）
+
+[视频生成本机计费](video-billing.md) 通过 `access.accounting.video_models` 使用本机唯一账户账本。Portal 现已接受媒体价目（按秒/张/字符）与 `units`/`tier` 用量结算，但**视频任务引擎从本机账本切换到 Portal 在线授权/结算尚未完成**：任务型跨请求授权（提交→轮询→完成落 FINAL）与 `SpeechModelConfig`/`VideoPricing` 到 Portal 档位的桥接是剩余工作。完成前 `portal` 模式仍拒绝付费视频，不得把本机视频 journal 交给旧 Token ingestion，也不要同时开本机和 Portal 钱包造成重复授信。
+
+## 供应商目录下发（providers / models / BYOK）
+
+Portal 在 resolve/grants/settle/returns/changes 之外提供 `GET /api/billing/gateway/catalog`（同一 service token）。网关侧在 TOML 入口路由上标记 `portal_models = true` 即接收下发：
+
+- 启动时与每次 `changes` 轮询收到 `CATALOG_CHANGED` 后，网关拉取目录、校验（provider 编码/URL/密钥字符集/模型 ID 组合、容量上限），并以 reload 语义原子换代（在途请求保留旧快照；目录版本为内容哈希，未变不换代；校验或换代失败保留旧代）。
+- 目录按 `(provider, model)` 展开为稳定 id `portal.<模型公开 ID 的 SHA-256>` 的 deployment，避免同一 provider 的后续模型误用第一个模型；目录重排不改变 ID。各模型保留独立上游模型、URL 与 metering 身份，同 provider 的模型仍共享一个并发 quota（256）。deployment ID 从旧 `portal.<code>` 迁移后，显式固定通道配置需同步调整。供应商凭据保持共享（`api_key` 是门户保存的静态上游密钥本体，随目录下发后驻留在网关内存的 `portal_secrets` 快照中，按合成引用解析，不落盘、不进进程环境、不入日志；`byok = true` 的 provider 无静态密钥）；每个目录模型在每个 `portal_models` 入口生成一条模型路由，公开 ID 为 `<code>/<上游模型>`。模型可携带可选的 `client_protocols` 白名单（`openai` / `openai-responses` / `anthropic`，不得重复）：声明后只挂载到 client protocol 命中的本地入口，客户端与上游协议不一致时由网关在线格式之间自动转换（例如 `/v1/responses` 客户端调用 `openai` chat completions 上游）；未声明（旧门户）保持挂载到全部本地入口。入口路径本身仍由节点 TOML 声明，目录不能凭空创建入口。
+- 目录为空或尚未同步时，`portal_models` 入口整体移除（fail-closed 404），不会拨号占位上游；TOML reload 会重新套用最近一次目录快照。
+- resolve 的模型条目新增 `byok` 标志：BYOK 模型无价格快照；网关对其跳过 grant/settle，调用方经 `[byok] header`（Portal 并存时必须 `x-restai-upstream-key`）自带上游 Key，费用仅在观测报告估算（`[byok.prices]` 本地价目表）。
+
+## 路由策略下发（2026-10-28）
+
+目录模型的可选 `routing` 下发调度策略、有序上游列表、通道权重/并发/熔断参数和粘性绑定。缺省维持单通道；原子换代与本地 TOML reload 共用编译路径。详细 JSON、锚点销售计价语义、BYOK 安全限制和管理端能力缺口见 [Portal 路由控制面](portal-routing-control-plane.md)。

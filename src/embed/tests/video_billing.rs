@@ -73,6 +73,7 @@ fn policy(journal: PathBuf) -> AccessConfig {
                 monthly_tokens: None,
             }],
             models: vec![],
+            speech_models: vec![],
             video_models: vec![VideoModelConfig {
                 backend: "test".into(),
                 create_route: "/videos".into(),
@@ -125,8 +126,10 @@ fn configuration(url: &str, p: AccessConfig) -> GatewayConfig {
         upstream_url: format!("{url}/videos{suffix}"),
         upstream_model: Some("fixed-model".into()),
         api_key_env: None,
+        byok: false,
         stream: None,
         filters: vec![],
+        portal_models: false,
     })
     .collect();
     c
@@ -783,10 +786,15 @@ async fn mixed_token_and_video_models_spend_one_wallet_without_media_tpm_tokens(
         max_output_tokens: 1,
         pricing: kernel::Pricing {
             currency: "USD".into(),
-            input_per_million: "5000".into(),
-            output_per_million: "5000".into(),
+            input_per_million: Some("5000".into()),
+            output_per_million: Some("5000".into()),
             cached_input_per_million: None,
             cache_creation_per_million: None,
+            cache_writes: None,
+            context_tiers: None,
+            media_tiers: None,
+            max_units: None,
+            minimum_units: None,
         },
     });
     for k in &mut p.keys {
@@ -801,8 +809,10 @@ async fn mixed_token_and_video_models_spend_one_wallet_without_media_tpm_tokens(
         upstream_url: format!("{}/chat", server.url),
         upstream_model: Some("chat-model".into()),
         api_key_env: None,
+        byok: false,
         stream: None,
         filters: vec![],
+        portal_models: false,
     });
     let g = build(c).await;
     let r = g.handle(create()).await;

@@ -19,8 +19,11 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             "stop_sequences",
             "tools",
             "tool_choice",
+            "thinking",
+            "output_config",
         ],
     )?;
+    r.reasoning = super::super::reasoning::decode(v, "anthropic", &["thinking", "output_config"])?;
     r.model = string(v, "model")?;
     r.max_tokens = opt_u64(v, "max_tokens")?;
     if r.max_tokens.is_none() {
@@ -79,6 +82,24 @@ pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
         .ok_or_else(|| Error::Invalid("content must be array".into()))?
         .iter()
         .map(|p| match p.at("type").as_str() {
+            Some("thinking") => {
+                allowed(p, &["type", "thinking", "signature"])?;
+                Ok(Content::Reasoning {
+                    text: string(p, "thinking")?,
+                    signature: p
+                        .get("signature")
+                        .map(|s| {
+                            s.as_str().map(str::to_owned).ok_or_else(|| {
+                                Error::Invalid("thinking signature must be string".into())
+                            })
+                        })
+                        .transpose()?,
+                })
+            }
+            Some("redacted_thinking") => {
+                allowed(p, &["type", "data"])?;
+                Ok(Content::RedactedThinking(string(p, "data")?))
+            }
             Some("text") => {
                 allowed(p, &["type", "text"])?;
                 Ok(Content::Text(string(p, "text")?))
@@ -115,9 +136,7 @@ pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
                     },
                 })
             }
-            _ => Err(unsupported(
-                "Anthropic content block (images/thinking require a custom adapter)",
-            )),
+            _ => Err(unsupported("unsupported Anthropic content block")),
         })
         .collect()
 }
@@ -125,6 +144,13 @@ pub(super) fn anthropic_blocks(content: &[Content]) -> Result<Vec<Value>> {
     content
         .iter()
         .map(|c| Ok(match c {
+            Content::Reasoning { text, signature } => {
+                let mut b = json!({"type":"thinking","thinking":text});
+                if let Some(s) = signature { b["signature"] = json!(s); }
+                b
+            },
+            Content::RedactedThinking(data) => json!({"type":"redacted_thinking","data":data}),
+            Content::ReasoningDetails(_) => return Err(unsupported("structured Chat reasoning has no lossless Messages mapping")),
             Content::Text(t) => json!({"type":"text","text":t}),
             Content::Media(m)=>super::super::media::encode_anthropic(m)?,
             Content::Refusal(_)=>return Err(Error::Unsupported("Anthropic has no lossless refusal block".into())),
@@ -195,5 +221,6 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         };
     }
 
+    super::super::reasoning::encode(&r.reasoning, "anthropic", &mut v)?;
     Ok(v)
 }

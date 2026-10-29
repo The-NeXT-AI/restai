@@ -1,0 +1,31 @@
+# HTTP -> task-oriented WebSocket speech. --check never connects to the provider.
+# Replace your-workspace-id, models and credentials with account-authorized values.
+listen = "127.0.0.1:8080"
+workers = 1
+max_request_bytes = 16777216
+max_response_bytes = 16777216
+max_buffered_body_bytes = 268435456
+max_event_bytes = 65536
+max_stream_secs = 600
+
+[speech_bridge]
+max_audio_seconds = 300
+max_text_bytes = 16000
+max_messages = 10000
+max_session_bytes = 67108864
+
+[[routes]]
+path = "/v1/audio/transcriptions"
+client_protocol = "openai-transcriptions"
+upstream_protocol = "dashscope-asr-ws"
+upstream_url = "wss://your-workspace-id.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference"
+upstream_model = "paraformer-realtime-v2"
+api_key_env = "DASHSCOPE_API_KEY"
+
+[[routes]]
+path = "/v1/audio/speech"
+client_protocol = "openai-speech"
+upstream_protocol = "dashscope-tts-ws"
+upstream_url = "wss://your-workspace-id.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference"
+upstream_model = "cosyvoice-v3-flash"
+api_key_env = "DASHSCOPE_API_KEY"

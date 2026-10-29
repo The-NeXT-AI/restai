@@ -55,6 +55,13 @@ impl Resources {
         }
     }
 
+    /// Portal instance, when a [portal] section is configured.
+    pub fn portal(&self) -> Option<Arc<crate::portal::Portal>> {
+        self.portal
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned())
+    }
     pub fn accounting_status(&self) -> Option<crate::access::AccountingStatus> {
         if let Some(portal) = self.portal.lock().ok()?.as_ref() {
             return Some(portal.status());

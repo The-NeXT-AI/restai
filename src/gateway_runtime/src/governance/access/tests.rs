@@ -68,8 +68,10 @@ async fn prepare(p: &AccessConfig) -> Arc<PreparedAccess> {
             upstream_url: "http://127.0.0.1:1".into(),
             upstream_model: None,
             api_key_env: None,
+            byok: false,
             stream: None,
             filters: vec![],
+            portal_models: false,
         }],
     )
     .unwrap()
@@ -164,6 +166,7 @@ async fn hot_path_benchmark() {
     let mut p = policy();
     p.tenants[0].account_id = Some(1);
     p.accounting = Some(AccountingConfig {
+        speech_models: vec![],
         video_models: vec![],
         max_video_tasks: 100_000,
         prewarm_accounts: vec![1],
@@ -189,10 +192,15 @@ async fn hot_path_benchmark() {
             max_output_tokens: 16,
             pricing: crate::kernel::Pricing {
                 currency: "USD".into(),
-                input_per_million: "1".into(),
-                output_per_million: "4".into(),
+                input_per_million: Some("1".into()),
+                output_per_million: Some("4".into()),
                 cached_input_per_million: None,
                 cache_creation_per_million: None,
+                cache_writes: None,
+                context_tiers: None,
+                media_tiers: None,
+                max_units: None,
+                minimum_units: None,
             },
         }],
         max_pending: 4096,
@@ -251,6 +259,7 @@ async fn warmed_funded_admit_and_enqueue_have_zero_allocations() {
     let mut p = policy();
     p.tenants[0].account_id = Some(1);
     p.accounting = Some(AccountingConfig {
+        speech_models: vec![],
         video_models: vec![],
         max_video_tasks: 100_000,
         prewarm_accounts: vec![1],
@@ -276,10 +285,15 @@ async fn warmed_funded_admit_and_enqueue_have_zero_allocations() {
             max_output_tokens: 16,
             pricing: crate::kernel::Pricing {
                 currency: "USD".into(),
-                input_per_million: "1".into(),
-                output_per_million: "4".into(),
+                input_per_million: Some("1".into()),
+                output_per_million: Some("4".into()),
                 cached_input_per_million: None,
                 cache_creation_per_million: None,
+                cache_writes: None,
+                context_tiers: None,
+                media_tiers: None,
+                max_units: None,
+                minimum_units: None,
             },
         }],
         max_pending: 4096,
@@ -335,8 +349,10 @@ async fn identical_worker_snapshots_share_compiled_credentials_and_permissions()
         upstream_url: "http://127.0.0.1:1".into(),
         upstream_model: None,
         api_key_env: None,
+        byok: false,
         stream: None,
         filters: vec![],
+        portal_models: false,
     }];
     let a = PreparedAccess::prepare(&p, &secrets, &state, 0, &routes).unwrap();
     let b = PreparedAccess::prepare(&p, &secrets, &state, 1, &routes).unwrap();
@@ -387,4 +403,58 @@ async fn regressed_final_usage_invalidates_quota_refund() {
         next.admit_execution(&chain(), "text", "openai", false),
         Err(Rejection::TokenQuota)
     ));
+}
+
+#[test]
+fn client_credentials_follow_the_entry_protocol_dialect() {
+    let key = "rk_1.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_str(&format!("Bearer {key}")).unwrap(),
+    );
+    for protocol in ["openai", "gemini", "gemini-interactions", "anthropic"] {
+        assert_eq!(client_credential(&headers, protocol), Some(key));
+    }
+    // Native headers work per protocol when Authorization is absent.
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-goog-api-key", http::HeaderValue::from_str(key).unwrap());
+    assert_eq!(client_credential(&headers, "gemini"), Some(key));
+    assert_eq!(client_credential(&headers, "gemini-interactions"), Some(key));
+    assert_eq!(client_credential(&headers, "openai"), None);
+    assert_eq!(client_credential(&headers, "anthropic"), None);
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-api-key", http::HeaderValue::from_str(key).unwrap());
+    assert_eq!(client_credential(&headers, "anthropic"), Some(key));
+    assert_eq!(client_credential(&headers, "gemini"), None);
+    assert_eq!(client_credential(&headers, "gemini-interactions"), None);
+    // Authorization wins over a native header; duplicates fail closed.
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_str(&format!("Bearer {key}")).unwrap(),
+    );
+    headers.insert("x-goog-api-key", http::HeaderValue::from_str(key).unwrap());
+    assert_eq!(client_credential(&headers, "gemini"), Some(key));
+    assert_eq!(client_credential(&headers, "gemini-interactions"), Some(key));
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-goog-api-key", http::HeaderValue::from_str(key).unwrap());
+    headers.append("x-goog-api-key", http::HeaderValue::from_str(key).unwrap());
+    assert_eq!(client_credential(&headers, "gemini"), None);
+    assert_eq!(client_credential(&headers, "gemini-interactions"), None);
+    // A malformed or duplicated Authorization must never fall back to the
+    // native Interactions header.
+    headers.clear();
+    headers.insert("x-goog-api-key", http::HeaderValue::from_str(key).unwrap());
+    headers.insert(http::header::AUTHORIZATION, http::HeaderValue::from_static("Basic bad"));
+    assert_eq!(client_credential(&headers, "gemini-interactions"), None);
+    headers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_str(&format!("Bearer {key}")).unwrap(),
+    );
+    headers.append(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_str(&format!("Bearer {key}")).unwrap(),
+    );
+    assert_eq!(client_credential(&headers, "gemini-interactions"), None);
 }

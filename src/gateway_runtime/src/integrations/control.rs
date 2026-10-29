@@ -277,6 +277,17 @@ fn resolve_tokenizer_paths(
         }
         config.token_counting.resolve_paths(base);
     }
+    if let Some(b) = &mut config.routing.binding
+        && b.path.is_relative()
+    {
+        if let Some(base) = base {
+            b.path = base.join(&b.path);
+        } else {
+            return Err(Error::Config(
+                "embedded routing binding path requires absolute path or base_dir".into(),
+            ));
+        }
+    }
     if config.token_counting.tokenizers.iter().any(|t| {
         std::iter::once(&t.path)
             .chain(t.tokenizer_config.iter())
@@ -476,6 +487,15 @@ impl GatewayControl {
             || self.inner.resources.telemetry.render(),
             |g| g.gateway.metrics(),
         )
+    }
+    pub fn binding_cache_status(
+        &self,
+    ) -> Result<Option<crate::routing::binding_cache::BindingCacheStatus>> {
+        self.inner
+            .live
+            .load()
+            .as_ref()
+            .map_or(Ok(None), |g| g.gateway.binding_cache_status())
     }
     pub fn deployment_status(&self) -> Vec<crate::routing::DeploymentStatus> {
         self.inner

@@ -15,6 +15,7 @@ struct Attempt {
     access: Option<RequestTicket>,
     deployment: Option<crate::routing::Lease>,
     phase: Phase,
+    _origin: Option<ScopePermit>,
 }
 impl Drop for Attempt {
     fn drop(&mut self) {
@@ -236,23 +237,80 @@ impl PreparedGateway {
             let mut attempt = Attempt {
                 access: life.access.as_ref().map(|a| a.new_tool_attempt()),
                 deployment: None,
+                _origin: None,
                 phase: Phase::Cancelled,
             };
             let selected = if self.routing.has_path(index) {
-                let selected =
+                let byok_blocked = std::sync::atomic::AtomicBool::new(false);
+                let eligible = |target: usize| {
+                    let keyed = !self.routes[target].byok || life.byok.is_some();
+                    if !keyed {
+                        byok_blocked.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    keyed
+                        && life.access.as_ref().is_none_or(|a| {
+                            let route = &self.routes[target];
+                            a.allows_channel(route.authorization_model(&client_model), route.byok)
+                        })
+                };
+                let origin = |target: usize| match self.routes[target]
+                    .upstream_admission
+                    .acquire(self.upstream_limit)
+                {
+                    Ok(p) => Ok(Some(p)),
+                    Err(Error::Busy) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                let byok_exhausted = |e: &Error| {
+                    byok_blocked.load(std::sync::atomic::Ordering::Relaxed)
+                        && matches!(
+                            e,
+                            Error::Policy { status, reason, .. }
+                                if matches!(status.as_u16(), 503 | 403)
+                                    && (*reason == "no_available_deployment"
+                                        || *reason == "no_authorized_deployment")
+                        )
+                };
+                let (selected, permit) = if let Some(route) = pinned {
                     self.routing
-                        .select_with(index, &client_model, Some(cap), |target| {
-                            pinned.is_none_or(|p| p == target)
-                                && life.access.as_ref().is_none_or(|a| {
-                                    a.allows_model(
-                                        self.routes[target]
-                                            .metering_model
-                                            .as_deref()
-                                            .or(self.routes[target].effective_model.as_deref())
-                                            .unwrap_or(&client_model),
-                                    )
-                                })
-                        })?;
+                        .admit_pinned(index, &client_model, route, Some(cap), eligible, origin)
+                        .map_err(|e| {
+                            if byok_exhausted(&e) {
+                                Error::Policy {
+                                    status: http::StatusCode::UNAUTHORIZED,
+                                    reason: "invalid_byok_key",
+                                    retry_after: None,
+                                }
+                            } else {
+                                e
+                            }
+                        })?
+                } else {
+                    match self
+                        .routing
+                        .resolve(
+                            index,
+                            &client_model,
+                            Some(cap),
+                            life.routing_identity,
+                            life.manual_channel.as_deref(),
+                            eligible,
+                            origin,
+                        )
+                        .await
+                    {
+                        Ok(ok) => ok,
+                        Err(e) if byok_exhausted(&e) => {
+                            return Err(Error::Policy {
+                                status: http::StatusCode::UNAUTHORIZED,
+                                reason: "invalid_byok_key",
+                                retry_after: None,
+                            });
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                attempt._origin = Some(permit);
                 if let Some(o) = &mut life.observation {
                     o.report.deployment = Some(selected.lease.id());
                 }
@@ -263,6 +321,10 @@ impl PreparedGateway {
             };
             pinned = Some(selected);
             let route = &self.routes[selected];
+            life.byok_active = route.byok;
+            if let Some(o) = &mut life.observation {
+                o.report.byok = life.byok_active;
+            }
             if !matches!(
                 route.upstream.name(),
                 "openai" | "openai-responses" | "anthropic" | "gemini"
@@ -272,11 +334,12 @@ impl PreparedGateway {
                 ));
             }
             if let Some(o) = &mut life.observation {
-                if life.byok.is_some() {
+                if life.byok_active {
                     o.pricing = self.byok.as_ref().and_then(|b| {
                         b.price(
                             route.upstream.name(),
                             route.effective_model.as_deref().unwrap_or(&client_model),
+                            &route.urls[0],
                         )
                     });
                 }
@@ -310,12 +373,15 @@ impl PreparedGateway {
                 d.reserve_tokens(&chain, route.upstream.as_ref(), &request.model, false)?;
             }
             if let Some(a) = &mut attempt.access {
+                a.bind_runtime_channel(route.portal_channel.clone());
                 a.bind_supplier(&route.config.upstream_url, &request.model);
                 a.admit_tool_attempt(
                     &chain,
                     &request.model,
                     route.metering_model.as_deref(),
                     route.upstream.as_ref(),
+                    &route.config.client_protocol,
+                    life.byok_active,
                 )
                 .await?;
             }
@@ -481,7 +547,11 @@ impl PreparedGateway {
         attempt: &mut Attempt,
         life: &mut Lifecycle,
     ) -> Result<Vec<u8>> {
-        let _origin = route.upstream_admission.acquire(self.upstream_limit)?;
+        let _origin = if attempt._origin.is_none() {
+            Some(route.upstream_admission.acquire(self.upstream_limit)?)
+        } else {
+            None
+        };
         if let Some(a) = &mut attempt.access {
             a.dispatched();
         }
@@ -495,7 +565,7 @@ impl PreparedGateway {
                 false,
                 life.observation.as_ref().and_then(|o| o.report.trace),
                 attempt.access.as_ref().and_then(|a| a.correlation()),
-                life.byok.as_ref(),
+                life.byok_active.then_some(life.byok.as_ref()).flatten(),
             )
             .await?;
         if let Some(a) = &mut attempt.access {
@@ -516,29 +586,13 @@ impl PreparedGateway {
                     response.headers().get(header::RETRY_AFTER),
                 );
             }
-            let status = response.status();
-            let retry_after = response
-                .headers()
-                .get(header::RETRY_AFTER)
-                .and_then(|h| h.to_str().ok())
-                .and_then(|h| h.parse().ok());
-            let version = response.version();
-            upstream::recycle(
-                &self.resources,
-                response.bytes_stream(),
-                version,
-                self.config.upstream_drain_timeout_ms,
-                self.config.upstream_drain_max_bytes,
-            );
-            return Err(Error::Policy {
-                status: if status.is_client_error() || status.is_server_error() {
-                    status
-                } else {
-                    StatusCode::BAD_GATEWAY
-                },
-                reason: "upstream_rejected_mcp_inference",
-                retry_after,
-            });
+            return Err(self
+                .upstream_error(
+                    response,
+                    route,
+                    life.byok_active.then_some(life.byok.as_ref()).flatten(),
+                )
+                .await);
         }
         if response
             .headers()

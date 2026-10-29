@@ -249,7 +249,46 @@ pub(super) fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<(
     let mut last_retire = Instant::now();
     let mut cursor: Option<String> = None;
     let mut last_changes = Instant::now() - Duration::from_secs(2);
+    // Provider catalog sync: pulled once at boot and after every
+    // CATALOG_CHANGED event; failures back off and keep the old catalog.
+    let mut catalog_dirty = true;
+    let mut catalog_retry_at = Instant::now();
+    let mut catalog: Option<tokio::task::JoinHandle<Result<serde_json::Value>>> = None;
+    let mut last_catalog_poll = Instant::now();
+    let mut status_flight = None::<tokio::task::JoinHandle<Result<serde_json::Value>>>;
+    let mut last_status = Instant::now() - Duration::from_secs(s.config.status_interval_secs);
     loop {
+        if last_catalog_poll.elapsed() >= Duration::from_secs(s.config.catalog_poll_secs) {
+            catalog_dirty = true;
+            last_catalog_poll = Instant::now();
+        }
+        if status_flight.as_ref().is_some_and(|f| f.is_finished()) {
+            let task = status_flight.take().expect("status flight");
+            let _ = runtime.block_on(task);
+        }
+        if status_flight.is_none()
+            && last_status.elapsed() >= Duration::from_secs(s.config.status_interval_secs)
+            && !s.stop.load(Acquire)
+        {
+            // Snapshot only when a report is due; the fast settlement loop must not clone status maps.
+            last_status = Instant::now();
+            let status = s.control_status.lock().ok().and_then(|mut v| {
+                if v.desired_revision == 0 {
+                    return None;
+                }
+                v.sequence = v.sequence.saturating_add(1);
+                Some(v.clone())
+            });
+            if let Some(status) = status {
+                status_flight = Some(remote(
+                    &runtime,
+                    &client,
+                    &s,
+                    "status".into(),
+                    Some(serde_json::to_value(status).expect("status serializable")),
+                ));
+            }
+        }
         let result = (|| -> Result<bool> {
             let mut appended = false;
             let mut confirmations = Vec::new();
@@ -411,6 +450,9 @@ pub(super) fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<(
                         }
                         if let Some(events) = v["events"].as_array() {
                             for event in events {
+                                if event["kind"] == "CATALOG_CHANGED" {
+                                    catalog_dirty = true;
+                                }
                                 if event["kind"] == "KEY_REVOKED"
                                     && let Some(key) = event["key_id"].as_str()
                                 {
@@ -441,6 +483,110 @@ pub(super) fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<(
                     .map(|c| format!("changes?after={c}"))
                     .unwrap_or_else(|| "changes".into());
                 changes = Some(remote(&runtime, &client, &s, path, None));
+            }
+            if catalog.as_ref().is_some_and(|t| t.is_finished()) {
+                let task = catalog.take().expect("finished catalog flight");
+                match runtime.block_on(task) {
+                    Ok(Ok(value)) => {
+                        match serde_json::from_value::<crate::config::Catalog>(value) {
+                            Ok(fetched) => match fetched.validate() {
+                                Ok(()) => {
+                                    let changed = s.last_catalog.read().ok().is_none_or(|old| {
+                                        old.as_ref()
+                                            .is_none_or(|old| old.version != fetched.version)
+                                    });
+                                    if changed && fetched.control.is_some() {
+                                        s.cache_epoch.fetch_add(1, AcqRel);
+                                        for (i, cache) in s.cache.iter().enumerate() {
+                                            if let Ok(mut cache) = cache.lock() {
+                                                cache.clear();
+                                                s.cache_bytes[i].store(0, Relaxed);
+                                            }
+                                        }
+                                    }
+                                    if let Ok(mut status) = s.control_status.lock() {
+                                        let revision =
+                                            fetched.control.as_ref().map_or(0, |c| c.revision);
+                                        if revision < status.desired_revision {
+                                            status.state = "rejected".into();
+                                            status.error_code = Some("INVALID_CATALOG".into());
+                                            catalog_retry_at =
+                                                Instant::now() + Duration::from_secs(5);
+                                            return Ok(false);
+                                        }
+                                        if revision > 0
+                                            && fetched.control.as_ref().is_some_and(|c| {
+                                                c.node_id != s.config.node_id
+                                                    || c.environment != s.config.environment
+                                                    || c.node_group != s.config.node_group
+                                            })
+                                        {
+                                            return Ok(false);
+                                        }
+                                        status.desired_version = Some(fetched.version.clone());
+                                        status.desired_revision = revision;
+                                        status.last_sync_ms = millis();
+                                        if status.applied_version.as_deref()
+                                            != Some(&fetched.version)
+                                        {
+                                            status.state = "pending".into();
+                                        }
+                                    }
+                                    let fetched = Arc::new(fetched);
+                                    if let Ok(mut guard) = s.last_catalog.write() {
+                                        *guard = Some(fetched.clone());
+                                    }
+                                    catalog_dirty = false;
+                                    if let Ok(slot) = s.catalog_applier.lock()
+                                        && let Some(apply) = slot.as_ref()
+                                    {
+                                        apply(&fetched);
+                                    }
+                                }
+                                Err(error) => {
+                                    if let Ok(mut status) = s.control_status.lock()
+                                        && status.desired_revision > 0
+                                    {
+                                        status.state = "rejected".into();
+                                        status.error_code = Some("INVALID_CATALOG".into());
+                                    }
+                                    tracing::warn!("portal catalog rejected: {error}");
+                                    catalog_retry_at = Instant::now() + Duration::from_secs(5);
+                                }
+                            },
+                            Err(error) => {
+                                if let Ok(mut status) = s.control_status.lock()
+                                    && status.desired_revision > 0
+                                {
+                                    status.state = "rejected".into();
+                                    status.error_code = Some("INVALID_CATALOG".into());
+                                }
+                                tracing::warn!("portal catalog unparsable: {error}");
+                                catalog_retry_at = Instant::now() + Duration::from_secs(5);
+                            }
+                        }
+                    }
+                    _ => {
+                        tracing::warn!("portal catalog fetch failed; keeping previous catalog");
+                        catalog_retry_at = Instant::now() + Duration::from_secs(5);
+                    }
+                }
+            }
+            if catalog.is_none()
+                && catalog_dirty
+                && catalog_retry_at <= Instant::now()
+                && !s.stop.load(Acquire)
+            {
+                catalog = Some(remote(
+                    &runtime,
+                    &client,
+                    &s,
+                    format!(
+                        "catalog?node_id={}&environment={}&node_group={}",
+                        s.config.node_id, s.config.environment, s.config.node_group
+                    ),
+                    None,
+                ));
             }
             // Retire only proven free credit. Expiry itself NEVER refunds unresolved credit.
             if s.stop.load(Acquire) || last_retire.elapsed() >= Duration::from_millis(100) {

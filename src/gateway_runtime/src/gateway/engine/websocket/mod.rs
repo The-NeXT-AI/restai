@@ -27,7 +27,10 @@ fn clean_close(frame: &Option<CloseFrame>) -> bool {
         .as_ref()
         .is_none_or(|f| matches!(f.code, CloseCode::Normal | CloseCode::Away))
 }
-fn single<'a>(headers: &'a http::HeaderMap, name: &'static str) -> Result<Option<&'a str>> {
+pub(super) fn single<'a>(
+    headers: &'a http::HeaderMap,
+    name: &'static str,
+) -> Result<Option<&'a str>> {
     let mut values = headers.get_all(name).iter();
     let value = values.next();
     if values.next().is_some() {
@@ -69,62 +72,7 @@ impl PreparedGateway {
                 .body(full(Bytes::new()))
                 .expect("static response"));
         }
-        if req.version() != http::Version::HTTP_11 {
-            return Err(Error::Invalid("WebSocket requires HTTP/1.1 Upgrade".into()));
-        }
-        for h in [
-            "connection",
-            "upgrade",
-            "sec-websocket-key",
-            "sec-websocket-version",
-            "origin",
-            "authorization",
-            "content-length",
-        ] {
-            single(req.headers(), h)?;
-        }
-        if req.headers().contains_key(header::TRANSFER_ENCODING)
-            || single(req.headers(), "content-length")?.is_some_and(|n| n != "0")
-        {
-            return Err(Error::Invalid(
-                "WebSocket handshake must not have a request body".into(),
-            ));
-        }
-        if let Some(origin) = single(req.headers(), "origin")?
-            && !self
-                .config
-                .websocket
-                .allowed_origins
-                .iter()
-                .any(|o| o == origin)
-        {
-            return Err(crate::access::Rejection::Forbidden.error());
-        }
-        if let Some(protocols) = single(req.headers(), "sec-websocket-protocol")?
-            && (protocols != "realtime" || protocol != Protocol::OpenaiRealtime)
-        {
-            return Err(Error::Invalid(
-                "unsupported WebSocket subprotocol; credentials must use gateway authentication"
-                    .into(),
-            ));
-        }
-        let key = single(req.headers(), "sec-websocket-key")?
-            .ok_or_else(|| Error::Invalid("missing WebSocket key".into()))?;
-        use base64::Engine;
-        if !base64::engine::general_purpose::STANDARD
-            .decode(key)
-            .is_ok_and(|b| b.len() == 16)
-        {
-            return Err(Error::Invalid("invalid WebSocket key".into()));
-        }
-        let mut response = create_response_with_body(&req, || full(Bytes::new()))
-            .map_err(|_| Error::Invalid("invalid WebSocket Upgrade handshake".into()))?;
-        if req.headers().contains_key("sec-websocket-protocol") {
-            response.headers_mut().insert(
-                "sec-websocket-protocol",
-                http::HeaderValue::from_static("realtime"),
-            );
-        }
+        let mut response = handshake(&req, &self.config, protocol == Protocol::OpenaiRealtime)?;
         let model = route.effective_model.as_deref().expect("fixed WS model");
         if let Some(query) = req.uri().query() {
             let u = reqwest::Url::parse(&format!("http://localhost/?{query}"))
@@ -524,4 +472,62 @@ impl PreparedGateway {
         .await;
         result
     }
+}
+
+pub(super) fn handshake<B>(
+    req: &Request<B>,
+    config: &Config,
+    realtime: bool,
+) -> Result<Response<WireBody>> {
+    if req.version() != http::Version::HTTP_11 {
+        return Err(Error::Invalid("WebSocket requires HTTP/1.1 Upgrade".into()));
+    }
+    for h in [
+        "connection",
+        "upgrade",
+        "sec-websocket-key",
+        "sec-websocket-version",
+        "origin",
+        "authorization",
+        "content-length",
+    ] {
+        single(req.headers(), h)?;
+    }
+    if req.headers().contains_key(header::TRANSFER_ENCODING)
+        || single(req.headers(), "content-length")?.is_some_and(|n| n != "0")
+    {
+        return Err(Error::Invalid(
+            "WebSocket handshake must not have a request body".into(),
+        ));
+    }
+    if let Some(origin) = single(req.headers(), "origin")?
+        && !config.websocket.allowed_origins.iter().any(|o| o == origin)
+    {
+        return Err(crate::access::Rejection::Forbidden.error());
+    }
+    if let Some(protocols) = single(req.headers(), "sec-websocket-protocol")?
+        && (protocols != "realtime" || !realtime)
+    {
+        return Err(Error::Invalid(
+            "unsupported WebSocket subprotocol; credentials must use gateway authentication".into(),
+        ));
+    }
+    let key = single(req.headers(), "sec-websocket-key")?
+        .ok_or_else(|| Error::Invalid("missing WebSocket key".into()))?;
+    use base64::Engine;
+    if !base64::engine::general_purpose::STANDARD
+        .decode(key)
+        .is_ok_and(|b| b.len() == 16)
+    {
+        return Err(Error::Invalid("invalid WebSocket key".into()));
+    }
+    let mut response = create_response_with_body(req, || full(Bytes::new()))
+        .map_err(|_| Error::Invalid("invalid WebSocket Upgrade handshake".into()))?;
+    if req.headers().contains_key("sec-websocket-protocol") {
+        response.headers_mut().insert(
+            "sec-websocket-protocol",
+            http::HeaderValue::from_static("realtime"),
+        );
+    }
+    Ok(response)
 }

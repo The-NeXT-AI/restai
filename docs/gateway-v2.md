@@ -100,7 +100,7 @@ max_output_tokens = 8192
 
 输入按可信模型上界、输出按请求 cap 预留；最终可信用量归还差额。它可能保守拒绝短请求，不用 bytes/4 估算冒充资金安全证明。发送前失败全额归还；已发送且取消/缺最终 usage 不退款到新窗口，不把部分 output=0 当最终免费。
 
-严格 OpenAI SSE 在出站时自动强制 include_usage，不要求客户端手工设置。model/stream/usage 原始改写使用一个 Bytes 切片链；跨协议直接在 canonical 编码前设置，不额外整包反序列化。下游不要求展示 usage 时，同协议 OpenAI 走解析/编码路径抑制 usage；要求展示且无过滤时仍保留原始字节。
+严格 OpenAI SSE 在出站时自动强制 include_usage，不要求客户端手工设置。model/stream/usage 原始改写使用一个 Bytes 切片链；跨协议直接在 canonical 编码前设置，不额外整包反序列化。计量激活（BYOK/付费/TPM）时下游默认透出 usage：同协议不再因客户端未设置 include_usage 走解析/编码路径剥除，上游 usage 帧随原始字节透传；跨协议转换在客户端编码时默认附带 usage（仅 OpenAI 客户端协议受该开关影响，Anthropic/Gemini 原生始终上报）。
 
 本机 escrow/journal 的原有资金守恒、未知资金隔离与恢复契约不变；未知用量仍需对账，不自动假定为零。
 

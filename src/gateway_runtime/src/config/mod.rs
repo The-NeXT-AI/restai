@@ -1,6 +1,8 @@
+mod speech_bridge;
 pub mod websocket;
 use crate::{Error, Result, plugin::Registry};
 use serde::Deserialize;
+pub use speech_bridge::SpeechBridgeConfig;
 use std::{collections::HashSet, net::SocketAddr, path::Path};
 
 /// Default CLI configuration, relative to the current working directory.
@@ -10,6 +12,7 @@ pub const DEFAULT_CONFIG_PATH: &str = "restai.toml";
 #[serde(remote = "Self", default, deny_unknown_fields)]
 pub struct Config {
     pub websocket: crate::websocket::WebSocketConfig,
+    pub speech_bridge: SpeechBridgeConfig,
     pub listen: SocketAddr,
     pub workers: usize,
     pub max_connections: usize,
@@ -62,6 +65,18 @@ pub struct Config {
     pub observability: crate::telemetry::ObservabilityConfig,
     pub logging: crate::logging::LoggingConfig,
     pub routes: Vec<Route>,
+    /// Set once a portal catalog merge ran; a [byok] section may then legally
+    /// have zero channels while the catalog is empty (portal-managed entries).
+    #[serde(skip)]
+    pub portal_catalog_applied: bool,
+    /// Catalog-borne upstream credentials keyed by synthetic references.
+    /// Filled only by the portal catalog merge; never deserialized from TOML
+    /// and redacted in Debug output.
+    #[serde(skip)]
+    pub portal_secrets: secrets::MapSecrets,
+    #[serde(skip)]
+    pub portal_channels:
+        std::collections::HashMap<String, std::sync::Arc<crate::portal::control::Channel>>,
     pub javascript: Vec<crate::javascript::ScriptConfig>,
 }
 // Keep the public, normalized Rust configuration unchanged. File-only shorthand
@@ -81,6 +96,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             websocket: Default::default(),
+            speech_bridge: Default::default(),
             listen: "127.0.0.1:8080".parse().expect("literal"),
             workers: 1,
             max_connections: 1024,
@@ -123,6 +139,9 @@ impl Default for Config {
             logging: Default::default(),
             routes: Vec::new(),
             javascript: Vec::new(),
+            portal_catalog_applied: false,
+            portal_secrets: Default::default(),
+            portal_channels: Default::default(),
         }
     }
 }
@@ -135,12 +154,32 @@ pub struct Route {
     pub upstream_url: String,
     pub upstream_model: Option<String>,
     pub api_key_env: Option<String>,
+    /// Direct upstream channel takes the caller-supplied key; no static fallback.
+    #[serde(default)]
+    pub byok: bool,
+    /// Entry receives its model routes from the portal catalog push: the TOML
+    /// declares only the client surface (path + client protocol).
+    #[serde(default)]
+    pub portal_models: bool,
     /// Gemini carries stream selection in its URL rather than in JSON.
     pub stream: Option<bool>,
     #[serde(default)]
     pub filters: Vec<String>,
 }
 impl Config {
+    pub(crate) fn speech_model(
+        &self,
+        path: &str,
+    ) -> Option<(usize, &crate::access::SpeechModelConfig)> {
+        self.access
+            .as_ref()?
+            .accounting
+            .as_ref()?
+            .speech_models
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.route == path)
+    }
     pub(crate) fn video_model(&self, path: &str) -> Option<&crate::access::VideoModelConfig> {
         self.access
             .as_ref()?
@@ -182,6 +221,14 @@ impl Config {
         Ok(c)
     }
     pub(crate) fn resolve_paths(&mut self, path: &Path) {
+        if let Some(b) = &mut self.routing.binding
+            && b.path.is_relative()
+        {
+            b.path = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(&b.path);
+        }
         self.logging
             .resolve_paths(path.parent().unwrap_or_else(|| Path::new(".")));
         self.token_counting
@@ -233,9 +280,15 @@ impl Config {
     }
     pub fn validate(&self, registry: &Registry) -> Result<()> {
         self.websocket.validate(self)?;
+        self.speech_bridge.validate(self, registry)?;
+        crate::access::speech::validate_routes(self, registry)?;
         self.validate_listener(self.listen)?;
         if let Some(byok) = &self.byok {
             byok.validate(self, registry)?;
+        } else if ByokConfig::any_channel(self) {
+            return Err(Error::Config(
+                "byok channels require a [byok] section".into(),
+            ));
         }
         if let Some(portal) = &self.portal {
             portal.validate()?;
@@ -289,6 +342,21 @@ impl Config {
             {
                 return Err(Error::Config(
                     "s3-audio-upload requires media_storage configuration".into(),
+                ));
+            }
+            if route.portal_models {
+                if self.portal.is_none() {
+                    return Err(Error::Config(
+                        "portal_models entries require a [portal] section".into(),
+                    ));
+                }
+                if route.upstream_url != catalog::PENDING_UPSTREAM_URL {
+                    // Post-merge shape: entry upstream comes from the catalog.
+                    continue;
+                }
+            } else if route.upstream_url == catalog::PENDING_UPSTREAM_URL {
+                return Err(Error::Config(
+                    "portal-models placeholder URL is reserved".into(),
                 ));
             }
         }
@@ -418,7 +486,7 @@ impl Config {
             }
             match (client.operation(), upstream.operation()) {
                 (Some(source), Some(target)) => {
-                    if !source.can_convert(target) {
+                    if !source.can_convert(target) && !source.can_bridge_speech(target) {
                         return Err(Error::Config(
                             "endpoint operations have no safe conversion mapping".into(),
                         ));
@@ -470,8 +538,13 @@ impl Config {
                 a.accounting.is_some() || a.tenants.iter().any(|t| t.tokens_per_minute.is_some())
             });
             let cap = upstream.metering_capabilities();
-            if (strict && self.video_model(&r.path).is_none() && !cap.bounded_text_tools)
-                || (((strict && self.video_model(&r.path).is_none())
+            if (strict
+                && self.video_model(&r.path).is_none()
+                && self.speech_model(&r.path).is_none()
+                && !cap.bounded_text_tools)
+                || (((strict
+                    && self.video_model(&r.path).is_none()
+                    && self.speech_model(&r.path).is_none())
                     || (self.observability.usage && upstream.operation().is_none()))
                     && !cap.trusted_usage)
             {
@@ -483,7 +556,10 @@ impl Config {
             registry.validate_modules(&r.filters)?;
             let u =
                 reqwest::Url::parse(&r.upstream_url).map_err(|e| Error::Config(e.to_string()))?;
-            if !["http", "https"].contains(&u.scheme())
+            let speech_ws = upstream
+                .operation()
+                .is_some_and(|s| s.speech_websocket().is_some());
+            if (!speech_ws && !["http", "https"].contains(&u.scheme()))
                 || u.host_str().is_none()
                 || !u.username().is_empty()
                 || u.password().is_some()
@@ -536,8 +612,11 @@ pub(crate) fn secret(name: &str) -> Result<String> {
 }
 
 mod byok;
+mod catalog;
 mod simplified;
 pub use byok::{ByokConfig, ByokPrice};
+pub use catalog::{Catalog, CatalogModel, CatalogProvider, CatalogRouting, CatalogUpstream};
+
 pub(crate) use byok::{Credential, PreparedByok};
 pub(crate) mod policy;
 pub(crate) mod secrets;

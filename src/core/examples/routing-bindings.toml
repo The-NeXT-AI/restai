@@ -1,0 +1,43 @@
+# Local mock endpoints only. Export RESTAI_GATEWAY_KEY before starting.
+listen = "127.0.0.1:8080"
+workers = 2
+gateway_api_key_env = "RESTAI_GATEWAY_KEY"
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:8891/v1/chat/completions"
+
+[[routing.deployments]]
+id = "a"
+protocol = "openai"
+url = "http://127.0.0.1:8891/v1/chat/completions"
+model = "upstream"
+weight = 2
+max_inflight = 128
+
+[[routing.deployments]]
+id = "b"
+protocol = "openai"
+url = "http://127.0.0.1:8892/v1/chat/completions"
+model = "upstream"
+weight = 1
+max_inflight = 128
+
+[routing.binding]
+path = "../../../target/routing-bindings.sqlite3"
+namespace = "default"
+capacity = 100000
+
+[[routing.policies]]
+name = "key-model-sticky"
+selector = "weighted"
+binding = "api_key_model"
+migrate_on = ["circuit_open", "deployment_invalid"]
+
+[[routing.models]]
+path = "/v1/chat/completions"
+model = "chat-default"
+deployments = ["a", "b"]
+strategy = "key-model-sticky"

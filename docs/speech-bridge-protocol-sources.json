@@ -1,0 +1,74 @@
+{
+  "review_date": "2026-10-24",
+  "sources": [
+    {
+      "url": "https://help.aliyun.com/zh/model-studio/websocket-for-paraformer-real-time-service",
+      "status": 200,
+      "title": "WebSocket 接入指南",
+      "last_modified_millis": 1791603986000,
+      "bytes": 53695,
+      "sha256": "275d47cbd00a31e6b05038641c879f7a1c3cb444151cb74a09f5f81c410d7546"
+    },
+    {
+      "url": "https://help.aliyun.com/zh/model-studio/paraformer-client-events",
+      "status": 200,
+      "title": "实时语音识别（Paraformer）客户端事件",
+      "last_modified_millis": 1791616109000,
+      "bytes": 64670,
+      "sha256": "9335c76cbf0c4b6dfad3211cf855eeb0a2c53f6d45290c6cd1ac8889a34f84b8"
+    },
+    {
+      "url": "https://help.aliyun.com/zh/model-studio/paraformer-server-events",
+      "status": 200,
+      "title": "实时语音识别（Paraformer）服务端事件",
+      "last_modified_millis": 1791603950000,
+      "bytes": 63560,
+      "sha256": "1bb209a502d962517f806b1f372618e5c8ca7a2a4377f9a9179fa5af49253be8"
+    },
+    {
+      "url": "https://help.aliyun.com/zh/model-studio/cosyvoice-websocket-api",
+      "status": 200,
+      "title": "WebSocket 接入指南",
+      "last_modified_millis": 1792377499000,
+      "bytes": 153358,
+      "sha256": "77ce9417b3d235a8fd976038256ca0a13c1802b102cf95a383a2ae27a01a3601"
+    },
+    {
+      "url": "https://help.aliyun.com/zh/model-studio/cosyvoice-client-events",
+      "status": 200,
+      "title": "CosyVoice客户端事件",
+      "last_modified_millis": 1791688143000,
+      "bytes": 77451,
+      "sha256": "becc3c5c727c5463e4222316fc6e2ba8f97fced19ed413917b660d1acf95f2e5"
+    },
+    {
+      "url": "https://help.aliyun.com/zh/model-studio/cosyvoice-server-events",
+      "status": 200,
+      "title": "CosyVoice服务端事件",
+      "last_modified_millis": 1791603922000,
+      "bytes": 59503,
+      "sha256": "dd2c3c4d4382de157bd997072a614c95af86f8d8f0ea26a6f569b0d087c48895"
+    }
+  ],
+  "validation": "Official public documentation only. No API keys, paid model calls, production protocol certification, audio quality or invoice validation.",
+  "billing_review": {
+    "review_date": "2026-10-24",
+    "sources": [
+      {
+        "url": "https://help.aliyun.com/zh/model-studio/paraformer-server-events",
+        "status": 200,
+        "bytes": 63560,
+        "sha256": "a265ed92277184b0496e0e1960398509f44cf5e7dd9209b06cecbd71d859ed1c",
+        "note": "Final sentence usage.duration is integer current-task billable seconds; intermediate usage null, terminal example usage null. Post-input and coverage-floor checks are conservative local policy, not a supplier guarantee."
+      },
+      {
+        "url": "https://help.aliyun.com/zh/model-studio/cosyvoice-server-events",
+        "status": 200,
+        "bytes": 59503,
+        "sha256": "3f5d2bcd6a92706e8824b40c69090a2f597eab24d5c50969005249b7587cb869",
+        "note": "sentence-end snapshots and task-finished usage.characters are cumulative billable characters. Require terminal usage; replace snapshots, never sum."
+      }
+    ],
+    "pricing": "No list price imported or claimed. Configured prices are explicit administrator retail prices; all sample prices are synthetic."
+  }
+}

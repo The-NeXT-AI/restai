@@ -15,13 +15,18 @@ pub type Body<D = Bytes> = UnsyncBoxBody<D, Error>;
 pub(crate) struct Resources {
     connections: Arc<Semaphore>,
     shared: Arc<native::Resources>,
+    pub(crate) reload: tokio::sync::Mutex<()>,
 }
 impl Resources {
     pub(crate) fn new(config: &Config) -> Arc<Self> {
         Arc::new(Self {
             connections: Arc::new(Semaphore::new(config.max_connections)),
             shared: native::resources(config),
+            reload: tokio::sync::Mutex::new(()),
         })
+    }
+    pub(crate) fn portal(&self) -> Option<Arc<restai_gateway_runtime::portal::Portal>> {
+        self.shared.portal()
     }
 }
 pub struct Gateway {
@@ -366,8 +371,10 @@ mod listener_tests {
                 upstream_url: "http://127.0.0.1:1".into(),
                 upstream_model: None,
                 api_key_env: None,
+                byok: false,
                 stream: None,
                 filters: Vec::new(),
+                portal_models: false,
             }],
             ..Config::default()
         };

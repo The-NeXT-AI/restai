@@ -146,10 +146,14 @@ impl ProtocolAdapter for Adapter {
         WireProtocol::Gemini.name()
     }
     fn request_metadata(&self, _value: &Value, path: &str) -> Result<RequestMetadata> {
+        // Gemini native paths are /v1beta/models/<model>:<method>. Public ids
+        // may themselves contain '/' (provider-prefixed models), so the model
+        // is the full tail after "/models/" up to the method suffix — not the
+        // last path segment.
         let (model, method) = path
-            .rsplit('/')
-            .next()
-            .and_then(|last| last.rsplit_once(':'))
+            .split("/models/")
+            .nth(1)
+            .and_then(|tail| tail.rsplit_once(':'))
             .ok_or_else(|| crate::Error::Invalid("invalid Gemini client path".into()))?;
         Ok(RequestMetadata {
             model: model.into(),

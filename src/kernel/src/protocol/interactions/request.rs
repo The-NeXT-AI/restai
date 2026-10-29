@@ -227,6 +227,11 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
     validate(r, v)
 }
 pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
+    if r.reasoning.is_some() {
+        return Err(unsupported(
+            "reasoning controls require native Interactions",
+        ));
+    }
     let mut input = Vec::new();
     let mut system = Vec::new();
     for m in &r.messages {

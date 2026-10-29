@@ -24,8 +24,10 @@ fn route(protocol: WireProtocol) -> Route {
         upstream_url: "http://127.0.0.1:9/v1beta/models/test:generateContent".into(),
         upstream_model: None,
         api_key_env: None,
+        byok: false,
         stream: None,
         filters: Vec::new(),
+        portal_models: false,
     }
 }
 
@@ -199,6 +201,7 @@ mod native {
         }
         let path = route(protocol).path;
         let canonical = GenerateRequest {
+            reasoning: None,
             model: "test".into(),
             messages: vec![Message {
                 role: "user".into(),

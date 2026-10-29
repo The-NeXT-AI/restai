@@ -88,11 +88,13 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
                 "topP",
                 "stopSequences",
                 "candidateCount",
+                "thinkingConfig",
             ],
         )?;
         if g.get("candidateCount").is_some() && g.at("candidateCount") != 1 {
             return Err(unsupported("candidateCount != 1"));
         }
+        r.reasoning = super::super::reasoning::decode(g, "gemini", &["thinkingConfig"])?;
         r.max_tokens = opt_u64(g, "maxOutputTokens")?;
         r.temperature = opt_f64(g, "temperature")?;
         r.top_p = opt_f64(g, "topP")?;
@@ -148,19 +150,31 @@ pub(super) fn gemini_parts(parts: Array<'_>) -> Result<Vec<Content>> {
                 p,
                 &[
                     "text",
+                    "thought",
                     "functionCall",
                     "functionResponse",
                     "inlineData",
                     "fileData",
                 ],
             )?;
-            if p.as_object().is_none_or(|o| o.keys().count() != 1) {
+            if p.get("thought").is_some_and(|b| !b.is_boolean()) {
+                return Err(Error::Invalid("thought must be boolean".into()));
+            }
+            if p.as_object()
+                .is_none_or(|o| o.keys().filter(|k| *k != "thought").count() != 1)
+            {
                 return Err(Error::Invalid(
                     "Gemini part needs exactly one data field".into(),
                 ));
             }
             if p.get("inlineData").is_some() || p.get("fileData").is_some() {
                 return super::super::media::decode_gemini(p);
+            }
+            if p.at("thought").as_bool() == Some(true) {
+                return Ok(Content::Reasoning {
+                    text: string(p, "text")?,
+                    signature: None,
+                });
             }
             if let Some(t) = p.get("text") {
                 return Ok(Content::Text(
@@ -210,6 +224,17 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         let mut parts = Vec::new();
         for c in &m.content {
             parts.push(match c {
+                Content::Reasoning {
+                    text,
+                    signature: None,
+                } => json!({"text":text,"thought":true}),
+                Content::Reasoning { .. }
+                | Content::RedactedThinking(_)
+                | Content::ReasoningDetails(_) => {
+                    return Err(unsupported(
+                        "opaque reasoning has no lossless Gemini mapping",
+                    ));
+                }
                 Content::Text(t) => json!({"text":t}),
                 Content::Media(m) => super::super::media::encode_gemini(m)?,
                 Content::Refusal(_) => {
@@ -275,5 +300,6 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         }});
     }
 
+    super::super::reasoning::encode(&r.reasoning, "gemini", &mut v)?;
     Ok(v)
 }

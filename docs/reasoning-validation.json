@@ -1,0 +1,66 @@
+{
+  "checked_on": "2026-10-27",
+  "paid_api_calls": false,
+  "official_source_count": 10,
+  "workspace_tests": {
+    "command": "cargo test --workspace --all-features --no-fail-fast",
+    "returncode": 0,
+    "suites": 67,
+    "passed": 1025,
+    "failed": 0,
+    "ignored": 9,
+    "log_sha256": "bea287dfbbd638a333c9a54e3c8d8be8d687133e0eea960ff457afd927fa2335"
+  },
+  "workspace_clippy": {
+    "command": "cargo clippy --workspace --all-features --all-targets -- -D warnings",
+    "returncode": 0
+  },
+  "format": {
+    "command": "cargo fmt --all -- --check",
+    "returncode": 0
+  },
+  "kernel_feature_clippy": [
+    {
+      "features": "(none)",
+      "returncode": 0
+    },
+    {
+      "features": "protocol-openai",
+      "returncode": 0
+    },
+    {
+      "features": "protocol-anthropic",
+      "returncode": 0
+    },
+    {
+      "features": "protocol-gemini",
+      "returncode": 0
+    },
+    {
+      "features": "protocol-typesafe",
+      "returncode": 0
+    },
+    {
+      "features": "protocol-openai,protocol-anthropic",
+      "returncode": 0
+    },
+    {
+      "features": "protocol-openai,protocol-gemini",
+      "returncode": 0
+    },
+    {
+      "features": "protocol-anthropic,protocol-gemini",
+      "returncode": 0
+    },
+    {
+      "features": "protocols",
+      "returncode": 0
+    }
+  ],
+  "limitations": [
+    "No paid/live model API calls; HTTP tests use localhost mocks.",
+    "Signed/encrypted state is not mapped across incompatible protocols.",
+    "No automatic anthropic-beta opt-in forwarding.",
+    "Local tokenizer rejects reasoning history without a proven provider template."
+  ]
+}

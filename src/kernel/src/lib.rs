@@ -7,7 +7,9 @@ mod codec;
 pub mod protocol;
 mod support;
 
-pub use billing::{BillingLedger, CompiledPricing, Pricing};
+pub use billing::{
+    BillingLedger, CacheWriteTier, CacheWriteUse, CompiledPricing, ContextTier, MediaTier, Pricing,
+};
 pub use client::{
     BillingSnapshot, ClientConfig, Limits, PreparedRequest, ResponseHead, Session, SessionState,
     UsageSnapshot, compiled_protocols,

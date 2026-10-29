@@ -140,6 +140,9 @@ impl Serialize for Billing<'_> {
                 "cache_creation_input_tokens" => {
                     m.serialize_entry(name, &b.cache_creation_input_tokens)?
                 }
+                "cache_write_ttls" => m.serialize_entry(name, &b.cache_write_ttls)?,
+                "units" => m.serialize_entry(name, &b.units)?,
+                "tier" => m.serialize_entry(name, &b.tier)?,
                 "amount" => m.serialize_entry(name, &b.amount)?,
                 "currency" => m.serialize_entry(name, &b.currency)?,
                 "metadata" => m.serialize_entry(name, &b.metadata)?,

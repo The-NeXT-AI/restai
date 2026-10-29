@@ -22,6 +22,13 @@ pub enum Error {
     Sse(&'static str),
     #[error("upstream protocol error: {0}")]
     Protocol(String),
+    /// A bounded, sanitized HTTP rejection. Never contains raw provider bodies or keys.
+    #[error("upstream HTTP request rejected ({status})")]
+    Upstream {
+        status: StatusCode,
+        message: String,
+        retry_after: Option<http::HeaderValue>,
+    },
     #[error("timeout: {0}")]
     Timeout(&'static str),
     #[error("gateway is at capacity")]
@@ -48,7 +55,7 @@ impl Error {
     }
     pub fn status(&self) -> StatusCode {
         match self {
-            Self::Policy { status, .. } => *status,
+            Self::Policy { status, .. } | Self::Upstream { status, .. } => *status,
             Self::Invalid(_) | Self::Unsupported(_) | Self::Json(_) | Self::CompatJson(_) => {
                 StatusCode::BAD_REQUEST
             }

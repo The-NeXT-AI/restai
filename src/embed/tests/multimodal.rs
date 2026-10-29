@@ -626,3 +626,25 @@ async fn tenant_image_edit_references_are_rejected_before_any_dispatch() {
     bytes(response).await;
     assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn operation_error_keeps_provider_message_and_status() {
+    let server = mock(|_| async {
+        Response::builder()
+            .status(422)
+            .body(json_body(
+                json!({"error":{"message":"The selected voice is unavailable"}}),
+            ))
+            .unwrap()
+    })
+    .await;
+    let g = build(operation(&server.url, "openai-speech", "openai-speech")).await;
+    let response = g.handle(request_at("/custom", json!({"input":"hi"}))).await;
+    assert_eq!(response.status(), 422);
+    let body: Value = serde_json::from_slice(&bytes(response).await).unwrap();
+    assert_eq!(
+        body["error"]["message"],
+        "The selected voice is unavailable"
+    );
+    assert_eq!(g.control().status().buffered_body_bytes, 0);
+}

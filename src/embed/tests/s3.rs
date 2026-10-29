@@ -81,8 +81,10 @@ fn route(path: &str, adapter: &str, url: &str, model: &str) -> Route {
         upstream_url: url.into(),
         upstream_model: Some(model.into()),
         api_key_env: None,
+        byok: false,
         stream: None,
         filters: vec![],
+        portal_models: false,
     }
 }
 fn config(s3: &S3, provider: &Server) -> GatewayConfig {

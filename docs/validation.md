@@ -28,7 +28,7 @@ events=1000000 elapsed=0.141s events/s=7112158 MiB/s=481.6
 - 未做长时间 soak、真实网络慢读者压测、全网关 RSS/分配 profiling 或与 NGINX 的同机对比。
 - 没有热重载、动态二进制插件、下游 TLS/HTTP2 或内核 splice/sendfile 实现。
 
-协议支持公共文本/工具子集；供应商特有 reasoning/cache/signature 等语义不宣称无损。详见 architecture.md 与 README。
+协议支持公共文本/工具及 [reasoning.md](reasoning.md) 明列的思考子集；不可映射的签名/加密状态、cache 等供应商语义不宣称跨协议无损。详见 architecture.md 与 README。
 
 ## JSON 性能优化后的最新验收
 

@@ -69,8 +69,10 @@ async fn run_matrix(streaming: bool, tools: bool, offload: bool) {
                 upstream_url: format!("{}{}", server.url, endpoint(upstream)),
                 upstream_model: (upstream != "gemini").then(|| "fixture-model".into()),
                 api_key_env: None,
+                byok: false,
                 stream: None,
                 filters: vec![],
+                portal_models: false,
             };
             let config = GatewayConfig {
                 routes: vec![route],
@@ -180,7 +182,7 @@ async fn unsupported_semantics_never_dispatch_upstream() {
             "openai-responses",
             "anthropic",
             "reasoning",
-            json!({"effort":"high"}),
+            json!({"effort":"high","summary":"auto"}),
         ),
         (
             "anthropic",
@@ -210,8 +212,10 @@ async fn unsupported_semantics_never_dispatch_upstream() {
                 upstream_url: format!("{}{}", server.url, endpoint(target)),
                 upstream_model: (target != "gemini").then(|| "fixture-model".into()),
                 api_key_env: None,
+                byok: false,
                 stream: None,
                 filters: vec![],
+                portal_models: false,
             }],
             ..Default::default()
         })
@@ -244,8 +248,10 @@ async fn build_for(client: &str, upstream: &str, url: &str, streaming: bool) -> 
             upstream_url: format!("{url}{}", endpoint(upstream)),
             upstream_model: (upstream != "gemini").then(|| "fixture-model".into()),
             api_key_env: None,
+            byok: false,
             stream: None,
             filters: vec![],
+            portal_models: false,
         }],
         ..Default::default()
     })
@@ -342,7 +348,7 @@ async fn provider_http_failures_are_sanitized_and_never_retried() {
                 .status(429)
                 .header("content-type", "application/json")
                 .body(full(
-                    "{\"error\":{\"message\":\"PRIVATE-UPSTREAM-CREDENTIAL\"}}",
+                    "{\"error\":{\"message\":\"quota exceeded; echoed key sk-private-upstream-credential\"}}",
                 ))
                 .unwrap()
         }
@@ -360,7 +366,10 @@ async fn provider_http_failures_are_sanitized_and_never_retried() {
         let response = g.handle(request_at(&path(client, false), v)).await;
         assert!(!response.status().is_success());
         let data = text(response).await;
-        assert!(!data.contains("PRIVATE-UPSTREAM-CREDENTIAL"));
+        // Arbitrary provider text stays readable; echoed credential forms are
+        // redacted per the documented masking policy.
+        assert!(data.contains("quota exceeded"));
+        assert!(!data.contains("sk-private-upstream-credential"));
         assert!(
             serde_json::from_str::<Value>(&data)
                 .unwrap()

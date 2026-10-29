@@ -20,6 +20,7 @@ use std::{
 };
 
 mod config;
+pub mod control;
 pub use config::PortalConfig;
 use config::{decimal, parse_money};
 mod journal;
@@ -69,25 +70,77 @@ fn denied() -> Error {
 #[derive(Clone, Deserialize, Serialize)]
 struct Model {
     model: String,
+    /// BYOK entries authorize the model but carry no price snapshot: the
+    /// caller pays their own provider, so grants/settle never apply.
+    #[serde(default)]
+    byok: bool,
+    #[serde(default)]
     price_version: String,
-    max_input_tokens: u64,
-    max_output_tokens: u64,
-    pricing: crate::kernel::Pricing,
+    /// Null for media plans which meter units instead of tokens.
+    #[serde(default)]
+    max_input_tokens: Option<u64>,
+    #[serde(default)]
+    max_output_tokens: Option<u64>,
+    /// Absent on BYOK entries; required on every prepaid snapshot.
+    #[serde(default)]
+    pricing: Option<crate::kernel::Pricing>,
+    // Multi-modal tier tables ride at the snapshot top level; compile folds
+    // them into the pricing plan so the kernel stays the single rating engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_writes: Option<Vec<crate::kernel::CacheWriteTier>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_tiers: Option<Vec<crate::kernel::ContextTier>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_tiers: Option<Vec<crate::kernel::MediaTier>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_units: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    minimum_units: Option<u64>,
     #[serde(skip)]
     compiled: Option<crate::kernel::CompiledPricing>,
+    #[serde(skip)]
+    media: bool,
+    /// Per-request unit cap used as the units budget for media reservations.
+    #[serde(skip)]
+    media_budget_units: u64,
 }
 impl Model {
     fn compile(&mut self) -> Result<()> {
-        if self.max_input_tokens == 0
-            || self.max_output_tokens == 0
-            || self
-                .max_input_tokens
-                .checked_add(self.max_output_tokens)
-                .is_none()
-        {
+        // BYOK models never enter grants/settle; no pricing or caps to compile.
+        if self.byok {
+            return Ok(());
+        }
+        let Some(pricing) = self.pricing.as_mut() else {
+            return Err(unavailable());
+        };
+        if pricing.cache_writes.is_none() {
+            pricing.cache_writes = self.cache_writes.clone();
+        }
+        if pricing.context_tiers.is_none() {
+            pricing.context_tiers = self.context_tiers.clone();
+        }
+        if pricing.media_tiers.is_none() {
+            pricing.media_tiers = self.media_tiers.clone();
+        }
+        if pricing.max_units.is_none() {
+            pricing.max_units = self.max_units;
+        }
+        if pricing.minimum_units.is_none() {
+            pricing.minimum_units = self.minimum_units;
+        }
+        self.media = pricing.is_media();
+        self.compiled = Some(pricing.compile()?);
+        if self.media {
+            self.media_budget_units = pricing.max_units.unwrap_or(0);
+            return Ok(());
+        }
+        let (Some(max_input), Some(max_output)) = (self.max_input_tokens, self.max_output_tokens)
+        else {
+            return Err(unavailable());
+        };
+        if max_input == 0 || max_output == 0 || max_input.checked_add(max_output).is_none() {
             return Err(unavailable());
         }
-        self.compiled = Some(self.pricing.compile()?);
         Ok(())
     }
 }
@@ -101,6 +154,8 @@ struct Binding {
     routes: Vec<String>,
     models: Vec<Model>,
     valid_for_ms: u64,
+    #[serde(default)]
+    runtime_policy: control::IdentityPolicy,
 }
 struct Cached {
     binding: Option<Arc<Binding>>,
@@ -144,11 +199,23 @@ struct Record {
     reserved_peta: String,
     reserved_tokens: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    units: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_writes: Option<Vec<CacheWriteWire>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     supplier_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     upstream_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     upstream_request_id: Option<String>,
+}
+/// Wire form of TTL-attributed cache writes; tokens stay exact decimal text.
+#[derive(Clone, Serialize, Deserialize)]
+struct CacheWriteWire {
+    ttl_seconds: u64,
+    tokens: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Batch {
@@ -178,6 +245,7 @@ struct Completion {
 }
 const ADMISSION_CLOSED: usize = 1usize << (usize::BITS - 1);
 const PENDING_MASK: usize = !ADMISSION_CLOSED;
+type CatalogApplier = Arc<dyn Fn(&Arc<crate::config::Catalog>) + Send + Sync>;
 struct Shared {
     config: PortalConfig,
     token: String,
@@ -200,8 +268,15 @@ struct Shared {
     closed: AtomicBool,
     settled: AtomicU64,
     unknown: AtomicU64,
+    /// Last validated provider catalog pulled from the portal; hosts merge it
+    /// into fresh TOML generations (boot, reload and catalog-change swaps).
+    last_catalog: std::sync::RwLock<Option<Arc<crate::config::Catalog>>>,
+    /// Host hook invoked after every successful catalog fetch.
+    catalog_applier: Mutex<Option<CatalogApplier>>,
+    governor: Arc<control::Governor>,
+    control_status: Mutex<control::ControlStatus>,
 }
-pub(crate) struct Portal {
+pub struct Portal {
     shared: Arc<Shared>,
     client: reqwest::Client,
     worker: std::thread::Thread,
@@ -259,6 +334,18 @@ async fn request(
     }
     serde_json::from_slice(&bytes).map_err(|_| unavailable())
 }
+fn cache_digest(fingerprint: &hmac::Key, raw: &str, client_ip: Option<&str>) -> [u8; 32] {
+    let mut identity = raw.as_bytes().to_vec();
+    identity.push(0);
+    if let Some(ip) = client_ip {
+        identity.extend_from_slice(ip.as_bytes());
+    }
+    let tag = hmac::sign(fingerprint, &identity);
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(tag.as_ref());
+    digest
+}
+
 impl Portal {
     pub(crate) fn prepare(
         config: &PortalConfig,
@@ -278,10 +365,11 @@ impl Portal {
             }
             return Ok(previous.clone());
         }
+        let boot = random_hex()?;
         let shared = Arc::new(Shared {
             config: config.clone(),
             token,
-            boot: random_hex()?,
+            boot: boot.clone(),
             sequence: AtomicU64::new(1),
             cache: (0..16).map(|_| Mutex::new(HashMap::new())).collect(),
             cache_bytes: (0..16).map(|_| AtomicUsize::new(0)).collect(),
@@ -300,6 +388,35 @@ impl Portal {
             closed: AtomicBool::new(false),
             settled: AtomicU64::new(0),
             unknown: AtomicU64::new(0),
+            last_catalog: std::sync::RwLock::new(None),
+            catalog_applier: Mutex::new(None),
+            governor: Arc::new(Default::default()),
+            control_status: Mutex::new(control::ControlStatus {
+                schema_version: 1,
+                sequence: 0,
+                node_id: config.node_id.clone(),
+                boot,
+                environment: config.environment.clone(),
+                node_group: config.node_group.clone(),
+                desired_version: None,
+                applied_version: None,
+                desired_revision: 0,
+                applied_revision: 0,
+                state: "pending".into(),
+                error_code: None,
+                last_sync_ms: 0,
+                last_applied_ms: 0,
+                capabilities: vec![
+                    "runtime_limits".into(),
+                    "provider_quotas".into(),
+                    "model_capabilities".into(),
+                    "supplier_binding".into(),
+                    "channel_drain".into(),
+                    "credential_versions".into(),
+                    "control_status".into(),
+                ],
+                credential_versions: HashMap::new(),
+            }),
         });
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let background = shared.clone();
@@ -324,6 +441,23 @@ impl Portal {
         *slot = Some(portal.clone());
         Ok(portal)
     }
+    /// Last catalog the portal pushed; hosts merge it into fresh TOML loads.
+    pub fn last_catalog(&self) -> Option<Arc<crate::config::Catalog>> {
+        self.shared
+            .last_catalog
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+    /// Installs the host hook fired after every successful catalog fetch.
+    /// The initial fetch races hook installation; hosts re-apply the stored
+    /// catalog when wiring the hook.
+    pub fn set_catalog_applier(&self, apply: CatalogApplier) {
+        if let Ok(mut slot) = self.shared.catalog_applier.lock() {
+            *slot = Some(apply);
+        }
+        self.worker.unpark();
+    }
     pub(crate) fn stop(&self) {
         self.shared.pending.fetch_or(ADMISSION_CLOSED, AcqRel);
         self.shared.stop.store(true, Release);
@@ -345,43 +479,40 @@ impl Portal {
     pub(crate) async fn authenticate(
         self: &Arc<Self>,
         headers: &http::HeaderMap,
+        client_protocol: &str,
         path: &str,
+        peer: Option<std::net::SocketAddr>,
     ) -> Result<Ticket> {
-        self.authenticate_binding(headers, Some(path)).await
+        self.authenticate_binding(headers, Some(client_protocol), Some(path), peer)
+            .await
     }
     pub(crate) async fn authenticate_catalog(
         self: &Arc<Self>,
         headers: &http::HeaderMap,
+        peer: Option<std::net::SocketAddr>,
     ) -> Result<Ticket> {
-        self.authenticate_binding(headers, None).await
+        // The models catalog is protocol-agnostic: Bearer only.
+        self.authenticate_binding(headers, None, None, peer).await
     }
     async fn authenticate_binding(
         self: &Arc<Self>,
         headers: &http::HeaderMap,
+        client_protocol: Option<&str>,
         path: Option<&str>,
+        peer: Option<std::net::SocketAddr>,
     ) -> Result<Ticket> {
         if !self.shared.healthy.load(Acquire) || self.shared.stop.load(Acquire) {
             return Err(unavailable());
         }
-        let mut values = headers.get_all(http::header::AUTHORIZATION).iter();
-        let value = values
-            .next()
-            .ok_or_else(|| policy(http::StatusCode::UNAUTHORIZED, "invalid_credentials"))?;
-        if values.next().is_some() {
-            return Err(policy(
-                http::StatusCode::UNAUTHORIZED,
-                "invalid_credentials",
-            ));
-        }
-        let raw = value
-            .to_str()
-            .ok()
-            .and_then(|s| s.strip_prefix("Bearer "))
+        // Credential presentation follows the entry's protocol dialect;
+        // Authorization: Bearer everywhere, native headers per protocol.
+        let raw = crate::access::client_credential(headers, client_protocol.unwrap_or(""))
             .filter(|s| s.len() >= 16 && s.len() <= 256)
             .ok_or_else(|| policy(http::StatusCode::UNAUTHORIZED, "invalid_credentials"))?;
-        let tag = hmac::sign(&self.shared.fingerprint, raw.as_bytes());
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(tag.as_ref());
+        // IP-dependent permissions must never reuse another peer's cached resolve.
+        // Only transport/host metadata is trusted; forwarded headers are deliberately ignored.
+        let client_ip = peer.map(|p| p.ip().to_string());
+        let digest = cache_digest(&self.shared.fingerprint, raw, client_ip.as_deref());
         let shard = digest[0] as usize % 16;
         let cached = || {
             self.shared.cache[shard].lock().ok().and_then(|c| {
@@ -410,13 +541,20 @@ impl Portal {
             } else {
                 let epoch = self.shared.cache_epoch.load(Acquire);
                 let verified_from = Instant::now();
-                let value = request(
-                    &self.client,
-                    &self.shared,
-                    "resolve",
-                    Some(&serde_json::json!({"key":raw})),
-                )
-                .await;
+                let mut lookup = serde_json::json!({"key":raw});
+                if let Some(ip) = &client_ip {
+                    lookup["client_ip"] = serde_json::json!(ip);
+                }
+                // Negotiate scope fields via control snapshots. Legacy portals retain their strict resolve schema.
+                if self.last_catalog().is_some_and(|c| c.control.is_some())
+                    || self.shared.config.environment != "default"
+                    || self.shared.config.node_group != "default"
+                {
+                    lookup["node_id"] = serde_json::json!(self.shared.config.node_id);
+                    lookup["environment"] = serde_json::json!(self.shared.config.environment);
+                    lookup["node_group"] = serde_json::json!(self.shared.config.node_group);
+                }
+                let value = request(&self.client, &self.shared, "resolve", Some(&lookup)).await;
                 let value = match value {
                     Ok(v) => v,
                     Err(error) => {
@@ -466,9 +604,23 @@ impl Portal {
                 {
                     return Err(unavailable());
                 }
+                for p in [&b.runtime_policy.key, &b.runtime_policy.tenant]
+                    .into_iter()
+                    .flatten()
+                {
+                    p.limits.validate()?;
+                    if p.revision == 0 {
+                        return Err(unavailable());
+                    }
+                }
                 for model in &mut b.models {
                     model.compile()?;
-                    if model.pricing.currency != b.currency {
+                    if !model.byok
+                        && model
+                            .pricing
+                            .as_ref()
+                            .is_none_or(|p| p.currency != b.currency)
+                    {
                         return Err(unavailable());
                     }
                 }
@@ -509,13 +661,34 @@ impl Portal {
                 b
             }
         };
-        if path.is_some_and(|path| !binding.routes.iter().any(|r| r == path)) {
+        // An empty route allowlist is unrestricted: the binding may call every route.
+        if path.is_some_and(|path| {
+            !binding.routes.is_empty() && !binding.routes.iter().any(|r| r == path)
+        }) {
             return Err(denied());
         }
+        let runtime_scopes = control::runtime_scopes(&binding);
+        let identity_permit = if path.is_some() && !runtime_scopes.is_empty() {
+            Some(Arc::new(Mutex::new(self.shared.governor.acquire(
+                runtime_scopes.clone(),
+                true,
+                false,
+                true,
+                0,
+                self.shared.config.cache_capacity,
+            )?)))
+        } else {
+            None
+        };
         Ok(Ticket {
+            runtime_scopes,
+            identity_permit,
+            runtime_channel: None,
+            runtime_permit: None,
+            runtime_bounds: None,
             portal: self.clone(),
             binding,
-            authorization: value.clone(),
+            authorization: raw.to_string(),
             reservation: None,
             usage: BillingRecord::default(),
             complete: false,
@@ -640,7 +813,10 @@ impl Portal {
         }
         for m in &mut wire.models {
             m.compile()?;
-            if m.pricing.currency != binding.currency {
+            if m.pricing
+                .as_ref()
+                .is_none_or(|p| p.currency != binding.currency)
+            {
                 return Err(unavailable());
             }
         }
@@ -702,9 +878,14 @@ struct Reservation {
     occurred: u64,
 }
 pub(crate) struct Ticket {
+    runtime_scopes: Vec<control::Scope>,
+    identity_permit: Option<Arc<Mutex<control::Permit>>>,
+    runtime_channel: Option<Arc<control::Channel>>,
+    runtime_permit: Option<control::Permit>,
+    runtime_bounds: Option<(Option<u64>, u64)>,
     portal: Arc<Portal>,
     binding: Arc<Binding>,
-    authorization: http::HeaderValue,
+    authorization: String,
     reservation: Option<Reservation>,
     usage: BillingRecord,
     complete: bool,
@@ -718,7 +899,11 @@ impl Ticket {
         self.portal.shared.config.durable_request
     }
     pub(crate) fn bind_supplier(&mut self, url: &str, model: &str) {
-        self.supplier_id = self.portal.shared.config.supplier_routes.get(url).cloned();
+        self.supplier_id = self
+            .runtime_channel
+            .as_ref()
+            .and_then(|c| c.supplier_id.clone())
+            .or_else(|| self.portal.shared.config.supplier_routes.get(url).cloned());
         self.upstream_model = self.supplier_id.as_ref().map(|_| model.to_owned());
     }
     pub(crate) fn correlation(&self) -> Option<String> {
@@ -759,10 +944,22 @@ impl Ticket {
         )
     }
     pub(crate) fn allows_route(&self, path: &str) -> bool {
-        self.binding.routes.iter().any(|r| r == path)
+        // Empty allowlists are unrestricted (portal-resolved bindings only).
+        self.binding.routes.is_empty() || self.binding.routes.iter().any(|r| r == path)
     }
     pub(crate) fn allows_model(&self, model: &str) -> bool {
         self.binding.models.iter().any(|m| m.model == model)
+    }
+    pub(crate) fn allows_channel(&self, model: &str, byok: bool) -> bool {
+        self.allows_model(model) && self.model_byok(model) == byok
+    }
+    /// Whether the resolved model is BYOK-flagged: such channels must skip
+    /// prepaid admission entirely and pair only with BYOK deployments.
+    pub(crate) fn model_byok(&self, model: &str) -> bool {
+        self.binding
+            .models
+            .iter()
+            .any(|m| m.model == model && m.byok)
     }
     pub(crate) fn metered(&self) -> bool {
         self.reservation.is_some()
@@ -775,6 +972,11 @@ impl Ticket {
     }
     pub(crate) fn new_attempt(&self) -> Self {
         Self {
+            runtime_scopes: self.runtime_scopes.clone(),
+            identity_permit: self.identity_permit.clone(),
+            runtime_channel: self.runtime_channel.clone(),
+            runtime_permit: None,
+            runtime_bounds: None,
             portal: self.portal.clone(),
             binding: self.binding.clone(),
             authorization: self.authorization.clone(),
@@ -793,6 +995,7 @@ impl Ticket {
         effective: &str,
         metering: Option<&str>,
         adapter: &dyn crate::protocol::ProtocolAdapter,
+        client: &str,
         stream: bool,
     ) -> Result<()> {
         if self.reservation.is_some() {
@@ -802,10 +1005,16 @@ impl Ticket {
         if !self.allows_model(name) {
             return Err(denied());
         }
+        // This method is platform-funded admission only. The shared engine
+        // authorizes BYOK separately; reaching this with a BYOK grant must fail
+        // closed rather than silently funding a static channel for free.
+        if self.model_byok(name) {
+            return Err(denied());
+        }
         let facts = crate::access::inspect_chain(chain, |v| {
             adapter.inspect_metered_request(v, stream, effective)
         })?;
-        if !facts.model_matches || facts.output_cap == 0 {
+        if !facts.model_matches {
             return Err(policy(
                 http::StatusCode::BAD_REQUEST,
                 "unsupported_funded_request",
@@ -817,7 +1026,32 @@ impl Ticket {
             .iter()
             .find(|m| m.model == name)
             .ok_or_else(denied)?;
-        if facts.output_cap > quoted.max_output_tokens {
+        if quoted.media {
+            // Media plans meter units on task engines; the synchronous token
+            // request path must never bill them as tokens.
+            return Err(policy(
+                http::StatusCode::BAD_REQUEST,
+                "media_requests_require_task_billing",
+            ));
+        }
+        let (Some(max_input), Some(max_output)) =
+            (quoted.max_input_tokens, quoted.max_output_tokens)
+        else {
+            // Token price plans always declare limits; without one there is no
+            // verified bound to fall back to, so the caller must send a cap.
+            if facts.output_cap.is_none() {
+                return Err(Error::Invalid(format!(
+                    "metered {} requests require {} or a model price with an output limit",
+                    client,
+                    crate::protocol::output_cap_field(client)
+                )));
+            }
+            return Err(unavailable());
+        };
+        // The cap is optional for callers: the verified model output limit
+        // bounds the charge when the request declares none.
+        let output_cap = facts.output_cap.unwrap_or(max_output);
+        if output_cap == 0 || output_cap > max_output {
             return Err(policy(
                 http::StatusCode::BAD_REQUEST,
                 "unsupported_funded_request",
@@ -827,17 +1061,11 @@ impl Ticket {
             .compiled
             .as_ref()
             .ok_or_else(unavailable)?
-            .upper_bound(quoted.max_input_tokens, facts.output_cap)?;
-        let tokens = quoted
-            .max_input_tokens
-            .checked_add(facts.output_cap)
+            .upper_bound(max_input, output_cap)?;
+        let tokens = max_input
+            .checked_add(output_cap)
             .ok_or_else(unavailable)?;
-        let raw = self
-            .authorization
-            .to_str()
-            .ok()
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .ok_or_else(unavailable)?;
+        let raw = self.authorization.as_str();
         let grant = self
             .portal
             .grant(&self.binding, raw, initial, tokens)
@@ -849,7 +1077,12 @@ impl Ticket {
             .find(|m| m.model == name)
             .cloned()
             .ok_or_else(denied)?;
-        if facts.output_cap > model.max_output_tokens {
+        let (Some(model_max_input), Some(model_max_output)) =
+            (model.max_input_tokens, model.max_output_tokens)
+        else {
+            return Err(unavailable());
+        };
+        if output_cap > model_max_output {
             return Err(policy(
                 http::StatusCode::BAD_REQUEST,
                 "unsupported_funded_request",
@@ -859,10 +1092,9 @@ impl Ticket {
             .compiled
             .as_ref()
             .ok_or_else(unavailable)?
-            .upper_bound(model.max_input_tokens, facts.output_cap)?;
-        let tokens = model
-            .max_input_tokens
-            .checked_add(facts.output_cap)
+            .upper_bound(model_max_input, output_cap)?;
+        let tokens = model_max_input
+            .checked_add(output_cap)
             .ok_or_else(unavailable)?;
         let s = &self.portal.shared;
         if !s.healthy.load(Acquire) || s.stop.load(Acquire) {
@@ -911,7 +1143,7 @@ impl Ticket {
             model,
             money,
             tokens,
-            output_cap: facts.output_cap,
+            output_cap,
             sequence,
             occurred: millis(),
         });
@@ -943,6 +1175,15 @@ impl Ticket {
         self.complete = false;
     }
     pub(crate) fn observe(&mut self, record: &BillingRecord, complete: bool) -> Result<()> {
+        if let Some((input, output)) = self.runtime_bounds
+            && (input.is_some_and(|bound| record.input_tokens.is_some_and(|v| v > bound))
+                || record.output_tokens.is_some_and(|v| v > output))
+        {
+            return Err(Error::Protocol(
+                "provider violated runtime token bounds".into(),
+            ));
+        }
+
         let Some(r) = &self.reservation else {
             return Ok(());
         };
@@ -958,14 +1199,18 @@ impl Ticket {
             record.cached_input_tokens,
             record.cache_creation_input_tokens,
         ];
+        let media_usage = record.units.is_some() || record.tier.is_some();
+        let token_usage = record.input_tokens.is_some() || record.output_tokens.is_some();
         if previous
             .into_iter()
             .zip(next)
             .any(|(a, b)| matches!((a,b),(Some(a),Some(b))if b<a))
             || record
                 .input_tokens
-                .is_some_and(|n| n > r.model.max_input_tokens)
+                .is_some_and(|n| n > r.model.max_input_tokens.unwrap_or(u64::MAX))
             || record.output_tokens.is_some_and(|n| n > r.output_cap)
+            || (media_usage && token_usage)
+            || record.units.is_some_and(|n| n > r.model.media_budget_units)
         {
             self.complete = false;
             return Err(Error::Protocol(
@@ -973,7 +1218,10 @@ impl Ticket {
             ));
         }
         self.usage = record.clone();
-        if complete && record.input_tokens.is_some() && record.output_tokens.is_some() {
+        let exact_media = complete && record.units.is_some() && record.tier.is_some();
+        let exact_tokens =
+            complete && record.input_tokens.is_some() && record.output_tokens.is_some();
+        if exact_tokens || exact_media {
             match r
                 .model
                 .compiled
@@ -1030,6 +1278,17 @@ impl Ticket {
                 .usage
                 .cache_creation_input_tokens
                 .map(|n| n.to_string()),
+            units: self.usage.units.map(|n| n.to_string()),
+            tier: self.usage.tier.clone(),
+            cache_writes: self.usage.cache_write_ttls.as_ref().map(|writes| {
+                writes
+                    .iter()
+                    .map(|w| CacheWriteWire {
+                        ttl_seconds: w.ttl_seconds,
+                        tokens: w.tokens.to_string(),
+                    })
+                    .collect()
+            }),
             charge_peta: if outcome == "FINAL" {
                 cost.map(|n| n.to_string())
             } else {

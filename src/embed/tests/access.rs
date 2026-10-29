@@ -90,6 +90,7 @@ fn funded(path: PathBuf) -> AccessConfig {
     p.tenants[0].account_id = Some(42);
     p.tenants[0].tokens_per_minute = Some(10000);
     p.accounting = Some(AccountingConfig {
+        speech_models: vec![],
         video_models: vec![],
         max_video_tasks: 100_000,
         prewarm_accounts: vec![42],
@@ -111,10 +112,15 @@ fn funded(path: PathBuf) -> AccessConfig {
             max_output_tokens: 32,
             pricing: kernel::Pricing {
                 currency: "USD".into(),
-                input_per_million: "1".into(),
-                output_per_million: "4".into(),
+                input_per_million: Some("1".into()),
+                output_per_million: Some("4".into()),
                 cached_input_per_million: Some("0.1".into()),
                 cache_creation_per_million: Some("1.25".into()),
+                cache_writes: None,
+                context_tiers: None,
+                media_tiers: None,
+                max_units: None,
+                minimum_units: None,
             },
         }],
         max_pending: 8,
@@ -299,7 +305,7 @@ async fn funded_unknown_features_empty_messages_and_excess_cap_reject_before_sen
         json!({"n":2}),
         json!({"tools":[{"type":"web_search"}]}),
         json!({"max_tokens":33}),
-        json!({"reasoning_effort":"high"}),
+        json!({"reasoning_effort":"not-a-supported-effort"}),
     ] {
         let mut data = json!({"model":"client-model","messages":[{"role":"user","content":"hi"}],"max_tokens":32});
         data.as_object_mut()
@@ -983,4 +989,39 @@ async fn confirmed_sse_usage_survives_fused_terminal_encoder_failure() {
     assert_eq!(g.control().status().accounting.unwrap().settled, 1);
     assert_eq!(records(&path)[0]["charge_peta"], "11000000000");
     let _ = g.control().shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn funded_reasoning_is_admitted_preserved_and_settled_without_double_counting() {
+    let server = mock(|req| async move {
+        let wire: Value =
+            serde_json::from_slice(&req.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(wire["reasoning_effort"], "high");
+        assert_eq!(wire["thinking"]["clear_thinking"], false);
+        assert_eq!(wire["messages"][0]["reasoning_content"], "previous thought");
+        let mut v = response();
+        v["choices"][0]["message"]["reasoning_content"] = json!("model thought");
+        // This is a subset of completion_tokens, not additional output usage.
+        v["usage"]["completion_tokens_details"] = json!({"reasoning_tokens":1});
+        Response::builder()
+            .header("content-type", "application/json")
+            .body(json_body(v))
+            .unwrap()
+    })
+    .await;
+    let path = journal();
+    let g = build(openai_config(&server.url), funded(path.clone())).await;
+    let mut req = call(false);
+    *req.body_mut() = Full::new(Bytes::from(serde_json::to_vec(&json!({"model":"client-model","max_tokens":32,"reasoning_effort":"high","thinking":{"type":"enabled","clear_thinking":false},"messages":[{"role":"assistant","content":"previous answer","reasoning_content":"previous thought"},{"role":"user","content":"next"}]})).unwrap()));
+    let response = g.handle(req).await;
+    assert_eq!(response.status(), 200);
+    let output: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        output["choices"][0]["message"]["reasoning_content"],
+        "model thought"
+    );
+    until(|| g.control().status().accounting.unwrap().settled == 1).await;
+    let records = records(&path);
+    assert_eq!(records[0]["charge_peta"], "11000000000");
 }

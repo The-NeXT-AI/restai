@@ -11,6 +11,8 @@ pub mod gemini;
 pub mod interactions;
 mod metering;
 mod model;
+mod reasoning;
+pub use reasoning::ReasoningConfig;
 #[cfg(feature = "protocol-openai")]
 pub mod openai;
 pub mod operations;
@@ -39,7 +41,7 @@ mod transcode;
 
 pub use adapter::{ProtocolAdapter, RequestMetadata, StreamDecoder, StreamEncoder};
 pub use builtin::{BuiltinAdapter, WireProtocol, builtin_adapter};
-pub use metering::{MeteredRequest, MeteringCapabilities, inspect_metered};
+pub use metering::{MeteredRequest, MeteringCapabilities, inspect_metered, output_cap_field};
 pub use model::media;
 pub use model::{
     Completion, Content, Delta, GenerateRequest, Media, MediaKind, MediaSource, Message,

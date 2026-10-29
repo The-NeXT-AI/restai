@@ -6,7 +6,7 @@
 
 1. **原生同协议转发**：固定 URL、认证、并发/读体/字节预算、连接池、错误清理和取消生命周期复用原生网关。保留未知 JSON/二进制/SSE；仅在该操作有 model 字段时修改配置指定的 model（cancel/remix 等资源动作不注入 model）。供应商新增字段通常不必先扩充 canonical 数据模型。
 2. **跨协议内容转换**：内核显式映射文本、工具、拒答及可表达的媒体内容；目标协议没有等价语义时在发送请求前拒绝，不猜 MIME、不偷偷 fetch URL、不把附件或 provider tools 压成文本。
-3. **端点操作转换**：图片生成、语音合成、嵌入等有明确转换器。视频任务、上传、转写、翻译、rerank 和资源操作当前以供应商原生格式为主；不能把视频任务当作聊天 SSE。
+3. **端点操作转换**：图片生成、语音合成、嵌入等有明确转换器。视频任务、上传、转写、翻译、rerank 和资源操作当前以供应商原生格式为主；独立 ASR/TTS 另支持 [HTTP→DashScope WS 桥接](speech-bridge.md)；不能把视频任务当作聊天 SSE。
 
 ### 端点与编译能力
 
@@ -54,7 +54,7 @@
 - 有界序号/身份/索引/内存校验；done 内容和终态内容必须与已接收增量一致；截断、重复 start、终态状态冲突和流篡改失败关闭。
 - 不编造 cached/reasoning token 的零值明细。
 
-仍需原生 Responses 或自定义适配器的部分：stateful IDs / conversations、store/background、reasoning 控制与 reasoning items、structured output/strict tools、annotations/logprobs、托管工具和生成媒体事件、结构化多模态 function outputs。无等价映射的字段明确报 Unsupported。**“完整原生转发”不等于“完整跨协议 Responses 特性对等”。**
+仍需原生 Responses 或自定义适配器的部分：stateful IDs / conversations、store/background、非等价 reasoning 控制与加密 reasoning items、structured output/strict tools、annotations/logprobs、托管工具和生成媒体事件、结构化多模态 function outputs。无等价映射的字段明确报 Unsupported。**“完整原生转发”不等于“完整跨协议 Responses 特性对等”。**
 
 Anthropic 要求输出上限；从 Responses 路由至 Anthropic 必须提交 `max_output_tokens`。本实现不猜一个可能导致意外费用的默认上限。
 
@@ -96,7 +96,7 @@ base64 做无解码分配的字母表、padding 和 padding bits 校验；显式
 - **通用资源仍没有内置持久化归属库。** 已显式配置 `access.accounting.video_models` 的视频任务例外：采用同一本机账本持久校验归属，见 [视频计费](video-billing.md)。其余端点： 使用 `Config.access` 共享 provider 凭证时，resource/list 路由及状态/file ID 引用默认拒绝；视频创建路由的 GET 列表同样拒绝。HostManaged 或单主体 API key 挂载资源端点时，宿主必须校验资源归属，并在入网关前鉴权。不能把一个 provider job ID 当作租户授权。
 - 媒体引用检查同时覆盖 `image` / `images[]` / `mask` / `input_image_mask`、`instances` 及 reference-image/video 容器；其中的 `file_id` / file URI 与消息中的资源引用一样，在共享租户模式下拒绝。工具 schema、函数业务参数与 metadata 不作为 provider 资源容器递归扫描，避免同名业务字段误报。此检查不是资源归属库，新增供应商资源字段仍需补充协议契约测试。
 - 图片张数、音频时长、视频秒数和工具调用费不是零 token。除显式配置的本机 OpenAI/Veo 视频计费路由外，严格 token 财务/TPM 路由仍拒绝 operation 适配器；其他媒体单位定价/扣费及 Portal 视频计费未实现。可观察供应商元数据不等于已可信结算。
-- 原生实时 WebSocket 音频与模态计费另见 [WebSocket 支持范围](websocket.md)，不能把它等同于全部实时模型能力。当前未内置跨厂商实时协议转换、媒体编解码器、Range/断点下载、批处理执行器、Responses compact、跨厂商视频任务规范化或全部 LiteLLM 供应商。不要把此版本作为这些功能已上线的依据。
+- 原生实时 WebSocket 音频与模态计费另见 [WebSocket 支持范围](websocket.md)，不能把它等同于全部实时模型能力。跨厂商 Realtime ↔ Live 的已实现公共子集见该文档；独立 ASR/TTS 的 [HTTP→任务 WS 桥接](speech-bridge.md) 不等于通用音频编解码器。当前未内置通用媒体编解码器、Range/断点下载、批处理执行器、Responses compact、跨厂商视频任务规范化或全部 LiteLLM 供应商。不要把此版本作为这些功能已上线的依据。
 
 ## 六、接入与验证
 
@@ -131,3 +131,7 @@ cargo test --locked -p restai-embed --all-features --test multimodal
 ## 后续 S3 媒体增量
 
 音频直传与视频私有对象下载现可显式启用 S3 兼容存储，见 [S3 媒体接入](s3-media.md)。这不改变跨协议能力矩阵，不改变其他 provider 资源归属和媒体计费限制；本机受管视频例外见 [视频计费](video-billing.md)。
+
+## 思考协议补充
+
+Chat Completions 扩展、Messages thinking、Gemini 可见 thought 和 Responses effort 的新增适配、签名边界与测试范围见 [reasoning.md](reasoning.md)。不能把可见思考文本等同于可重放的加密状态。

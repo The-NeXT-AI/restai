@@ -176,3 +176,23 @@ fn gemini_billable_counters_include_thinking_and_tool_prompts_and_reject_inconsi
     assert!(record.observe("gemini",br#"{"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":99}}"#).is_err());
     assert!(record.observe("gemini",br#"{"usageMetadata":{"promptTokenCount":18446744073709551615,"toolUsePromptTokenCount":1}}"#).is_err());
 }
+
+#[test]
+fn invalid_reasoning_controls_are_rejected_even_with_disabled_protocol_features() {
+    for (protocol, body) in [
+        (
+            "openai",
+            json!({"model":"m","max_tokens":16,"reasoning_effort":"invalid","messages":[{"role":"user","content":"hi"}]}),
+        ),
+        (
+            "anthropic",
+            json!({"model":"m","max_tokens":16,"thinking":{"type":"invalid"},"messages":[{"role":"user","content":"hi"}]}),
+        ),
+        (
+            "gemini",
+            json!({"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":16,"thinkingConfig":{"thinkingBudget":-2}}}),
+        ),
+    ] {
+        assert!(!inspect(protocol, &body), "{protocol}");
+    }
+}

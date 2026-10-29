@@ -8,9 +8,10 @@ license = "Apache-2.0"
 readme = "../../README.md"
 
 [features]
-default = ["protocols", "javascript", "local-tokenizers"]
+default = ["protocols", "javascript"]
 local-tokenizers = ["restai-gateway-runtime/local-tokenizers"]
-protocols = ["protocol-openai", "protocol-anthropic", "protocol-gemini"]
+protocols = ["protocol-openai", "protocol-anthropic", "protocol-gemini", "protocol-typesafe"]
+protocol-typesafe = ["restai-kernel/protocol-typesafe", "restai-gateway-runtime/protocol-typesafe"]
 protocol-openai = ["restai-kernel/protocol-openai", "restai-gateway-runtime/protocol-openai"]
 protocol-anthropic = ["restai-kernel/protocol-anthropic", "restai-gateway-runtime/protocol-anthropic"]
 protocol-gemini = ["restai-kernel/protocol-gemini", "restai-gateway-runtime/protocol-gemini"]

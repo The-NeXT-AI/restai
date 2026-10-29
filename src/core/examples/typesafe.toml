@@ -1,0 +1,15 @@
+# Native Jev / TypeSafe System One. --check does not read API keys or call TypeSafe.
+listen = "127.0.0.1:8080"
+workers = 1
+max_request_bytes = 33554432
+max_response_bytes = 33554432
+# Optional, independent gateway credential:
+# gateway_api_key_env = "RESTAI_API_KEY"
+
+[[routes]]
+path = "/v1/systemone"
+client_protocol = "typesafe-systemone"
+upstream_protocol = "typesafe-systemone"
+upstream_url = "https://api.typesafe.ai/v1/systemone"
+upstream_model = "jev-latest"
+api_key_env = "TYPESAFE_API_KEY"

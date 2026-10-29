@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) struct MetadataAuth {
     local: Option<usize>,
-    portal: Option<crate::portal::Ticket>,
+    pub(super) portal: Option<crate::portal::Ticket>,
 }
 pub(super) struct CatalogModel {
     id: String,
@@ -51,6 +51,11 @@ impl CatalogModel {
         for rule in &config.routing.models {
             let route = paths[rule.path.as_str()];
             routed_paths.insert(rule.path.as_str());
+            // A wildcard rule routes unknown models; it exposes no fixed model
+            // identity for discovery.
+            if rule.model == "*" {
+                continue;
+            }
             for id in &rule.deployments {
                 let identity = identities[id.as_str()]
                     .clone()
@@ -101,7 +106,16 @@ impl PreparedGateway {
             None
         };
         let portal = if let Some(portal) = &self.portal {
-            Some(portal.authenticate_catalog(&req.headers).await?)
+            Some(
+                portal
+                    .authenticate_catalog(
+                        &req.headers,
+                        req.extensions
+                            .get::<crate::access::TransportPeer>()
+                            .map(|p| p.0),
+                    )
+                    .await?,
+            )
         } else {
             None
         };

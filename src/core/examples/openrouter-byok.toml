@@ -1,0 +1,23 @@
+# The client supplies an OPENROUTER key per request; the gateway never stores it.
+# Start the gateway with RESTAI_GATEWAY_KEY set; OPENROUTER_API_KEY is client-only.
+listen = "127.0.0.1:8080"
+gateway_api_key_env = "RESTAI_GATEWAY_KEY"
+
+[observability]
+enabled = true
+usage = true
+report_file = "openrouter-byok-requests.jsonl"
+
+[byok]
+# Authorization is reserved for gateway authentication. This header is a RAW key.
+header = "x-restai-upstream-key"
+# No sample prices: model-specific estimates stay null until real prices are set.
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "openai"
+upstream_url = "https://openrouter.ai/api/v1/chat/completions"
+# Deliberately omit api_key_env: byok = true makes this channel caller-keyed
+# and preserves the request's own OpenRouter model ID.
+byok = true

@@ -1,0 +1,100 @@
+# Native WS -> task WS speech with LOCAL durable unit billing.
+# All prices/balances below are synthetic examples, NOT vendor price quotations.
+# --check needs neither secrets nor network and does not create the journal.
+# Before serving: replace workspace/model/voice, verify supplier usage semantics,
+# export DASHSCOPE_API_KEY, RESTAI_ACCESS_PEPPER (>=32 bytes),
+# and RESTAI_SPEECH_KEY (64 random hex characters).
+listen = "127.0.0.1:8080"
+workers = 1
+max_request_bytes = 16777216
+max_response_bytes = 16777216
+max_buffered_body_bytes = 268435456
+max_event_bytes = 65536
+max_stream_secs = 600
+
+[speech_bridge]
+max_audio_seconds = 300
+max_text_bytes = 16000
+max_messages = 10000
+max_session_bytes = 67108864
+
+[[routes]]
+path = "/v1/audio/transcriptions/ws"
+client_protocol = "dashscope-asr-ws"
+upstream_protocol = "dashscope-asr-ws"
+upstream_url = "wss://your-workspace-id.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference"
+upstream_model = "qwen-audio-3.1-asr-flash-message"
+api_key_env = "DASHSCOPE_API_KEY"
+
+[[routes]]
+path = "/v1/audio/speech/ws"
+client_protocol = "dashscope-tts-ws"
+upstream_protocol = "dashscope-tts-ws"
+upstream_url = "wss://your-workspace-id.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference"
+upstream_model = "cosyvoice-v3-flash"
+api_key_env = "DASHSCOPE_API_KEY"
+
+[access]
+pepper_secret = "RESTAI_ACCESS_PEPPER"
+
+[[access.tenants]]
+id = 1
+account_id = 42
+max_reading = 16
+max_inflight = 8
+# No tokens_per_minute: seconds/characters are NOT tokens.
+rate = { requests = 60, period_ms = 60000, burst_extra = 4 }
+
+[[access.keys]]
+id = 7
+tenant_id = 1
+secret_ref = "RESTAI_SPEECH_KEY"
+routes = ["/v1/audio/transcriptions/ws", "/v1/audio/speech/ws"]
+models = ["qwen-audio-3.1-asr-flash-message", "cosyvoice-v3-flash"]
+
+[access.accounting]
+# Relative to this config file. Use an exclusive trusted local writable path.
+journal = "speech-websocket-billing.jsonl"
+prewarm_accounts = [42]
+models = []
+max_pending = 256
+batch_records = 256 # <=256 when speech billing is enabled
+flush_interval_ms = 2
+credit_block_requests = 8
+
+[[access.accounting.accounts]]
+id = 42
+currency = "CNY"
+# Quanta = 10^-9 currency. Initial balance only seeds a NEW journal account.
+initial_quanta = 10000000000 # synthetic 10 CNY
+# Must cover a full max_units hold for either configured speech policy.
+grant_quanta = 1000000000   # synthetic 1 CNY concurrent grant exposure
+daily_spend_quanta = 5000000000
+monthly_spend_quanta = 10000000000
+
+[[access.accounting.speech_models]]
+route = "/v1/audio/transcriptions/ws"
+[access.accounting.speech_models.pricing]
+model = "qwen-audio-3.1-asr-flash-message"
+# Administrator retail duration pricing, NOT Qwen supplier token pricing.
+unit = "seconds"
+currency = "CNY"
+price_version = 1
+per_unit = "0.001" # synthetic currency/second, NOT supplier list price
+max_units = 300
+billing_increment = 1
+minimum_units = 0
+
+[[access.accounting.speech_models]]
+route = "/v1/audio/speech/ws"
+[access.accounting.speech_models.pricing]
+model = "cosyvoice-v3-flash"
+unit = "characters"
+currency = "CNY"
+price_version = 1
+per_unit = "0.00001" # synthetic currency/character, NOT supplier list price
+# Admission conservatively compares input UTF-8 BYTES to this bound;
+# settlement uses supplier characters only. >=max_text_bytes avoids false rejection.
+max_units = 16000
+billing_increment = 1
+minimum_units = 0

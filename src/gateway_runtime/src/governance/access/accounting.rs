@@ -89,6 +89,8 @@ pub struct CompletionRecord {
     /// Immutable modality price snapshot and observed usage, including unresolved sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realtime: Option<Box<crate::websocket::BillingEvidence>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech: Option<Box<super::SpeechEvidence>>,
     pub boot: [u8; 16],
     pub sequence: u64,
     pub grant_id: u64,
@@ -362,6 +364,7 @@ impl Accounting {
             grant,
             record: Some(CompletionRecord {
                 realtime: None,
+                speech: None,
                 boot: s.boot,
                 sequence,
                 grant_id: 0,
@@ -453,6 +456,19 @@ impl Reservation {
     pub(crate) fn dispatched(&mut self) {
         self.record_mut().outcome = Outcome::Unknown;
     }
+    pub(crate) fn final_speech(&mut self, cost: u128) -> std::result::Result<(), Rejection> {
+        let record = self.record_mut();
+        if record.speech.is_none()
+            || record.reserved_tokens != 0
+            || quanta(cost)? > record.reserved_quanta
+        {
+            return Err(Rejection::Unavailable);
+        }
+        record.outcome = Outcome::Final;
+        record.charge_peta = Some(cost);
+        record.usage = TokenCounts::default();
+        Ok(())
+    }
     pub(crate) fn final_usage(
         &mut self,
         usage: TokenCounts,
@@ -495,6 +511,8 @@ enum Event {
     PriceBook {
         boot: [u8; 16],
         models: Vec<super::ModelConfig>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        speech_models: Vec<super::SpeechModelConfig>,
     },
     Grant {
         id: u64,
@@ -541,6 +559,7 @@ struct Ledger {
     grants: HashMap<u64, RootGrant>,
     next_grant: u64,
     last_batch: u64,
+    speech_books: HashMap<[u8; 16], Vec<super::SpeechModelConfig>>,
     video_jobs: HashMap<String, VideoJob>,
     video_index: HashMap<(String, String), String>,
     video_requests: HashMap<(String, u64, u64, String), String>,
@@ -606,6 +625,7 @@ impl Ledger {
             grants: HashMap::new(),
             next_grant: 1,
             last_batch: 0,
+            speech_books: HashMap::new(),
             video_jobs: HashMap::new(),
             video_index: HashMap::new(),
             video_requests: HashMap::new(),
@@ -669,7 +689,23 @@ impl Ledger {
         let invalid = || Error::Config("invalid accounting journal invariant".into());
         match e {
             Event::Video { change } => self.apply_video(change)?,
-            Event::PriceBook { .. } => {}
+            Event::PriceBook {
+                boot,
+                speech_models,
+                ..
+            } => {
+                if self
+                    .speech_books
+                    .get(boot)
+                    .is_some_and(|old| old != speech_models)
+                {
+                    return Err(invalid());
+                }
+                for p in speech_models {
+                    p.pricing.validate()?;
+                }
+                self.speech_books.insert(*boot, speech_models.clone());
+            }
             Event::Account { config } => {
                 if self.accounts.insert(config.id, config.clone()).is_some() {
                     return Err(invalid());
@@ -743,6 +779,50 @@ impl Ledger {
                     return Err(invalid());
                 }
                 for r in records {
+                    if (r.model_index & 0x8000_0000 != 0) != r.speech.is_some() {
+                        return Err(invalid());
+                    }
+                    if let Some(e) = &r.speech {
+                        let policy = self
+                            .speech_books
+                            .get(&r.boot)
+                            .and_then(|p| p.get((r.model_index & 0x7fff_ffff) as usize))
+                            .ok_or_else(invalid)?;
+                        if &e.policy != policy
+                            || r.realtime.is_some()
+                            || r.price_version != policy.pricing.price_version
+                            || r.reserved_tokens != 0
+                            || r.usage.input.is_some()
+                            || r.usage.output.is_some()
+                            || r.usage.cached.is_some()
+                            || r.usage.created.is_some()
+                            || e.usage.coverage_floor == 0
+                            || e.usage.coverage_floor > policy.pricing.max_units
+                            || e.task_id.len() != 36
+                            || !e
+                                .task_id
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit() || b == b'-')
+                            || r.reserved_quanta
+                                != quanta(policy.pricing.upper_bound()?).map_err(|_| invalid())?
+                            || self
+                                .accounts
+                                .get(&r.account_id)
+                                .is_none_or(|a| a.currency != policy.pricing.currency)
+                        {
+                            return Err(invalid());
+                        }
+                        if r.outcome == Outcome::Final {
+                            if r.charge_peta != Some(e.usage.final_cost(&policy.pricing)?) {
+                                return Err(invalid());
+                            }
+                        } else if r.charge_peta.is_some()
+                            || e.usage.complete
+                            || e.usage.final_units.is_some()
+                        {
+                            return Err(invalid());
+                        }
+                    }
                     let g = self.grants.get_mut(&r.grant_id).ok_or_else(invalid)?;
                     if g.boot != r.boot || g.account != r.account_id {
                         return Err(invalid());
@@ -781,7 +861,7 @@ impl Ledger {
                                 return Err(invalid());
                             }
                             g.spent = g.spent.checked_add(c).ok_or_else(invalid)?;
-                            if g.tokens > 0 {
+                            if g.tokens > 0 && r.speech.is_none() {
                                 g.spent_tokens = g
                                     .spent_tokens
                                     .checked_add(r.usage.total().ok_or_else(invalid)?)
@@ -895,7 +975,12 @@ impl Ledger {
         let a = &s.accounts[index].config;
         let (day, month) = day_month();
         let (money, tokens, _) = self.available(a.id, day, month)?;
-        if money == 0 || tokens == 0 {
+        let has_speech = s
+            .config
+            .speech_models
+            .iter()
+            .any(|p| p.pricing.currency == a.currency);
+        if money == 0 || tokens == 0 && !has_speech {
             return Ok(None);
         }
         let token_limited = a.daily_tokens.is_some() || a.monthly_tokens.is_some();
@@ -937,6 +1022,7 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
         .append(&Event::PriceBook {
             boot: s.boot,
             models: s.config.models.clone(),
+            speech_models: s.config.speech_models.clone(),
         })
         .and_then(|_| ledger.file.sync_all().map_err(Error::from))
     {
@@ -1018,7 +1104,7 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
                                         r.reserved_quanta
                                             - quanta(r.charge_peta.expect("validated"))
                                                 .map_err(|_| Error::Busy)?,
-                                        if g.token_limited {
+                                        if g.token_limited && r.speech.is_none() {
                                             r.reserved_tokens - r.usage.total().expect("validated")
                                         } else {
                                             0
@@ -1149,6 +1235,7 @@ mod tests {
     static TEMP: AtomicU64 = AtomicU64::new(0);
     fn config() -> AccountingConfig {
         AccountingConfig {
+            speech_models: vec![],
             video_models: vec![],
             max_video_tasks: 100_000,
             prewarm_accounts: vec![1],
@@ -1321,6 +1408,7 @@ mod recovery_tests {
     static TEMP: AtomicU64 = AtomicU64::new(0);
     fn config() -> AccountingConfig {
         AccountingConfig {
+            speech_models: vec![],
             video_models: vec![],
             max_video_tasks: 100_000,
             prewarm_accounts: vec![1],

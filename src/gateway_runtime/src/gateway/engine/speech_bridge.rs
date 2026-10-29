@@ -1,0 +1,437 @@
+//! Bounded, one-task-per-request HTTP -> WS speech transport, shared by CLI and Embed.
+//! No downstream Upgrade, detached task, connection reuse, fallback or automatic retry.
+use super::*;
+use crate::protocol::operations::speech_ws::{
+    Backend, Event, OutputFormat, Session, SpeechRequest, finish_task,
+};
+use futures_util::SinkExt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+};
+#[cfg(all(test, feature = "protocol-openai"))]
+mod tests;
+
+fn ws_error() -> Error {
+    Error::Protocol("speech WebSocket upstream/transport failure".into())
+}
+struct Traffic {
+    messages: AtomicU64,
+    bytes: AtomicU64,
+    max_messages: u64,
+    max_bytes: u64,
+}
+impl Traffic {
+    fn add(&self, bytes: usize) -> Result<()> {
+        self.messages
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(1).filter(|n| *n <= self.max_messages)
+            })
+            .map_err(|_| Error::UpstreamLimit("speech session messages"))?;
+        self.bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(bytes as u64).filter(|n| *n <= self.max_bytes)
+            })
+            .map_err(|_| Error::UpstreamLimit("speech session bytes"))?;
+        Ok(())
+    }
+}
+fn command(v: &Value, max: usize) -> Result<Message> {
+    let text = crate::json::to_string(v)?;
+    if text.len() > max {
+        return Err(Error::Limit("speech command bytes"));
+    }
+    Ok(Message::Text(text.into()))
+}
+fn task_id() -> Result<String> {
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| ws_error())?;
+    b[6] = (b[6] & 15) | 64;
+    b[8] = (b[8] & 63) | 128;
+    let h: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    ))
+}
+impl PreparedGateway {
+    pub(super) async fn execute_speech_bridge(
+        self: Arc<Self>,
+        index: usize,
+        head: operations::RequestHead,
+        lease: BufferLease,
+        mut request_budget: BodyLease,
+        slot: &mut Option<Lifecycle>,
+    ) -> Result<Response<WireBody>> {
+        let route = &self.routes[index];
+        let c = &self.config;
+        if head.query.is_some() || !head.idempotency.is_empty() {
+            return Err(Error::Unsupported(
+                "speech bridge query parameters and idempotency keys are not supported".into(),
+            ));
+        }
+        let backend = route
+            .upstream
+            .operation()
+            .and_then(|s| s.speech_websocket())
+            .expect("validated speech backend");
+        let model = route
+            .effective_model
+            .as_deref()
+            .expect("fixed speech model");
+        let life = slot.as_mut().expect("speech lifecycle");
+        let id = life.ctx.id;
+        let owner = lease.freeze();
+        // Account parsing/serialization copies before allocating them. Input and frame
+        // budgets are independent of the output retained in the HTTP response.
+        request_budget.resize(
+            owner
+                .bytes()
+                .len()
+                .checked_mul(3)
+                .ok_or(Error::Limit("speech request exposure"))?,
+        )?;
+        let frame_exposure = c
+            .max_event_bytes
+            .checked_mul(6)
+            .ok_or(Error::Limit("speech frame exposure"))?;
+        life._body_budget.resize(frame_exposure)?;
+        let content_type = head
+            .content_type
+            .as_ref()
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("");
+        let input = if owner.bytes().len() >= c.json_offload_threshold_bytes {
+            let job = self
+                .resources
+                .json_jobs
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::Busy)?;
+            let activity = self
+                .resources
+                .tasks
+                .enter(crate::integrations::tasks::Kind::Json);
+            let bytes = owner.bytes().clone();
+            let content_type = content_type.to_owned();
+            let limits = c.speech_bridge.clone();
+            let (input, returned_budget) = tokio::task::spawn_blocking(move || {
+                let _job = job;
+                let _activity = activity;
+                let input = SpeechRequest::parse(
+                    backend,
+                    bytes,
+                    &content_type,
+                    limits.max_audio_seconds,
+                    limits.max_text_bytes,
+                )?;
+                Ok::<_, Error>((input, request_budget))
+            })
+            .await
+            .map_err(|_| Error::Protocol("speech input conversion job failed".into()))??;
+            request_budget = returned_budget;
+            input
+        } else {
+            SpeechRequest::parse(
+                backend,
+                owner.bytes().clone(),
+                content_type,
+                c.speech_bridge.max_audio_seconds,
+                c.speech_bridge.max_text_bytes,
+            )?
+        };
+        let task = task_id()?;
+        // Validate every command before opening a billable task.
+        let run = command(&input.run_task(&task, model), c.max_event_bytes)?;
+        let text = (backend == Backend::Cosyvoice)
+            .then(|| command(&input.continue_task(&task), c.max_event_bytes))
+            .transpose()?;
+        let finish = command(&finish_task(&task), c.max_event_bytes)?;
+        if c.max_event_bytes < 2 {
+            return Err(Error::Limit("speech frame needs at least one PCM16 sample"));
+        }
+        life._scopes
+            .push(route.upstream_admission.acquire(self.upstream_limit)?);
+        life.ctx.client_model = model.into();
+        life.ctx.state.advance(Phase::Routing)?;
+        let pricing = c.speech_model(&route.config.path);
+        let coverage_floor = match backend {
+            Backend::Paraformer => {
+                (input.audio.len() as u64 / 2).div_ceil(u64::from(input.sample_rate))
+            }
+            Backend::Cosyvoice => 1,
+        };
+        if let Some((_, policy)) = pricing {
+            let requested = match backend {
+                Backend::Paraformer => {
+                    (input.audio.len() as u64 / 2).div_ceil(u64::from(input.sample_rate))
+                }
+                Backend::Cosyvoice => input.text.len() as u64, // conservative admission bound, NEVER settlement evidence
+            };
+            if requested > policy.pricing.max_units {
+                return Err(Error::Limit("speech request exceeds funded unit bound"));
+            }
+        }
+        if let Some(access) = &mut life.access {
+            access.admit_speech(model, pricing, &task, coverage_floor)?;
+        }
+        if let Some(o) = &mut life.observation {
+            o.report.client_model = Some(model.into());
+            o.report.upstream_model = Some(model.into());
+            o.report.metering_model = Some(model.into());
+        }
+        let mut request = route.urls[0]
+            .as_str()
+            .into_client_request()
+            .map_err(|_| ws_error())?;
+        for (key, value) in &route.headers {
+            request.headers_mut().insert(key.clone(), value.clone());
+        }
+        let ws_config = WebSocketConfig::default()
+            .read_buffer_size(4096)
+            .write_buffer_size(4096)
+            .max_write_buffer_size(c.max_event_bytes.saturating_add(8192))
+            .max_message_size(Some(c.max_event_bytes))
+            .max_frame_size(Some(c.max_event_bytes));
+        let traffic = Traffic {
+            messages: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            max_messages: c.speech_bridge.max_messages,
+            max_bytes: c.speech_bridge.max_session_bytes,
+        };
+        let write_timeout = Duration::from_secs(c.body_timeout_secs);
+        let idle_timeout = Duration::from_secs(c.stream_idle_timeout_secs);
+        let start_timeout = Duration::from_secs(c.upstream_header_timeout_secs);
+        let output_limit = if backend == Backend::Cosyvoice {
+            c.max_response_bytes
+                .saturating_sub(if input.output == OutputFormat::Wav {
+                    44
+                } else {
+                    0
+                })
+                .min(
+                    (u64::from(input.sample_rate) * 2 * c.speech_bridge.max_audio_seconds)
+                        .try_into()
+                        .unwrap_or(usize::MAX),
+                )
+        } else {
+            c.max_response_bytes
+        };
+        let mut session = Session::new(backend, task, output_limit);
+        if pricing.is_some() {
+            session.require_billing_coverage(coverage_floor);
+        }
+        let finished_input = AtomicBool::new(false);
+        life.ctx.state.advance(Phase::Connecting)?;
+        let exchange = async {
+            let (mut ws, _) = timeout(
+                Duration::from_secs(c.connect_timeout_secs + c.upstream_header_timeout_secs),
+                connect_async_with_config(request, Some(ws_config), true),
+            )
+            .await
+            .map_err(|_| Error::Timeout("speech upstream handshake"))?
+            .map_err(|_| ws_error())?;
+            life.ctx.state.advance(Phase::Headers)?;
+            traffic.add(run.len())?;
+            if let Some(access) = &mut life.access {
+                access.dispatched();
+            }
+            timeout(write_timeout, ws.send(run))
+                .await
+                .map_err(|_| Error::Timeout("speech run-task write"))?
+                .map_err(|_| ws_error())?;
+            let (mut sink, mut stream) = ws.split();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let mut ready_tx = Some(ready_tx);
+            let send = async {
+                timeout(start_timeout, ready_rx)
+                    .await
+                    .map_err(|_| Error::Timeout("speech task-started"))?
+                    .map_err(|_| ws_error())?;
+                if let Some(text) = text {
+                    traffic.add(text.len())?;
+                    timeout(write_timeout, sink.send(text))
+                        .await
+                        .map_err(|_| Error::Timeout("speech text write"))?
+                        .map_err(|_| ws_error())?;
+                } else {
+                    // 100ms PCM chunks, paced by sample count; receive concurrently so
+                    // partial results/heartbeats cannot deadlock a long upload.
+                    let chunk = ((input.sample_rate as usize / 10) * 2).min(c.max_event_bytes & !1);
+                    let started = Instant::now();
+                    for (index, bytes) in input.audio.chunks(chunk).enumerate() {
+                        let samples = index as u64 * (chunk as u64 / 2);
+                        tokio::time::sleep_until(
+                            started
+                                + Duration::from_secs_f64(
+                                    samples as f64 / f64::from(input.sample_rate),
+                                ),
+                        )
+                        .await;
+                        traffic.add(bytes.len())?;
+                        timeout(
+                            write_timeout,
+                            sink.send(Message::Binary(Bytes::copy_from_slice(bytes))),
+                        )
+                        .await
+                        .map_err(|_| Error::Timeout("speech audio write"))?
+                        .map_err(|_| ws_error())?;
+                    }
+                    // Do not finish the last audio slice faster than real time.
+                    tokio::time::sleep_until(
+                        started
+                            + Duration::from_secs_f64(
+                                input.audio.len() as f64 / (f64::from(input.sample_rate) * 2.0),
+                            ),
+                    )
+                    .await;
+                }
+                traffic.add(finish.len())?;
+                finished_input.store(true, Ordering::Release);
+                timeout(write_timeout, sink.send(finish))
+                    .await
+                    .map_err(|_| Error::Timeout("speech finish-task write"))?
+                    .map_err(|_| ws_error())?;
+                Ok::<_, Error>(())
+            };
+            let receive = async {
+                let start_deadline = Instant::now() + start_timeout;
+                let mut started = false;
+                loop {
+                    let deadline = if started {
+                        Instant::now() + idle_timeout
+                    } else {
+                        start_deadline
+                    };
+                    let message = tokio::time::timeout_at(deadline, stream.next())
+                        .await
+                        .map_err(|_| Error::Timeout("speech upstream event"))?
+                        .ok_or_else(ws_error)?
+                        .map_err(|_| ws_error())?;
+                    traffic.add(message.len())?;
+                    let exposure = session
+                        .retained_bytes()
+                        .checked_add(message.len())
+                        .and_then(|n| n.checked_add(256))
+                        .and_then(|n| n.checked_mul(8))
+                        .and_then(|n| n.checked_add(frame_exposure))
+                        .ok_or(Error::Limit("speech response exposure"))?;
+                    life._body_budget.resize(exposure)?;
+                    if finished_input.load(Ordering::Acquire) {
+                        session.input_finished()?;
+                    }
+                    match message {
+                        Message::Text(text) => {
+                            let event = session.server_json(text.as_bytes())?;
+                            if pricing.is_some() {
+                                if event == Event::Finished && !session.billing_usage().complete {
+                                    return Err(Error::Protocol(
+                                        "speech task lacks final supplier usage".into(),
+                                    ));
+                                }
+                                if let Some(access) = &mut life.access {
+                                    access.speech_usage(session.billing_usage())?;
+                                }
+                            }
+                            match event {
+                                Event::Started => {
+                                    started = true;
+                                    ready_tx
+                                        .take()
+                                        .ok_or_else(ws_error)?
+                                        .send(())
+                                        .map_err(|_| ws_error())?;
+                                }
+                                Event::Finished => {
+                                    life.upstream_complete = true;
+                                    return Ok::<_, Error>(());
+                                }
+                                Event::Progress => {}
+                            }
+                        }
+                        Message::Binary(bytes) => session.binary(&bytes)?,
+                        Message::Ping(_) | Message::Pong(_) => {} // tungstenite handles control replies
+                        Message::Close(_) => {
+                            return Err(Error::Protocol(
+                                "speech upstream closed before task-finished".into(),
+                            ));
+                        }
+                        _ => return Err(ws_error()),
+                    }
+                }
+            };
+            let result = tokio::try_join!(send, receive);
+            // Best effort, bounded close on both success and protocol failure. Dropping
+            // the enclosing future also drops the socket; no hidden drain/retry task.
+            let _ = timeout(Duration::from_millis(100), sink.close()).await;
+            result?;
+            Ok::<_, Error>(session)
+        };
+        let session = tokio::select! {
+            biased;
+            _ = self.resources.tasks.stop.cancelled() => return Err(Error::Busy),
+            result = timeout(Duration::from_secs(c.max_stream_secs), exchange) => result.map_err(|_| Error::Timeout("speech task duration"))??,
+        };
+        let (content_type, bytes) = if session.retained_bytes() >= c.json_offload_threshold_bytes {
+            let job = self
+                .resources
+                .json_jobs
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::Busy)?;
+            let activity = self
+                .resources
+                .tasks
+                .enter(crate::integrations::tasks::Kind::Json);
+            let budget = std::mem::replace(&mut life._body_budget, self.resources.bodies.lease());
+            let output = input.output;
+            let rate = input.sample_rate;
+            let (result, budget) = tokio::task::spawn_blocking(move || {
+                let _job = job;
+                let _activity = activity;
+                (session.response(output, rate), budget)
+            })
+            .await
+            .map_err(|_| Error::Protocol("speech response encoding job failed".into()))?;
+            life._body_budget = budget;
+            result?
+        } else {
+            session.response(input.output, input.sample_rate)?
+        };
+        if bytes.len() > c.max_response_bytes {
+            return Err(Error::UpstreamLimit("speech HTTP response"));
+        }
+        drop(input);
+        drop(owner);
+        drop(request_budget);
+        life.upstream_complete = true;
+        life.ctx.state.advance(Phase::Streaming)?;
+        if let Some(o) = &mut life.observation {
+            o.report.status = 200;
+            o.chunk(bytes.len(), false);
+        }
+        life._body_budget.resize(bytes.len())?;
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, bytes.len())
+            .header(header::CACHE_CONTROL, "private, no-store")
+            .header("x-request-id", id.to_string())
+            .body(json_body(
+                Bytes::from(bytes),
+                None,
+                slot.take().expect("speech response lifecycle"),
+            ))
+            .expect("speech response"))
+    }
+}

@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy)]
 enum Block {
     Text,
+    Thinking { signed: bool },
+    Redacted,
     Tool(usize),
 }
 pub struct Decoder {
@@ -154,6 +156,27 @@ impl Decoder {
                 }
                 let b = v.at("content_block");
                 match b.at("type").as_str() {
+                    Some("thinking") => {
+                        self.blocks.insert(i, Block::Thinking { signed: false });
+                        let text = string(b, "thinking")?;
+                        self.content_seen |= !text.is_empty();
+                        out.push(Delta::Reasoning(text));
+                        if let Some(signature) = b.get("signature") {
+                            let signature = signature
+                                .as_str()
+                                .ok_or_else(|| protocol("signature must be string"))?;
+                            if !signature.is_empty() {
+                                self.blocks.insert(i, Block::Thinking { signed: true });
+                                self.content_seen = true;
+                                out.push(Delta::ReasoningSignature(signature.into()));
+                            }
+                        }
+                    }
+                    Some("redacted_thinking") => {
+                        self.blocks.insert(i, Block::Redacted);
+                        self.content_seen = true;
+                        out.push(Delta::RedactedThinking(string(b, "data")?));
+                    }
                     Some("text") => {
                         self.blocks.insert(i, Block::Text);
                         if let Some(t) = b.at("text").as_str().filter(|s| !s.is_empty()) {
@@ -185,6 +208,16 @@ impl Decoder {
                     as usize;
                 let d = v.at("delta");
                 match (self.blocks.get(&i), d.at("type").as_str()) {
+                    (Some(Block::Thinking { signed: false }), Some("thinking_delta")) => {
+                        let text = string(d, "thinking")?;
+                        self.content_seen |= !text.is_empty();
+                        out.push(Delta::Reasoning(text));
+                    }
+                    (Some(Block::Thinking { .. }), Some("signature_delta")) => {
+                        self.blocks.insert(i, Block::Thinking { signed: true });
+                        self.content_seen = true;
+                        out.push(Delta::ReasoningSignature(string(d, "signature")?));
+                    }
                     (Some(Block::Text), Some("text_delta")) => out.text(
                         d.at("text")
                             .as_str()
@@ -205,8 +238,10 @@ impl Decoder {
                     .as_u64()
                     .ok_or_else(|| protocol("missing block index"))?
                     as usize;
-                if self.blocks.remove(&i).is_none() {
-                    return Err(protocol("stop for unopened block"));
+                match self.blocks.remove(&i) {
+                    Some(Block::Thinking { .. }) => out.push(Delta::ReasoningEnd),
+                    Some(_) => {}
+                    None => return Err(protocol("stop for unopened block")),
                 }
             }
             "message_delta" => {
@@ -356,6 +391,7 @@ pub struct Encoder {
     ended: bool,
     reason: Option<StopReason>,
     text_block: Option<usize>,
+    thinking_block: Option<(usize, bool)>,
     tool_blocks: BTreeMap<usize, usize>,
     next_block: usize,
     tools: BTreeMap<usize, ToolState>,
@@ -372,6 +408,7 @@ impl Encoder {
             ended: false,
             reason: None,
             text_block: None,
+            thinking_block: None,
             tool_blocks: BTreeMap::new(),
             next_block: 0,
             tools: BTreeMap::new(),
@@ -385,6 +422,12 @@ impl Encoder {
         Event::json(Some(kind), &v)
     }
 
+    fn close_thinking(&mut self, out: &mut Vec<Event>) -> Result<()> {
+        if let Some((i, _)) = self.thinking_block.take() {
+            out.push(Self::anthropic("content_block_stop", json!({"index":i}))?);
+        }
+        Ok(())
+    }
     fn close_text(&mut self, out: &mut Vec<Event>) -> Result<()> {
         if let Some(i) = self.text_block.take() {
             out.push(Self::anthropic("content_block_stop", json!({"index":i}))?);
@@ -412,6 +455,7 @@ impl StreamEncoder for Encoder {
                 "interleaved text/tool output cannot be represented as Messages",
             ));
         }
+        self.close_thinking(out)?;
         let i = if let Some(i) = self.text_block {
             i
         } else {
@@ -518,6 +562,71 @@ impl StreamEncoder for Encoder {
                 });
             }
             Delta::Text(t) => return self.encode_text(&t),
+            Delta::Reasoning(t) => {
+                if !self.started || self.reason.is_some() || !self.tool_blocks.is_empty() {
+                    return Err(protocol("thinking outside active sequential block"));
+                }
+                self.close_text(&mut out)?;
+                let i = if let Some((i, signed)) = self.thinking_block {
+                    if signed {
+                        return Err(protocol("thinking text after signature"));
+                    }
+                    i
+                } else {
+                    let i = self.next_block;
+                    self.next_block += 1;
+                    self.thinking_block = Some((i, false));
+                    out.push(Self::anthropic(
+                        "content_block_start",
+                        json!({"index":i,"content_block":{"type":"thinking","thinking":""}}),
+                    )?);
+                    i
+                };
+                out.push(Self::anthropic(
+                    "content_block_delta",
+                    json!({"index":i,"delta":{"type":"thinking_delta","thinking":t}}),
+                )?);
+            }
+            Delta::ReasoningSignature(signature) => {
+                if !self.started || self.reason.is_some() {
+                    return Err(protocol("signature outside active stream"));
+                }
+                let (i, _) = self
+                    .thinking_block
+                    .ok_or_else(|| protocol("signature without thinking block"))?;
+                self.thinking_block = Some((i, true));
+                out.push(Self::anthropic(
+                    "content_block_delta",
+                    json!({"index":i,"delta":{"type":"signature_delta","signature":signature}}),
+                )?);
+            }
+            Delta::ReasoningEnd => {
+                if !self.started || self.reason.is_some() {
+                    return Err(protocol("thinking end outside active stream"));
+                }
+                self.close_thinking(&mut out)?;
+            }
+            Delta::RedactedThinking(data) => {
+                if !self.started || self.reason.is_some() || !self.tool_blocks.is_empty() {
+                    return Err(protocol(
+                        "redacted thinking outside active sequential block",
+                    ));
+                }
+                self.close_thinking(&mut out)?;
+                self.close_text(&mut out)?;
+                let i = self.next_block;
+                self.next_block += 1;
+                out.push(Self::anthropic(
+                    "content_block_start",
+                    json!({"index":i,"content_block":{"type":"redacted_thinking","data":data}}),
+                )?);
+                out.push(Self::anthropic("content_block_stop", json!({"index":i}))?);
+            }
+            Delta::ReasoningDetails(_) => {
+                return Err(Error::Unsupported(
+                    "structured Chat reasoning requires native Chat".into(),
+                ));
+            }
             Delta::Refusal(_) => {
                 return Err(Error::Unsupported(
                     "target protocol has no lossless refusal delta".into(),
@@ -532,6 +641,7 @@ impl StreamEncoder for Encoder {
                     return Err(protocol("invalid ToolStart"));
                 }
                 self.retain(id.len() + name.len())?;
+                self.close_thinking(&mut out)?;
                 self.close_text(&mut out)?;
                 // Messages blocks must be sequential. Stream the first tool,
                 // buffer subsequent interleaved tools under the state budget.
@@ -564,6 +674,7 @@ impl StreamEncoder for Encoder {
             }
             Delta::End => {
                 let reason = self.reason.ok_or_else(|| protocol("End without Finish"))?;
+                self.close_thinking(&mut out)?;
                 self.close_text(&mut out)?;
                 for b in self.tool_blocks.values() {
                     out.push(Self::anthropic("content_block_stop", json!({"index":b}))?);

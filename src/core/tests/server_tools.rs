@@ -144,7 +144,7 @@ async fn model(protocol: &str, o: ModelOptions) -> Model {
     let server=mock(move|req|{let(p,s,count,o)=(protocol.clone(),s.clone(),count.clone(),o.clone());async move{
   if let Some(path)=&o.durable_journal { let id=req.headers()["x-client-request-id"].to_str().unwrap(); let wal=std::fs::read_to_string(path).unwrap(); assert!(wal.lines().any(|line|line.contains("\"Intent\"") && line.contains(id)), "intent must be durable before sending each model round"); }
   let v:Value=serde_json::from_slice(&req.into_body().collect().await.unwrap().to_bytes()).unwrap();assert!(v.get("_restai").is_none());assert_ne!(v["stream"],true);let round=count.fetch_add(1,Ordering::SeqCst);s.lock().unwrap().push(v.clone());
-  if o.refuse{return Response::builder().status(429).header("retry-after","2").header("content-type","application/json").body(Full::new(Bytes::from_static(b"{}"))).unwrap();}
+  if o.refuse{return Response::builder().status(429).header("retry-after","2").header("content-type","application/json").body(Full::new(Bytes::from_static(br#"{"error":{"message":"Provider model rate limit exceeded"}}"#))).unwrap();}
   let name=match p.as_str(){"openai"=>v["tools"][0]["function"]["name"].as_str(),"anthropic"|"openai-responses"=>v["tools"][0]["name"].as_str(),"gemini"=>v["tools"][0]["functionDeclarations"][0]["name"].as_str(),_=>None}.unwrap_or("unexpected").to_string();
   let tool=round==0||o.looping;let n=if o.parallel{2}else{1};let args=if o.invalid_args{json!({"q":42})}else{json!({"q":"hello"})};let(input,output)=if round==0{(5,2)}else{(9,3)};
   match p.as_str(){
@@ -207,8 +207,10 @@ fn gwconfig(url: &str, client: &str, upstream: &str) -> GatewayConfig {
                 Some("provider-model".into())
             },
             api_key_env: None,
+            byok: false,
             stream: None,
             filters: vec![],
+            portal_models: false,
         }],
         ..Default::default()
     }
@@ -579,7 +581,13 @@ async fn server_tools_preserves_upstream_rejection_status() {
         settings(&m.server.url),
     )
     .await;
-    assert_eq!(request(&g, input("openai", false)).await.0, 429);
+    let (status, body) = request(&g, input("openai", false)).await;
+    assert_eq!(status, 429);
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body["error"]["message"],
+        "Provider model rate limit exceeded"
+    );
     assert_eq!(m.calls.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
@@ -608,6 +616,7 @@ async fn server_tools_requires_explicit_http_private_and_read_only_grants() {
 fn auth_policy(path: Option<std::path::PathBuf>) -> restai_embed::access::AccessConfig {
     use restai_embed::access::*;
     let accounting = path.map(|journal| AccountingConfig {
+        speech_models: vec![],
         video_models: vec![],
         max_video_tasks: 100_000,
         prewarm_accounts: vec![42],
@@ -629,10 +638,15 @@ fn auth_policy(path: Option<std::path::PathBuf>) -> restai_embed::access::Access
             max_output_tokens: 32,
             pricing: restai::kernel::Pricing {
                 currency: "USD".into(),
-                input_per_million: "1".into(),
-                output_per_million: "4".into(),
+                input_per_million: Some("1".into()),
+                output_per_million: Some("4".into()),
                 cached_input_per_million: None,
                 cache_creation_per_million: None,
+                cache_writes: None,
+                context_tiers: None,
+                media_tiers: None,
+                max_units: None,
+                minimum_units: None,
             },
         }],
         max_pending: 8,
@@ -1173,6 +1187,8 @@ fn routed_config(a: &str, b: &str, limited: bool) -> GatewayConfig {
     let mut c = gwconfig(a, "openai", "openai");
     c.max_inflight = 1;
     c.routing = RoutingConfig {
+        binding: None,
+        policies: Vec::new(),
         deployments: vec![("a", a), ("b", b)]
             .into_iter()
             .map(|(id, url)| DeploymentConfig {
@@ -1182,6 +1198,7 @@ fn routed_config(a: &str, b: &str, limited: bool) -> GatewayConfig {
                 model: Some("provider-model".into()),
                 metering_model: None,
                 api_key_env: None,
+                byok: false,
                 weight: 1,
                 max_inflight: 1,
                 failure_threshold: 3,
@@ -1424,17 +1441,23 @@ async fn byok_server_tools_reuses_request_key_for_model_rounds_but_not_mcp_and_r
     let mut c = gwconfig(&provider.url, "openai", "openai");
     c.observability.enabled = true;
     c.observability.usage = true;
+    c.routes[0].byok = true;
     c.byok = Some(Arc::new(restai_embed::ByokConfig {
-        routes: vec![c.routes[0].path.clone()],
         prices: vec![restai_embed::ByokPrice {
             protocol: "openai".into(),
+            origin: None,
             model: "provider-model".into(),
             pricing: restai::billing::Pricing {
                 currency: "USD".into(),
-                input_per_million: "1".into(),
-                output_per_million: "2".into(),
+                input_per_million: Some("1".into()),
+                output_per_million: Some("2".into()),
                 cached_input_per_million: None,
                 cache_creation_per_million: None,
+                cache_writes: None,
+                context_tiers: None,
+                media_tiers: None,
+                max_units: None,
+                minimum_units: None,
             },
         }],
         ..Default::default()

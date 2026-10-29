@@ -141,69 +141,82 @@ impl Decoder {
                 let mut value = step.to_owned();
                 let mut arguments = String::new();
                 let mut text = String::new();
-                let tool_index =
-                    match step.at("type").as_str() {
-                        Some("model_output") => {
-                            super::super::request_support::allowed(step, &["type", "content"])?;
-                            if step.get("content").is_none() {
-                                value["content"] = json!([]);
-                            }
-                            let wrapped = json!([value]);
-                            for c in super::response::content(Ref::Compat(&wrapped))? {
-                                if let Content::Text(t) = c {
-                                    text.push_str(&t);
-                                    out.push(Delta::Text(t));
-                                }
-                            }
-                            value = json!({"type":"model_output"});
-                            None
+                let tool_index = match step.at("type").as_str() {
+                    Some("thought") => {
+                        let Content::Reasoning { text: initial, .. } =
+                            super::response::thought(step)?
+                        else {
+                            unreachable!("thought parser returns reasoning")
+                        };
+                        if !initial.is_empty() {
+                            out.push(Delta::Reasoning(initial.clone()));
                         }
-                        Some("function_call") => {
-                            super::super::request_support::allowed(
-                                step,
-                                &["type", "id", "name", "arguments"],
-                            )?;
-                            let id = string(step, "id")?;
-                            let name = string(step, "name")?;
-                            if id.is_empty()
-                                || id.len() > 512
-                                || name.is_empty()
-                                || name.len() > 256
-                                || self
-                                    .steps
-                                    .values()
-                                    .any(|s| s.tool_index.is_some() && s.value["id"] == id)
-                            {
-                                return Err(invalid("invalid/duplicate tool identity"));
+                        text = initial;
+                        value = json!({"type":"thought"});
+                        None
+                    }
+                    Some("model_output") => {
+                        super::super::request_support::allowed(step, &["type", "content"])?;
+                        if step.get("content").is_none() {
+                            value["content"] = json!([]);
+                        }
+                        let wrapped = json!([value]);
+                        for c in super::response::content(Ref::Compat(&wrapped))? {
+                            if let Content::Text(t) = c {
+                                text.push_str(&t);
+                                out.push(Delta::Text(t));
                             }
-                            if let Some(args) = step.get("arguments") {
-                                if !args.is_object() {
-                                    return Err(invalid("tool arguments must be object"));
-                                }
-                                if args.as_object().is_some_and(|o| !o.is_empty()) {
-                                    arguments = crate::json::to_string(&args.to_owned())?;
-                                }
+                        }
+                        value = json!({"type":"model_output"});
+                        None
+                    }
+                    Some("function_call") => {
+                        super::super::request_support::allowed(
+                            step,
+                            &["type", "id", "name", "arguments"],
+                        )?;
+                        let id = string(step, "id")?;
+                        let name = string(step, "name")?;
+                        if id.is_empty()
+                            || id.len() > 512
+                            || name.is_empty()
+                            || name.len() > 256
+                            || self
+                                .steps
+                                .values()
+                                .any(|s| s.tool_index.is_some() && s.value["id"] == id)
+                        {
+                            return Err(invalid("invalid/duplicate tool identity"));
+                        }
+                        if let Some(args) = step.get("arguments") {
+                            if !args.is_object() {
+                                return Err(invalid("tool arguments must be object"));
                             }
-                            let tool = self.tools;
-                            self.tools += 1;
-                            out.push(Delta::ToolStart {
+                            if args.as_object().is_some_and(|o| !o.is_empty()) {
+                                arguments = crate::json::to_string(&args.to_owned())?;
+                            }
+                        }
+                        let tool = self.tools;
+                        self.tools += 1;
+                        out.push(Delta::ToolStart {
+                            index: tool,
+                            id: id.into(),
+                            name: name.into(),
+                        });
+                        if !arguments.is_empty() {
+                            out.push(Delta::ToolArguments {
                                 index: tool,
-                                id: id.into(),
-                                name: name.into(),
+                                json: arguments.clone(),
                             });
-                            if !arguments.is_empty() {
-                                out.push(Delta::ToolArguments {
-                                    index: tool,
-                                    json: arguments.clone(),
-                                });
-                            }
-                            Some(tool)
                         }
-                        _ => return Err(Error::Unsupported(
-                            "Interactions thought/hosted/media step requires native passthrough"
-                                .into(),
-                        )),
-                    };
+                        Some(tool)
+                    }
+                    _ => {
+                        return Err(Error::Unsupported(
+                            "Interactions hosted/media step requires native passthrough".into(),
+                        ));
+                    }
+                };
                 self.retain(crate::json::to_vec(&value)?.len() + arguments.len() + text.len())?;
                 self.content |= !out.is_empty();
                 self.steps.insert(
@@ -234,6 +247,7 @@ impl Decoder {
                     .at("text")
                     .as_str()
                     .or_else(|| delta.at("arguments").as_str())
+                    .or_else(|| delta.at("content").at("text").as_str())
                     .map_or(0, str::len);
                 self.retain(bytes)?;
                 let step = self
@@ -242,12 +256,19 @@ impl Decoder {
                     .filter(|s| !s.done)
                     .ok_or_else(|| invalid("delta outside open step"))?;
                 match (step.tool_index, delta.at("type").as_str()) {
-                    (None, Some("text")) => {
+                    (None, Some("text")) if step.value["type"] == "model_output" => {
                         super::super::request_support::allowed(delta, &["type", "text"])?;
                         let t = string(delta, "text")?;
                         step.text.push_str(t);
                         self.content |= !t.is_empty();
                         Ok(vec![Delta::Text(t.into())])
+                    }
+                    (None, Some("thought_summary")) if step.value["type"] == "thought" => {
+                        super::super::request_support::allowed(delta, &["type", "content"])?;
+                        let t = super::response::summary_text(delta.at("content"))?;
+                        step.text.push_str(t);
+                        self.content |= !t.is_empty();
+                        Ok(vec![Delta::Reasoning(t.into())])
                     }
                     (Some(tool), Some("arguments_delta")) => {
                         super::super::request_support::allowed(delta, &["type", "arguments"])?;
@@ -294,6 +315,8 @@ impl Decoder {
                         return Err(invalid("tool arguments must finish as object"));
                     }
                     step.value["arguments"] = args;
+                } else if step.value["type"] == "thought" {
+                    out.push(Delta::ReasoningEnd);
                 }
                 step.done = true;
                 Ok(out)
@@ -345,8 +368,11 @@ impl Decoder {
                     self.tools > 0,
                 )?;
                 if let Some(terminal_steps) = resource.get("steps") {
-                    let tracked =
-                        Value::Array(self.steps.values().map(|s| { if s.tool_index.is_some() { s.value.clone() } else { json!({"type":"model_output","content":[{"type":"text","text":s.text}]}) } }).collect());
+                    let tracked = Value::Array(self.steps.values().map(|s| {
+                        if s.tool_index.is_some() { s.value.clone() }
+                        else if s.value["type"] == "thought" { json!({"type":"thought","summary":[{"type":"text","text":s.text}]}) }
+                        else { json!({"type":"model_output","content":[{"type":"text","text":s.text}]}) }
+                    }).collect());
                     if super::response::content(terminal_steps)?
                         != super::response::content(Ref::Compat(&tracked))?
                     {
@@ -410,6 +436,7 @@ pub(super) struct Encoder {
     steps: Vec<OutputStep>,
     tool_ids: BTreeSet<String>,
     text: Option<usize>,
+    thought: Option<usize>,
     usage: Option<Usage>,
     reason: Option<StopReason>,
     ended: bool,
@@ -424,6 +451,7 @@ impl Encoder {
             steps: Vec::new(),
             tool_ids: BTreeSet::new(),
             text: None,
+            thought: None,
             usage: None,
             reason: None,
             ended: false,
@@ -454,6 +482,13 @@ impl Encoder {
         }
         Ok(())
     }
+    fn close_thought(&mut self, out: &mut Vec<Event>) -> Result<()> {
+        if let Some(i) = self.thought.take() {
+            self.steps[i].done = true;
+            out.push(self.emit(json!({"event_type":"step.stop","index":i}))?);
+        }
+        Ok(())
+    }
 }
 impl StreamEncoder for Encoder {
     fn encode(&mut self, delta: Delta) -> Result<Vec<Event>> {
@@ -471,6 +506,28 @@ impl StreamEncoder for Encoder {
         }
         let mut out = Vec::new();
         match delta {
+            Delta::ReasoningSignature(_)
+            | Delta::RedactedThinking(_)
+            | Delta::ReasoningDetails(_) => {
+                return Err(Error::Unsupported(
+                    "signed/redacted/provider reasoning stream needs native provider events".into(),
+                ));
+            }
+            Delta::Reasoning(text) => {
+                let i = if let Some(i) = self.thought {
+                    i
+                } else {
+                    self.close_text(&mut out)?;
+                    let i = self.add_step(None)?;
+                    self.thought = Some(i);
+                    out.push(self.emit(
+                        json!({"event_type":"step.start","index":i,"step":{"type":"thought"}}),
+                    )?);
+                    i
+                };
+                out.push(self.emit(json!({"event_type":"step.delta","index":i,"delta":{"type":"thought_summary","content":{"type":"text","text":text}}}))?);
+            }
+            Delta::ReasoningEnd => self.close_thought(&mut out)?,
             Delta::Start { id, usage, .. } => {
                 if self.id.is_some() || id.is_empty() || id.len() > 512 {
                     return Err(invalid("invalid/duplicate output start"));
@@ -480,6 +537,7 @@ impl StreamEncoder for Encoder {
                 out.push(self.emit(json!({"event_type":"interaction.created","interaction":{"id":self.id,"model":self.model,"status":"in_progress"}}))?);
             }
             Delta::Text(t) => {
+                self.close_thought(&mut out)?;
                 let i = if let Some(i) = self.text {
                     i
                 } else {
@@ -513,6 +571,7 @@ impl StreamEncoder for Encoder {
                 if self.retained > self.max {
                     return Err(Error::Limit("Interactions output state"));
                 }
+                self.close_thought(&mut out)?;
                 self.close_text(&mut out)?;
                 let i = self.add_step(Some(index))?;
                 out.push(self.emit(json!({"event_type":"step.start","index":i,"step":{"type":"function_call","id":id,"name":name,"arguments":{}}}))?);
@@ -544,6 +603,7 @@ impl StreamEncoder for Encoder {
                         "stop reason has no exact Interactions mapping".into(),
                     ));
                 }
+                self.close_thought(&mut out)?;
                 self.close_text(&mut out)?;
                 for i in 0..self.steps.len() {
                     if self.steps[i].done {

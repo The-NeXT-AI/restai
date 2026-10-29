@@ -63,6 +63,37 @@ pub(super) fn decode(v: Ref<'_>) -> Result<Completion> {
                     c.content.push(media::decode_openai(p)?);
                 }
             }
+            Some("reasoning") => {
+                // Visible reasoning summaries are plain text one part at a
+                // time; encrypted provider state stays native-only.
+                for key in item
+                    .as_object()
+                    .ok_or_else(|| Error::Protocol("reasoning item must be object".into()))?
+                    .keys()
+                {
+                    if !matches!(key, "type" | "id" | "summary") {
+                        return Err(Error::Unsupported(
+                            "Responses reasoning item requires native passthrough".into(),
+                        ));
+                    }
+                }
+                for p in item
+                    .at("summary")
+                    .as_array()
+                    .ok_or_else(|| Error::Protocol("reasoning summary must be array".into()))?
+                {
+                    if p.at("type") != "summary_text" || !p.at("text").is_string() {
+                        return Err(Error::Unsupported(
+                            "Responses reasoning summary part requires native passthrough"
+                                .into(),
+                        ));
+                    }
+                    c.content.push(Content::Reasoning {
+                        text: p.at("text").as_str().unwrap_or_default().into(),
+                        signature: None,
+                    });
+                }
+            }
             Some("function_call") => {
                 c.content.push(Content::ToolCall {
                     id: item
@@ -121,6 +152,21 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
             } => {
                 flush(&mut output, &mut parts);
                 output.push(json!({"id":format!("fc_{id}"),"type":"function_call","status":"completed","call_id":id,"name":name,"arguments":crate::json::to_string(arguments)?}));
+            }
+            // Unsigned visible reasoning (chat-upstream reasoning_content)
+            // surfaces as a native reasoning item with one summary_text part;
+            // usage keeps billing the reasoning tokens. Signed/redacted/
+            // structured reasoning holds opaque provider state and stays
+            // native-only.
+            Content::Reasoning {
+                text,
+                signature: None,
+            } => {
+                flush(&mut output, &mut parts);
+                let index = output.len();
+                output.push(
+                    json!({"id":format!("rs_{}_{index}",c.id),"type":"reasoning","summary":[{"type":"summary_text","text":text}]}),
+                );
             }
             _ => {
                 return Err(Error::Unsupported(

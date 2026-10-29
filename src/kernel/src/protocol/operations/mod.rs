@@ -2,6 +2,9 @@
 //! Fixed configured destinations only; provider-owned jobs are never replayed.
 mod convert;
 pub mod multipart;
+pub mod speech_ws;
+#[cfg(feature = "protocol-typesafe")]
+pub mod typesafe;
 use super::{Completion, GenerateRequest, ProtocolAdapter, StreamDecoder, StreamEncoder};
 use crate::{Error, Result};
 pub use convert::{convert_json_request, convert_json_response, speech_bytes};
@@ -31,6 +34,7 @@ pub enum Operation {
     InteractionCancel,
     Embeddings,
     Rerank,
+    SystemOne,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -41,6 +45,8 @@ pub enum Format {
     Imagen,
     Veo,
     Cohere,
+    Typesafe,
+    Dashscope,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Spec {
@@ -49,6 +55,18 @@ pub struct Spec {
     pub format: Format,
 }
 impl Spec {
+    /// HTTP operation implemented by an explicit, task-oriented WS backend.
+    pub fn speech_websocket(self) -> Option<speech_ws::Backend> {
+        match (self.name, self.operation, self.format) {
+            ("dashscope-asr-ws", Operation::Transcription, Format::Dashscope) => {
+                Some(speech_ws::Backend::Paraformer)
+            }
+            ("dashscope-tts-ws", Operation::Speech, Format::Dashscope) => {
+                Some(speech_ws::Backend::Cosyvoice)
+            }
+            _ => None,
+        }
+    }
     pub const fn method(self) -> &'static str {
         match self.operation {
             Operation::VideoGet
@@ -90,8 +108,10 @@ impl Spec {
         }
     }
     pub const fn model_in_body(self) -> bool {
-        matches!(self.format, Format::Openai | Format::Cohere)
-            && !self.resource()
+        matches!(
+            self.format,
+            Format::Openai | Format::Cohere | Format::Typesafe
+        ) && !self.resource()
             && !matches!(self.operation, Operation::VideoList)
     }
     pub const fn upload(self) -> bool {
@@ -102,6 +122,7 @@ impl Spec {
                 | Operation::Translation
                 | Operation::VideoCreate
                 | Operation::VideoRemix
+                | Operation::SystemOne
         )
     }
     pub const fn resource(self) -> bool {
@@ -119,6 +140,16 @@ impl Spec {
                 | Operation::InteractionDelete
                 | Operation::InteractionCancel
         )
+    }
+    /// A host transport bridge, deliberately separate from JSON conversion.
+    pub fn can_bridge_speech(self, target: Self) -> bool {
+        matches!(
+            (self.name, target.name),
+            ("openai-transcriptions", "dashscope-asr-ws") | ("openai-speech", "dashscope-tts-ws")
+        ) && self.operation == target.operation
+            && self.format == Format::Openai
+            && target.format == Format::Dashscope
+            && target.speech_websocket().is_some()
     }
     pub fn can_convert(self, target: Self) -> bool {
         self.operation == target.operation
@@ -144,6 +175,13 @@ impl Spec {
 }
 pub fn specs() -> Vec<Spec> {
     let mut out = Vec::new();
+    if cfg!(feature = "protocol-typesafe") {
+        out.push(Spec {
+            name: "typesafe-systemone",
+            operation: Operation::SystemOne,
+            format: Format::Typesafe,
+        });
+    }
     if cfg!(feature = "protocol-openai") {
         for (name, operation) in [
             ("openai-images", Operation::ImageGenerate),
@@ -167,6 +205,16 @@ pub fn specs() -> Vec<Spec> {
                 name,
                 operation,
                 format: Format::Openai,
+            });
+        }
+        for (name, operation) in [
+            ("dashscope-asr-ws", Operation::Transcription),
+            ("dashscope-tts-ws", Operation::Speech),
+        ] {
+            out.push(Spec {
+                name,
+                operation,
+                format: Format::Dashscope,
             });
         }
         out.push(Spec {
@@ -248,6 +296,25 @@ impl ProtocolAdapter for Adapter {
     }
     fn operation(&self) -> Option<Spec> {
         Some(self.0)
+    }
+    fn validate_client_path(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn metering_capabilities(&self) -> super::MeteringCapabilities {
+        super::MeteringCapabilities {
+            // Supplier token observation is not a prepaid or bounded TPM proof.
+            bounded_text_tools: false,
+            trusted_usage: cfg!(feature = "protocol-typesafe")
+                && self.0.operation == Operation::SystemOne
+                && self.0.format == Format::Typesafe,
+        }
+    }
+    fn error_body(&self, _: http::StatusCode, message: &str) -> Value {
+        if self.0.format == Format::Typesafe {
+            serde_json::json!({"detail": message})
+        } else {
+            serde_json::json!({"error":{"type":"gateway_error","message":message}})
+        }
     }
     fn decode_request(&self, _: Value) -> Result<GenerateRequest> {
         Err(unsupported())

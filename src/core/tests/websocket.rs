@@ -40,8 +40,10 @@ async fn standalone_upgrade_pins_connection_capacity_and_obeys_shutdown() {
             upstream_url: format!("ws://{addr}/responses"),
             upstream_model: Some("fixed".into()),
             api_key_env: None,
+            byok: false,
             stream: None,
             filters: vec![],
+            portal_models: false,
         }],
         ..Default::default()
     };

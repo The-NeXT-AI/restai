@@ -1,0 +1,708 @@
+{
+  "date": "2026-10-24",
+  "scope": "Local mock and regression tests only. No paid provider calls or invoice certification. Feature configurations overlap; do not sum as unique tests.",
+  "checks": [
+    {
+      "name": "kernel",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "restai-kernel"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 20.714,
+      "test_suites": [
+        {
+          "passed": 19,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 57,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 27,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 23,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 7,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 17,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 6,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 11,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 23,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 8,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 20,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 14,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 13,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 20,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 10,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 8,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "log": "target/speech-billing-validation/kernel.log"
+    },
+    {
+      "name": "runtime",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features",
+        "--features",
+        "protocols",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 21.707,
+      "test_suites": [
+        {
+          "passed": 189,
+          "failed": 0,
+          "ignored": 6
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "log": "target/speech-billing-validation/runtime.log"
+    },
+    {
+      "name": "embed-except-known-failure",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "restai-embed",
+        "--no-default-features",
+        "--features",
+        "protocols",
+        "--",
+        "--skip",
+        "provider_http_failures_are_sanitized_and_never_retried"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 72.622,
+      "test_suites": [
+        {
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 27,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 12,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 8,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 10,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 18,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 25,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 10,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 6,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 17,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 5,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 10,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 12,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 18,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 17,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "log": "target/speech-billing-validation/embed-except-known-failure.log"
+    },
+    {
+      "name": "cli",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "restai",
+        "--no-default-features",
+        "--features",
+        "protocols"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 40.18,
+      "test_suites": [
+        {
+          "passed": 17,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 3,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 3,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 46,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 10,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 11,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 30,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 3,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "log": "target/speech-billing-validation/cli.log"
+    },
+    {
+      "name": "javascript-websocket-speech",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features",
+        "--features",
+        "protocols,javascript",
+        "gateway::engine::",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 35.468,
+      "test_suites": [
+        {
+          "passed": 93,
+          "failed": 0,
+          "ignored": 1
+        },
+        {
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "log": "target/speech-billing-validation/javascript-websocket-speech.log"
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "-p",
+        "restai-kernel",
+        "-p",
+        "restai-gateway-runtime",
+        "-p",
+        "restai-embed",
+        "-p",
+        "restai",
+        "--no-default-features",
+        "--features",
+        "protocols",
+        "--tests",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 13.229,
+      "test_suites": [],
+      "log": "target/speech-billing-validation/clippy.log"
+    },
+    {
+      "name": "runtime-zero-default",
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 5.775,
+      "test_suites": [],
+      "log": "target/speech-billing-validation/runtime-zero-default.log"
+    },
+    {
+      "name": "runtime-openai-only",
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features",
+        "--features",
+        "protocol-openai"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 5.469,
+      "test_suites": [],
+      "log": "target/speech-billing-validation/runtime-openai-only.log"
+    },
+    {
+      "name": "kernel-wasm",
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "-p",
+        "restai-kernel",
+        "--target",
+        "wasm32-unknown-unknown"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 2.631,
+      "test_suites": [],
+      "log": "target/speech-billing-validation/kernel-wasm.log"
+    },
+    {
+      "name": "config-offline",
+      "command": [
+        "cargo",
+        "run",
+        "--locked",
+        "-p",
+        "restai",
+        "--no-default-features",
+        "--features",
+        "protocols",
+        "--",
+        "--check",
+        "--config",
+        "src/core/examples/speech-bridge-billing.toml"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.906,
+      "test_suites": [],
+      "log": "target/speech-billing-validation/config-offline.log"
+    },
+    {
+      "name": "shared-boundaries",
+      "command": [
+        "python3",
+        "-B",
+        "scripts/check_shared_boundaries.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.173,
+      "test_suites": [],
+      "log": "target/speech-billing-validation/shared-boundaries.log"
+    },
+    {
+      "name": "source-layout",
+      "command": [
+        "python3",
+        "-B",
+        "scripts/test_shared_layout.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.177,
+      "test_suites": [],
+      "log": "target/speech-billing-validation/source-layout.log"
+    },
+    {
+      "name": "diff-whitespace",
+      "command": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.044,
+      "test_suites": [],
+      "log": "target/speech-billing-validation/diff-whitespace.log"
+    },
+    {
+      "name": "runtime-final",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features",
+        "--features",
+        "protocols",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 21.716,
+      "test_suites": [
+        {
+          "passed": 190,
+          "failed": 0,
+          "ignored": 6
+        },
+        {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "log": "target/speech-billing-validation/runtime-final.log"
+    },
+    {
+      "name": "javascript-speech-final",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "restai-gateway-runtime",
+        "--no-default-features",
+        "--features",
+        "protocols,javascript",
+        "speech_bridge",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 22.118,
+      "test_suites": [
+        {
+          "passed": 39,
+          "failed": 0,
+          "ignored": 1
+        },
+        {
+          "passed": 0,
+          "failed": 0,
+          "ignored": 0
+        }
+      ],
+      "log": "target/speech-billing-validation/javascript-speech-final.log"
+    },
+    {
+      "name": "clippy-final",
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "-p",
+        "restai-kernel",
+        "-p",
+        "restai-gateway-runtime",
+        "-p",
+        "restai-embed",
+        "-p",
+        "restai",
+        "--no-default-features",
+        "--features",
+        "protocols",
+        "--tests",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 4.408,
+      "test_suites": [],
+      "log": "target/speech-billing-validation/clippy-final.log"
+    },
+    {
+      "name": "rustfmt-scoped",
+      "command": [
+        "rustfmt",
+        "--check",
+        "--edition",
+        "2024",
+        "--config",
+        "skip_children=true",
+        "src/kernel/src/billing/speech.rs",
+        "src/kernel/src/billing/mod.rs",
+        "src/kernel/src/protocol/operations/speech_ws.rs",
+        "src/kernel/tests/speech_billing.rs",
+        "src/gateway_runtime/src/config/mod.rs",
+        "src/gateway_runtime/src/config/speech_bridge.rs",
+        "src/gateway_runtime/src/gateway/engine/speech_bridge.rs",
+        "src/gateway_runtime/src/gateway/engine/speech_bridge/tests.rs",
+        "src/gateway_runtime/src/gateway/engine/speech_bridge/tests/billing_tests.rs",
+        "src/gateway_runtime/src/gateway/engine/admission.rs",
+        "src/gateway_runtime/src/governance/access/speech.rs",
+        "src/gateway_runtime/src/governance/access/accounting.rs",
+        "src/gateway_runtime/src/governance/access/accounting/video_tests.rs",
+        "src/gateway_runtime/src/governance/access/mod.rs",
+        "src/gateway_runtime/src/governance/access/config.rs",
+        "src/gateway_runtime/src/governance/access/tests.rs",
+        "src/core/tests/speech_bridge.rs",
+        "src/core/tests/server_tools.rs",
+        "src/embed/tests/access.rs",
+        "src/embed/tests/video_billing.rs",
+        "src/gateway_runtime/src/gateway/engine/websocket/tests.rs"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.192,
+      "test_suites": [],
+      "log": "target/speech-billing-validation/rustfmt-scoped.log"
+    },
+    {
+      "name": "diff-whitespace-final",
+      "command": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.039,
+      "test_suites": [],
+      "log": "target/speech-billing-validation/diff-whitespace-final.log"
+    }
+  ],
+  "known_existing_failure": {
+    "test": "provider_http_failures_are_sanitized_and_never_retried",
+    "reason": "Existing HTTP sanitization/test conflict reproduced without bridge changes; see prior bridge validation and target/speech-bridge-baseline-check.json.",
+    "skipped_in_embed": true
+  },
+  "source_sha256": {
+    "src/kernel/src/billing/speech.rs": "268c67f921b61f825d5314a5889662e2e248d558e827d779e18a6f8987f9ac5e",
+    "src/kernel/src/billing/mod.rs": "30c6cfa1a5268809266a3e0c885c7818d53f37f773eaa5e3ada50a117841571a",
+    "src/kernel/src/protocol/operations/speech_ws.rs": "67a172d6ddfd35776627c5dd83f404d887b9ca55d9f74cca376448ad47dd2d45",
+    "src/kernel/tests/speech_billing.rs": "d93d9d62ef8718a7e9adf2a13de637c8bf3777063b8f94d5715c261f94bba9ef",
+    "src/gateway_runtime/src/config/mod.rs": "462d9a7ec7a8444193e0e7e265550fe545c0aa6f8373e35eb2676acc52fc3f96",
+    "src/gateway_runtime/src/config/speech_bridge.rs": "c97e430a08681d7c78a53476b51a93e0096b62224cb446a0e843fd5fc040cdca",
+    "src/gateway_runtime/src/gateway/engine/admission.rs": "e42b681a11fca5a34db4a709828f9e691441d9b0ecd0398b81461533aee381d5",
+    "src/gateway_runtime/src/gateway/engine/speech_bridge.rs": "7177a8326f5124cedcfb1d82dc354e9dc7d7e874194e8ee7e89748ee0294b0f3",
+    "src/gateway_runtime/src/gateway/engine/speech_bridge/tests.rs": "8cb10313fe3bc36b6562e33fda440ddc3439a9b6996b92237f0ac3af6f581696",
+    "src/gateway_runtime/src/gateway/engine/speech_bridge/tests/billing_tests.rs": "5e6b195aefdc572b235f60cb96e6daf684ddf5584bacb64e0eb5a6a0c7ef91c9",
+    "src/gateway_runtime/src/governance/access/config.rs": "892adffff73e83c3af457f96badeb3ddb8528ec0ace5752dd8d4becef7265d43",
+    "src/gateway_runtime/src/governance/access/mod.rs": "b1873cda758bb35ffaa4e1905c9c050ceaab2c6f1d4346cf306ef97a0b4892f1",
+    "src/gateway_runtime/src/governance/access/accounting.rs": "491b89016957248ca0d013374977ebb92a3677e2dc590f45041b65f7f47bf659",
+    "src/gateway_runtime/src/governance/access/speech.rs": "10adf46a53807c5985aa27cffabb6ed5ca3eead7f8f84298b93a6d16b908163b",
+    "src/core/examples/speech-bridge-billing.toml": "b169b27cbd87f81b1c04f0c51780d2262445cd22f32f39221f8675edf4dbeca7",
+    "src/core/tests/speech_bridge.rs": "39fc754f5edda965c2df400a6f9b607da5aae772a2c6cb66be43fd59a00c65fc",
+    "scripts/check_shared_boundaries.py": "9c0b777a0b13c04c8d5f77f2100dbe1eb3ce4bbdc63010436bc28381d1313ab1",
+    "docs/speech-bridge-protocol-sources.json": "07790b08b0fd2ba61f209a173716f21d3d6df527e11705237d5443b3c2f99488",
+    "docs/speech-bridge.md": "02d1d8f514728f6bb2a9ad1badca569301a84f312eee3cbb446790f7ee35224c"
+  },
+  "billing_specific_tests": {
+    "kernel_passed": 13,
+    "runtime_passed": 16,
+    "subprocess_helper_ignored_in_top_level_run": true,
+    "note": "Parent crash recovery test invokes the ignored helper in a subprocess. Other existing ignored helpers are unchanged."
+  },
+  "phases": {
+    "initial": "All broad regressions after billing implementation and docs/sample; before final rounding/zero-price/refund test-only additions.",
+    "final": "runtime-final, javascript-speech-final, clippy-final, rustfmt-scoped and diff-whitespace-final cover final test-only additions. Kernel/CLI/Embed source unchanged since their successful broad runs."
+  },
+  "limitations": [
+    "Configured retail prices, not supplier list prices.",
+    "Local durable accounting only; Portal and token TPM unsupported.",
+    "Missing final supplier usage remains Unknown with a frozen hold; no automatic release or manual reconciliation API added.",
+    "ASR post-input final snapshot and duration coverage requirements are conservative local policy and may quarantine silence/early-only evidence.",
+    "No real paid provider call or production invoice certification.",
+    "Old binaries must not open a journal containing speech price books/records."
+  ]
+}

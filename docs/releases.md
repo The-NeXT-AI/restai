@@ -4,7 +4,7 @@
 
 `.github/workflows/ci.yml` 对分支 push、pull request 和手动 `workflow_dispatch` 运行检查。只有 `refs/heads/main` 的 push / 手动运行，且以下所有 job 成功后，才调用 `.github/workflows/release.yml`：
 
-- Linux/macOS/Windows 的 fmt、Clippy、全 workspace 测试、无默认 feature 测试、release 内核契约及 HTTP smoke；
+- Linux/macOS/Windows 的 `check`（fmt、Clippy、全 workspace 测试、无默认 feature 测试与 HTTP smoke）以及独立并行的 `release-contracts`（原 Release profile 下的内核契约和 modules 分配预算测试）；
 - CLI 协议 feature 矩阵与 kernel 契约矩阵；
 - baseline / SIMD 的实际 WASM ABI 与 JavaScript 测试；release job 先显式 fetch 已锁定的 workspace 依赖，再进行离线共享边界检查，不依赖 CI 缓存恰好存在；
 - 固定版本、校验 SHA256 后执行的 actionlint。
@@ -12,6 +12,13 @@
 Rust 工具链固定为 **1.95.0**，CI 与 release job 显式使用相同版本，仓库及 source SDK 的 `rust-toolchain.toml` 也同步固定。升级时应同时修改工具链文件与两个工作流，并重新验证全部矩阵；不跟随 `stable` 自动漂移，也不放宽 `-D warnings`。
 
 CI 的 Debug/test 构建不保留完整调试符号与增量编译对象，并将 Cargo 构建并行度限制为 4，降低多 feature 矩阵的磁盘／内存压力；测试断言、溢出检查、Clippy 严格级别和测试范围不变。Linux 综合检查前后记录磁盘与内存状态。正式 release workflow 的 profile 与优化配置不受这些仅用于 CI 的设置影响。
+
+### CI 提速与缓存边界
+
+- `check` 与 `release-contracts` 分别保留 Linux/macOS/Windows 三系统矩阵，彼此没有 `needs`，避免 Debug 与 Release 编译全部串行。发布调用同时依赖两者及其余全部质量门禁。原有 Release 测试命令、默认 features、thin LTO、`codegen-units=1` 和分配断言不变；这主要缩短关键路径，不承诺减少总 runner 分钟。
+- 11 组 CLI feature 与 8 组 kernel feature 覆盖和并行执行保持不变。CLI 依赖缓存按 native / JavaScript 分桶，仅 main 的 `protocols` / `javascript,protocol-openai` 两个代表组合各自写入；kernel 缓存仅由 main 的 `protocols` 写入。其他组合与 PR 只恢复对应缓存，避免多个 job 争抢同一个不可变缓存，也不为 19 组 feature 各复制一份完整 target。缓存仍由 Cargo 校验，不能当作测试结果复用。
+- CI 与 release 共用 `.github/actions/setup-wasm-bindgen`，独立缓存源码安装的 **wasm-bindgen-cli 0.2.129**。工具缓存只包含独立 install root，不包含 Cargo 凭证或项目 target；key 包含工具版本、OS、架构、runner image，不随项目 lockfile/profile 变化。使用固定 SHA 的官方 cache action，只允许 main 保存；每次实际运行 `--version`，缺失、不可执行或版本错误时按 `--locked` 重新安装并再次校验，验证失败不加入 PATH。
+- 首次拆分／切换缓存仍可能冷构建，真实提速要在同一提交的冷／热缓存和实际并发额度下评估。本轮没有用专用低优化 profile 替代正式 Release，也没有取消源码 SDK 的独立空 target 解包构建或发布附件校验。
 
 每次 main 更新分别构建、分别发布，不用会取消或替换待执行更新的全局 concurrency group。PR、非 main 分支和失败的 CI 不会创建版本或 Release。手动重跑同一 workflow run 不会生成第二个版本。
 
@@ -40,7 +47,7 @@ MAJOR.MINOR.(PATCH + github.run_number)
 
 每个平台发布三份独立的包，Unix 使用 `.tar.gz`，Windows 使用 `.zip`：
 
-1. **`restai-v<VERSION>-<TARGET>`**：Release 优化的 CLI 二进制（Windows 为 `.exe`）、默认配置、README、LICENSE。
+1. **`restai-v<VERSION>-<TARGET>`**：Release 优化的 CLI 二进制（Windows 为 `.exe`）、默认配置、README、LICENSE。CLI 仅启用默认的三协议和 JavaScript，不含 `local-tokenizers`；本地 tokenizer 需自行显式启用 feature 构建。CLI 与下述全功能 SDK 使用独立 Cargo 调用，避免 SDK 的 `--all-features` 通过共享依赖合并回 CLI。
 2. **`restai-embed-v<VERSION>-<TARGET>`**：网关 Rust Embed 的 `librestai_embed.rlib`、传递依赖 rlib/rmeta、所需的过程宏动态库、目标架构的原生链接库和编译器说明。全部 gateway/embed features 启用；它不是稳定 C ABI，不是可被任意语言直接加载的网关 `.so`。
 3. **`restai-client-embed-v<VERSION>-<TARGET>`**：客户端转换/用量引擎的 C ABI v1 动态库、静态库、C 头文件及已有语言 bindings 源码：
    - Linux：`.so` + `.a`；
@@ -103,8 +110,11 @@ python3 -B -m unittest discover -s scripts -p 'test_release.py'
 actionlint
 # 不发布，只构建和测试本机 target 的包：
 cargo build --locked --release --target aarch64-apple-darwin \
-  -p restai -p restai-embed -p restai-client-embed-ffi --all-features \
+  -p restai-embed -p restai-client-embed-ffi --all-features \
   --message-format=json-render-diagnostics > target/release-build.jsonl
+cargo build --locked --release --target aarch64-apple-darwin \
+  -p restai --bin restai \
+  --message-format=json-render-diagnostics >> target/release-build.jsonl
 python3 scripts/release.py native --version 0.1.0 --target aarch64-apple-darwin
 python3 scripts/release.py smoke-native --version 0.1.0 --target aarch64-apple-darwin
 ```

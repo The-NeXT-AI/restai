@@ -132,11 +132,15 @@ impl<T> BankEntry<T> {
 }
 #[derive(Default)]
 pub(crate) struct StateBank {
+    binding: super::binding::BindingBank,
     states: Mutex<HashMap<String, BankEntry<State>>>,
     quotas: Mutex<HashMap<String, BankEntry<QuotaState>>>,
 }
 impl StateBank {
     pub(crate) fn commit(&self, routing: &PreparedRouting) {
+        if let Some(b) = &routing.bindings {
+            self.binding.commit(b, routing.binding_epoch);
+        }
         // Publication is infallible and happens only after the complete candidate
         // (all CLI workers, or the embed generation) has been accepted.
         let mut quotas = self.quotas.lock().expect("quota states poisoned");
@@ -247,17 +251,30 @@ enum Strategy {
     LeastInflight,
     Priority,
     Custom(Arc<dyn DeploymentSelector>),
+    Fixed(usize),
+    Plugin(Arc<dyn super::RoutingStrategy>),
 }
-struct Group {
+pub(super) struct Group {
     model_label: Arc<str>,
+    /// Wildcard ("*") rule: the group serves any model without an explicit
+    /// rule, so selections keep the caller's model instead of the label.
+    wildcard: bool,
     deployments: Vec<usize>,
     strategy: Strategy,
     sequence: AtomicU64,
     total_weight: u64,
+    pub(super) scope: Option<u64>,
+    targets: HashMap<u64, usize>,
+    records: HashMap<usize, super::binding_store::Record>,
+    migrate_circuit: bool,
+    migrate_invalid: bool,
 }
 pub(crate) struct PreparedRouting {
     deployments: Vec<Deployment>,
-    groups: HashMap<usize, HashMap<String, Group>>,
+    pub(super) bindings: Option<Arc<super::binding::Bindings>>,
+    legacy_identity: Option<(u64, u64)>,
+    binding_epoch: u64,
+    pub(super) groups: HashMap<usize, HashMap<String, Group>>,
     paths: HashSet<usize>,
     token_paths: HashSet<usize>,
 }
@@ -268,6 +285,7 @@ pub(crate) struct Selection {
 }
 pub(crate) struct Lease {
     state: Arc<State>,
+    byok: bool,
     threshold: u32,
     cooldown_ms: u64,
     probe: bool,
@@ -298,12 +316,17 @@ impl Lease {
         let facts = crate::access::inspect_chain(chain, |v| {
             adapter.inspect_metered_request(v, stream, model)
         })?;
-        if !facts.model_matches || facts.output_cap > config.max_output_tokens {
+        // Caller caps are optional elsewhere; the deployment token limit is
+        // the verified bound here.
+        let cap = facts
+            .output_cap
+            .unwrap_or(config.max_output_tokens);
+        if !facts.model_matches || cap > config.max_output_tokens {
             return Err(Error::Invalid(
                 "deployment token capability exceeded".into(),
             ));
         }
-        if self.token_hold.is_none() || self.output_cap != facts.output_cap {
+        if self.token_hold.is_none() || self.output_cap != cap {
             return Err(Error::Invalid(
                 "deployment output cap changed after routing".into(),
             ));
@@ -357,7 +380,7 @@ impl Lease {
         status: http::StatusCode,
         retry_after: Option<&http::HeaderValue>,
     ) {
-        if status.as_u16() == 429 {
+        if status.as_u16() == 429 && !self.byok {
             let delay = retry_after
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| {
@@ -446,11 +469,37 @@ impl Drop for Lease {
     }
 }
 impl PreparedRouting {
+    #[cfg(all(test, feature = "protocol-openai"))]
     pub(crate) fn prepare(
         c: &Config,
         registry: &Registry,
         bank: &StateBank,
     ) -> Result<(Self, Vec<Route>)> {
+        Self::prepare_resolved(c, registry, bank, None)
+    }
+    pub(crate) fn prepare_resolved(
+        c: &Config,
+        registry: &Registry,
+        bank: &StateBank,
+        secrets: Option<&crate::config::secrets::ResolvedSecrets>,
+    ) -> Result<(Self, Vec<Route>)> {
+        let bindings = c
+            .routing
+            .binding
+            .as_ref()
+            .map(|b| bank.binding.prepare(b))
+            .transpose()?;
+        let legacy_identity = match (&bindings, secrets, c.gateway_api_key_env.as_deref()) {
+            (Some(b), Some(secrets), Some(reference)) => {
+                let fingerprint = b.store.fingerprint_secret(&secrets.get(reference)?);
+                Some((
+                    0,
+                    b.store
+                        .prepare_call(super::binding_store::Op::Identity { fingerprint })?,
+                ))
+            }
+            _ => None,
+        };
         let mut deployments = Vec::new();
         let mut expanded = Vec::new();
         let mut indices = HashMap::new();
@@ -480,6 +529,7 @@ impl PreparedRouting {
                     route.upstream_url = d.url.clone();
                     route.upstream_model = d.model.clone();
                     route.api_key_env = d.api_key_env.clone();
+                    route.byok = d.byok;
                     let i = deployments.len();
                     deployments.push(Deployment {
                         route: c.routes.len() + expanded.len(),
@@ -499,33 +549,147 @@ impl PreparedRouting {
             {
                 token_paths.insert(base);
             }
-            let strategy = match rule.strategy.as_str() {
+            let policy = c.routing.policies.iter().find(|p| p.name == rule.strategy);
+            let selector = policy.map_or(rule.strategy.as_str(), |p| p.selector.as_str());
+            let strategy = match selector {
                 "weighted" => Strategy::Weighted,
                 "least_inflight" => Strategy::LeastInflight,
                 "priority" => Strategy::Priority,
-                _ => Strategy::Custom(registry.selector(&rule.strategy)?),
+                "fixed" => {
+                    let id = policy
+                        .and_then(|p| p.options.get("deployment"))
+                        .and_then(serde_json::Value::as_str)
+                        .expect("validated fixed");
+                    Strategy::Fixed(
+                        rule.deployments
+                            .iter()
+                            .position(|d| d == id)
+                            .expect("validated member"),
+                    )
+                }
+                _ if policy.is_some() && registry.selector(selector).is_err() => Strategy::Plugin(
+                    registry
+                        .strategy(selector)?
+                        .prepare(&policy.expect("policy").options)?,
+                ),
+                _ => Strategy::Custom(registry.selector(selector)?),
+            };
+            let mut targets = HashMap::new();
+            let mut records = HashMap::new();
+            let scope = if policy.is_some_and(|p| p.binding.is_some()) {
+                let b = bindings.as_ref().expect("validated binding store");
+                // Full public names live in the database; numeric IDs are never hashes.
+                let auth = if c.access.is_some() {
+                    "access"
+                } else if c.portal.is_some() {
+                    "portal"
+                } else if c.gateway_api_key_env.is_some() {
+                    "gateway"
+                } else {
+                    "host"
+                };
+                let name = format!(
+                    "{}:{}:{}:{}",
+                    b.config.namespace.len(),
+                    b.config.namespace,
+                    auth,
+                    rule.model
+                );
+                let mut definition = ring::digest::Context::new(&ring::digest::SHA256);
+                definition.update(b"restai-model-scope-v1");
+                definition.update(rule.model.as_bytes());
+                let scope = b.store.prepare_call(super::binding_store::Op::Scope {
+                    name,
+                    definition: definition.finish().as_ref().try_into().expect("digest"),
+                })?;
+                for (position, index) in members.iter().enumerate() {
+                    let d = &deployments[*index];
+                    let deployment =
+                        ring::digest::digest(&ring::digest::SHA256, d.config.id.as_bytes())
+                            .as_ref()
+                            .try_into()
+                            .expect("digest");
+                    let mut revision = revision(&d.config);
+                    if let (Some(secrets), Some(reference)) =
+                        (secrets, d.config.api_key_env.as_deref())
+                    {
+                        let fingerprint = b.store.fingerprint_secret(&secrets.get(reference)?);
+                        let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+                        h.update(&revision);
+                        h.update(&fingerprint);
+                        revision = h.finish().as_ref().try_into().expect("digest");
+                    }
+                    let target = b.store.prepare_call(super::binding_store::Op::Target {
+                        deployment,
+                        revision,
+                    })?;
+                    targets.insert(target, position);
+                    records.insert(
+                        *index,
+                        super::binding_store::Record {
+                            handle: super::binding_cache::BindingHandle { target, version: 0 },
+                            deployment,
+                            revision,
+                        },
+                    );
+                }
+                Some(scope)
+            } else {
+                None
             };
             groups.entry(base).or_default().insert(
                 rule.model.clone(),
                 Group {
                     model_label: rule.model.as_str().into(),
+                    wildcard: rule.model == "*",
                     deployments: members,
                     strategy,
                     sequence: AtomicU64::new(0),
                     total_weight,
+                    scope,
+                    targets,
+                    records,
+                    migrate_circuit: policy
+                        .is_some_and(|p| p.migrate_on.iter().any(|r| r == "circuit_open")),
+                    migrate_invalid: policy
+                        .is_some_and(|p| p.migrate_on.iter().any(|r| r == "deployment_invalid")),
                 },
             );
             paths.insert(base);
         }
+        // Worker HashMap iteration is randomized: epoch must depend on sorted records.
+        let mut revisions: Vec<_> = groups
+            .values()
+            .flat_map(|v| v.values())
+            .flat_map(|g| g.records.values().map(|r| (r.deployment, r.revision)))
+            .collect();
+        revisions.sort();
+        let mut epoch = ring::digest::Context::new(&ring::digest::SHA256);
+        epoch.update(&serde_json::to_vec(&c.routing)?);
+        for (deployment, revision) in revisions {
+            epoch.update(&deployment);
+            epoch.update(&revision);
+        }
+        let binding_epoch =
+            u64::from_le_bytes(epoch.finish().as_ref()[..8].try_into().expect("digest"));
         Ok((
             Self {
                 deployments,
+                bindings,
+                legacy_identity,
+                binding_epoch,
                 groups,
                 paths,
                 token_paths,
             },
             expanded,
         ))
+    }
+    pub(crate) fn deployment_id(&self, route: usize) -> Option<&str> {
+        self.deployments
+            .iter()
+            .find(|d| d.route == route)
+            .map(|d| d.config.id.as_str())
     }
     pub(crate) fn metering_model(&self, route: usize) -> Option<&str> {
         self.deployments
@@ -538,6 +702,11 @@ impl PreparedRouting {
     }
     /// Read-only metadata projection: does not consume inference RPM/TPM,
     /// advance weighted selection or acquire a financial/deployment lease.
+    /// Exact model rules first; a per-path wildcard ("*") rule, if present,
+    /// serves every model without an explicit rule.
+    fn group_for<'a>(models: &'a HashMap<String, Group>, model: &str) -> Option<&'a Group> {
+        models.get(model).or_else(|| models.get("*"))
+    }
     pub(crate) fn count_candidates(
         &self,
         index: usize,
@@ -545,7 +714,7 @@ impl PreparedRouting {
     ) -> impl Iterator<Item = usize> + '_ {
         self.groups
             .get(&index)
-            .and_then(|models| models.get(model))
+            .and_then(|models| Self::group_for(models, model))
             .into_iter()
             .flat_map(|group| group.deployments.iter())
             .map(|id| self.deployments[*id].route)
@@ -557,6 +726,7 @@ impl PreparedRouting {
     pub(crate) fn select(&self, index: usize, model: &str) -> Result<Selection> {
         self.select_with(index, model, Some(8), |_| true)
     }
+    #[cfg(all(test, feature = "protocol-openai"))]
     pub(crate) fn select_with(
         &self,
         index: usize,
@@ -569,12 +739,31 @@ impl PreparedRouting {
         let group = self
             .groups
             .get(&index)
-            .and_then(|models| models.get(model))
+            .and_then(|models| Self::group_for(models, model))
             .ok_or(Error::Policy {
                 status: http::StatusCode::NOT_FOUND,
                 reason: "unknown_model",
                 retry_after: None,
             })?;
+        let order = self.rank(group, model, None, &eligible)?;
+        self.admit(
+            group,
+            model,
+            order.indices(),
+            output_cap,
+            &eligible,
+            &mut |_| Ok(Some(())),
+        )
+        .map(|v| v.0)
+    }
+    fn rank(
+        &self,
+        group: &Group,
+        model: &str,
+        identity: Option<(u64, u64)>,
+        eligible: &impl Fn(usize) -> bool,
+    ) -> Result<super::CandidateOrder> {
+        let mut order = super::CandidateOrder::default();
         let n = group.deployments.len();
         let sequence = group.sequence.fetch_add(1, Relaxed);
         let first = match &group.strategy {
@@ -603,6 +792,53 @@ impl PreparedRouting {
                     })
                     .unwrap_or(0)
             }
+            Strategy::Fixed(index) => {
+                order.push(*index)?;
+                return Ok(order);
+            }
+            Strategy::Plugin(plugin) => {
+                let positions: smallvec::SmallVec<[usize; 64]> = group
+                    .deployments
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, i)| eligible(self.deployments[**i].route))
+                    .map(|(p, _)| p)
+                    .collect();
+                let candidates: smallvec::SmallVec<[super::RoutingCandidate<'_>; 64]> = positions
+                    .iter()
+                    .map(|p| {
+                        let d = &self.deployments[group.deployments[*p]];
+                        super::RoutingCandidate {
+                            id: &d.config.id,
+                            weight: d.config.weight,
+                            inflight: d.state.inflight.load(Relaxed),
+                            max_inflight: d.config.max_inflight,
+                            protocol: &d.config.protocol,
+                        }
+                    })
+                    .collect();
+                let mut ranked = super::CandidateOrder::default();
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    plugin.rank(
+                        &super::RoutingContext {
+                            model,
+                            identity,
+                            sequence,
+                        },
+                        &candidates,
+                        &mut ranked,
+                    )
+                }))
+                .map_err(|_| binding_unavailable("routing_policy_error"))?
+                .map_err(|_| binding_unavailable("routing_policy_error"))?;
+                for index in ranked.indices() {
+                    if *index >= positions.len() {
+                        return Err(binding_unavailable("routing_policy_error"));
+                    }
+                    order.push(positions[*index])?;
+                }
+                return Ok(order);
+            }
             Strategy::Custom(selector) => {
                 let mut candidates = smallvec::SmallVec::<[Candidate<'_>; 64]>::new();
                 for id in &group.deployments {
@@ -616,10 +852,24 @@ impl PreparedRouting {
                 selector.select(&candidates, sequence) % n
             }
         };
+        for offset in 0..n {
+            order.push((first + offset) % n)?;
+        }
+        Ok(order)
+    }
+    fn admit<P>(
+        &self,
+        group: &Group,
+        requested: &str,
+        order: &[usize],
+        output_cap: Option<u64>,
+        eligible: &impl Fn(usize) -> bool,
+        origin: &mut impl FnMut(usize) -> Result<Option<P>>,
+    ) -> Result<(Selection, P)> {
         let mut authorized = false;
         let mut token_limited = false;
-        for offset in 0..n {
-            let d = &self.deployments[group.deployments[(first + offset) % n]];
+        for index in order {
+            let d = &self.deployments[group.deployments[*index]];
             if !eligible(d.route) {
                 continue;
             }
@@ -663,6 +913,7 @@ impl PreparedRouting {
             }
             let mut lease = Lease {
                 state: s.clone(),
+                byok: d.config.byok,
                 threshold: d.config.failure_threshold,
                 cooldown_ms: d.config.cooldown_ms,
                 probe,
@@ -684,6 +935,10 @@ impl PreparedRouting {
                 };
                 lease.quota_permit = Some(permit);
             }
+            let Some(permit) = origin(d.route)? else {
+                drop(lease);
+                continue;
+            };
             if s.rate.as_ref().is_some_and(|r| r.admit(now).is_err()) {
                 s.rejected.fetch_add(1, Relaxed);
                 drop(lease);
@@ -745,11 +1000,19 @@ impl PreparedRouting {
                 drop(lease);
                 continue;
             }
-            return Ok(Selection {
-                model: group.model_label.clone(),
-                route: d.route,
-                lease,
-            });
+            // The selected origin is acquired before irreversible RPM below.
+            return Ok((
+                Selection {
+                    model: if group.wildcard {
+                        requested.into()
+                    } else {
+                        group.model_label.clone()
+                    },
+                    route: d.route,
+                    lease,
+                },
+                permit,
+            ));
         }
         Err(Error::Policy {
             status: if authorized && token_limited {
@@ -768,6 +1031,226 @@ impl PreparedRouting {
             },
             retry_after: Some(1),
         })
+    }
+    pub(crate) fn request_identity(
+        &self,
+        authenticated: Option<(u64, u64)>,
+        host: Option<&crate::RoutingIdentity>,
+        byok: Option<&str>,
+    ) -> Option<(u64, u64)> {
+        let Some(b) = self.bindings.as_ref() else {
+            return authenticated.or_else(|| host.map(|h| (h.tenant_id, h.credential_id)));
+        };
+        let identity = authenticated.or(self.legacy_identity).or_else(|| {
+            if b.config.host_managed_identity {
+                host.map(|h| (h.tenant_id, h.credential_id))
+            } else {
+                None
+            }
+        })?;
+        Some(if let Some(key) = byok {
+            b.store.byok_identity(identity, key)
+        } else {
+            identity
+        })
+    }
+    pub(crate) fn admit_pinned<P>(
+        &self,
+        index: usize,
+        model: &str,
+        route: usize,
+        output: Option<u64>,
+        eligible: impl Fn(usize) -> bool,
+        mut origin: impl FnMut(usize) -> Result<Option<P>>,
+    ) -> Result<(Selection, P)> {
+        let group = self
+            .groups
+            .get(&index)
+            .and_then(|g| Self::group_for(g, model))
+            .ok_or_else(|| binding_unavailable("unknown_model"))?;
+        let member = group
+            .deployments
+            .iter()
+            .position(|i| self.deployments[*i].route == route)
+            .ok_or_else(|| binding_unavailable("binding_deployment_invalid"))?;
+        self.admit(group, model, &[member], output, &eligible, &mut origin)
+    }
+    pub(crate) fn manual_header(&self) -> Option<&str> {
+        self.bindings
+            .as_ref()
+            .map(|b| b.config.manual_channel_header.as_str())
+    }
+    pub(crate) fn binding_status(
+        &self,
+    ) -> Result<Option<super::binding_cache::BindingCacheStatus>> {
+        self.bindings.as_ref().map(|b| b.cache.status()).transpose()
+    }
+    /// Includes origin admission without holding LRU or cold-path locks during dispatch.
+    // Separate monomorphized eligibility/origin callbacks keep admission allocation-free.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resolve<P>(
+        &self,
+        index: usize,
+        model: &str,
+        output_cap: Option<u64>,
+        identity: Option<(u64, u64)>,
+        manual: Option<&str>,
+        eligible: impl Fn(usize) -> bool,
+        mut origin: impl FnMut(usize) -> Result<Option<P>>,
+    ) -> Result<(Selection, P)> {
+        let group = self
+            .groups
+            .get(&index)
+            .and_then(|g| Self::group_for(g, model))
+            .ok_or(Error::Policy {
+                status: http::StatusCode::NOT_FOUND,
+                reason: "unknown_model",
+                retry_after: None,
+            })?;
+        let key = match (group.scope, identity) {
+            (Some(scope), Some((tenant, credential))) => Some(super::binding_cache::BindingKey {
+                tenant,
+                credential,
+                scope,
+            }),
+            (Some(_), None) => {
+                return Err(Error::Policy {
+                    status: http::StatusCode::UNAUTHORIZED,
+                    reason: "binding_identity_required",
+                    retry_after: None,
+                });
+            }
+            _ => None,
+        };
+        let bindings = self.bindings.as_ref();
+        let cached = match (bindings, key) {
+            (Some(b), Some(k)) => b.touch(k)?,
+            _ => None,
+        };
+        if let Some(id) = manual {
+            let member = group
+                .deployments
+                .iter()
+                .position(|i| self.deployments[*i].config.id == id)
+                .ok_or_else(|| Error::Invalid("manual channel is outside model group".into()))?;
+            if matches!(group.strategy,Strategy::Fixed(i) if i!=member) {
+                return Err(Error::Policy {
+                    status: http::StatusCode::FORBIDDEN,
+                    reason: "fixed_channel_required",
+                    retry_after: None,
+                });
+            }
+            return self.admit(group, model, &[member], output_cap, &eligible, &mut origin);
+        }
+        let Some(key) = key else {
+            let order = self.rank(group, model, identity, &eligible)?;
+            return self.admit(
+                group,
+                model,
+                order.indices(),
+                output_cap,
+                &eligible,
+                &mut origin,
+            );
+        };
+        if let Some(h) = cached {
+            if let Some(d) = group.targets.get(&h.target) {
+                let target = &self.deployments[group.deployments[*d]];
+                if !(group.migrate_circuit && unavailable_circuit(&target.state)) {
+                    let member = *d;
+                    return self.admit(group, model, &[member], output_cap, &eligible, &mut origin);
+                }
+            } else if !group.migrate_invalid {
+                return Err(binding_unavailable("binding_deployment_invalid"));
+            }
+        }
+        // Box only the cold future: the warm request future does not carry
+        // candidate arrays, SQL messages or per-key coordination state.
+        let member = Box::pin(self.resolve_cold(group, model, identity, key, &eligible)).await?;
+        self.admit(group, model, &[member], output_cap, &eligible, &mut origin)
+    }
+    #[inline(never)]
+    async fn resolve_cold(
+        &self,
+        group: &Group,
+        model: &str,
+        identity: Option<(u64, u64)>,
+        key: super::binding_cache::BindingKey,
+        eligible: &impl Fn(usize) -> bool,
+    ) -> Result<usize> {
+        let b = self.bindings.as_ref().expect("compiled binding");
+        let (_flight, _load) = b.flight(key).await?;
+        // Cold requests always read authority after serialization. A timed-out write
+        // may have committed, so cache absence must never mean authority absence.
+        if let Some(h) = b.touch(key)?
+            && let Some(member) = group.targets.get(&h.target)
+        {
+            let target = &self.deployments[group.deployments[*member]];
+            if !(group.migrate_circuit && unavailable_circuit(&target.state)) {
+                return Ok(*member);
+            }
+        }
+        let old = b.read(key).await?;
+        if let Some(record) = old {
+            if let Some(d) = group.targets.get(&record.handle.target) {
+                let target = &self.deployments[group.deployments[*d]];
+                if !(group.migrate_circuit && unavailable_circuit(&target.state)) {
+                    b.publish(key, record.handle)?;
+                    let member = *d;
+                    return Ok(member);
+                }
+            } else if !group.migrate_invalid {
+                return Err(binding_unavailable("binding_deployment_invalid"));
+            }
+        }
+        if !group
+            .deployments
+            .iter()
+            .any(|i| eligible(self.deployments[*i].route))
+        {
+            return Err(Error::Policy {
+                status: http::StatusCode::FORBIDDEN,
+                reason: "no_authorized_deployment",
+                retry_after: None,
+            });
+        }
+        let order = self.rank(group, model, identity, &eligible)?;
+        let chosen = order
+            .indices()
+            .iter()
+            .map(|i| group.deployments[*i])
+            .find(|i| {
+                let d = &self.deployments[*i];
+                eligible(d.route)
+                    && !unavailable_circuit(&d.state)
+                    && d.state.inflight.load(Relaxed) < d.config.max_inflight
+                    && d.state
+                        .quota
+                        .as_ref()
+                        .is_none_or(|q| q.inflight.load(Relaxed) < q.config.max_inflight)
+            })
+            .ok_or_else(|| binding_unavailable("no_available_deployment"))?;
+        if b.active_epoch.load(std::sync::atomic::Ordering::Acquire) != self.binding_epoch {
+            return Err(binding_unavailable("stale_binding_generation"));
+        }
+        let record = b
+            .write(
+                key,
+                old.map(|r| r.handle.version),
+                self.binding_epoch,
+                group.records[&chosen],
+            )
+            .await?;
+        if b.active_epoch.load(std::sync::atomic::Ordering::Acquire) != self.binding_epoch {
+            return Err(binding_unavailable("stale_binding_generation"));
+        }
+        b.publish(key, record.handle)?;
+        let d = group
+            .targets
+            .get(&record.handle.target)
+            .ok_or_else(|| binding_unavailable("binding_deployment_invalid"))?;
+        let member = *d;
+        Ok(member)
     }
     pub(crate) fn ready(&self) -> bool {
         self.groups.values().flat_map(|g| g.values()).all(|g| {
@@ -795,4 +1278,30 @@ impl PreparedRouting {
             .map(|d| d.state.status())
             .collect()
     }
+}
+
+fn binding_unavailable(reason: &'static str) -> Error {
+    Error::Policy {
+        status: http::StatusCode::SERVICE_UNAVAILABLE,
+        reason,
+        retry_after: Some(1),
+    }
+}
+fn unavailable_circuit(s: &State) -> bool {
+    let gate = s.gate.load(Relaxed);
+    gate == 1 || (gate >= 2 && s.now() < gate)
+}
+fn revision(c: &DeploymentConfig) -> [u8; 32] {
+    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+    for s in [
+        Some(c.protocol.as_str()),
+        Some(c.url.as_str()),
+        c.model.as_deref(),
+        c.api_key_env.as_deref(),
+    ] {
+        let v = s.unwrap_or("");
+        h.update(&(v.len() as u64).to_le_bytes());
+        h.update(v.as_bytes());
+    }
+    h.finish().as_ref().try_into().expect("digest")
 }

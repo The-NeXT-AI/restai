@@ -21,6 +21,7 @@ fn config() -> AccountingConfig {
             monthly_tokens: None,
         }],
         models: vec![],
+        speech_models: vec![],
         video_models: vec![],
         max_video_tasks: 16,
         max_pending: 32,

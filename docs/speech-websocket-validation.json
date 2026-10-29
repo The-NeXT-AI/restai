@@ -1,0 +1,140 @@
+{
+  "date": "2026-10-29",
+  "scope": "Native WS-to-task-WS ASR/TTS using existing dashscope-asr-ws and dashscope-tts-ws identities. No new model-specific backend. Local mocks only; no paid inference or supplier invoice certification.",
+  "counts_note": "Feature-specific suites overlap. Do not add these counts as unique tests.",
+  "checks": [
+    {
+      "name": "kernel-all",
+      "command": "cargo test --locked --offline -p restai-kernel",
+      "exit_code": 0
+    },
+    {
+      "name": "runtime-all",
+      "command": "cargo test --locked --offline -p restai-gateway-runtime --no-default-features --features protocols -- --test-threads=1",
+      "exit_code": 0,
+      "unit_passed": 247,
+      "unit_ignored": 8,
+      "public_api_passed": 1,
+      "native_speech_tests": 15,
+      "ignored_note": "Existing manual benchmarks and subprocess-only crash helpers; parent crash-recovery tests passed."
+    },
+    {
+      "name": "javascript-websocket",
+      "command": "cargo test --locked --offline -p restai-gateway-runtime --no-default-features --features protocols,javascript websocket -- --test-threads=1",
+      "exit_code": 0,
+      "passed": 44
+    },
+    {
+      "name": "cli-speech-and-websocket",
+      "command": "cargo test --locked --offline -p restai --no-default-features --features protocols --test speech_bridge --test websocket",
+      "exit_code": 0,
+      "speech_passed": 5,
+      "websocket_passed": 1
+    },
+    {
+      "name": "runtime-zero-default",
+      "command": "cargo check --locked --offline -p restai-gateway-runtime --no-default-features",
+      "exit_code": 0
+    },
+    {
+      "name": "runtime-openai-only",
+      "command": "cargo check --locked --offline -p restai-gateway-runtime --no-default-features --features protocol-openai",
+      "exit_code": 0
+    },
+    {
+      "name": "kernel-wasm",
+      "command": "cargo check --locked --offline -p restai-kernel --target wasm32-unknown-unknown",
+      "exit_code": 0
+    },
+    {
+      "name": "native-config-offline",
+      "command": "cargo run --locked --offline -p restai --no-default-features --features protocols -- --check --config src/core/examples/speech-websocket.toml",
+      "exit_code": 0
+    },
+    {
+      "name": "native-funded-config-offline",
+      "command": "cargo run --locked --offline -p restai --no-default-features --features protocols -- --check --config src/core/examples/speech-websocket-billing.toml",
+      "exit_code": 0
+    },
+    {
+      "name": "client-offline",
+      "command": "python3 -B scripts/test_speech_websocket_client.py",
+      "exit_code": 0,
+      "passed": 5,
+      "note": "Dependency-free socket contract tests. websockets is not installed in the test environment; no external WS client/provider call was made."
+    },
+    {
+      "name": "shared-boundaries",
+      "command": "python3 -B scripts/check_shared_boundaries.py",
+      "exit_code": 0
+    },
+    {
+      "name": "shared-layout",
+      "command": "python3 -B scripts/test_shared_layout.py",
+      "exit_code": 0,
+      "passed": 5
+    },
+    {
+      "name": "scoped-rustfmt",
+      "command": "rustfmt --check --edition 2024 --config skip_children=true <13 changed Rust files>",
+      "exit_code": 0
+    },
+    {
+      "name": "scoped-diff-whitespace",
+      "command": "git diff --check -- <changed tracked files>",
+      "exit_code": 0
+    },
+    {
+      "name": "clippy-with-existing-lint-exemptions",
+      "command": "cargo clippy --locked --offline -p restai-kernel -p restai-gateway-runtime -p restai --no-default-features --features protocols --tests -- -D warnings -A clippy::useless_conversion -A clippy::too_many_arguments -A clippy::collapsible_if",
+      "exit_code": 0
+    }
+  ],
+  "strict_clippy": {
+    "passed_without_exemptions": false,
+    "note": "New speech-code lint findings were fixed. Existing unrelated lint sites were preserved, not modified merely to make the whole-workspace strict check green.",
+    "existing_sites": [
+      {
+        "path": "src/kernel/src/protocol/responses/request.rs",
+        "lint": "clippy::useless_conversion"
+      },
+      {
+        "path": "src/gateway_runtime/src/gateway/engine/admission.rs",
+        "lint": "clippy::too_many_arguments"
+      },
+      {
+        "path": "src/gateway_runtime/src/gateway/engine/mod.rs",
+        "scope": "existing Gemini native-agent check, not the new speech dispatch",
+        "lint": "clippy::collapsible_if"
+      }
+    ]
+  },
+  "limitations": [
+    "Mono PCM16LE only; one native task per connection; no automatic retry/reconnect, multi-task reuse, or codec processes.",
+    "Token usage metadata is validated and forwarded. Retail accounting remains administrator-configured duration/character pricing, not supplier token pricing.",
+    "Missing final usage remains Unknown with its hold retained; closing a socket does not prove the provider stopped billing.",
+    "Existing HTTP bridge and original WebSocket protocols remain separate. No native speech filters, BYOK, Portal, token TPM, custom CA, or cross-provider conversion.",
+    "All vendor endpoints in examples are placeholders until an operator supplies an authorized workspace, model, voice and secret."
+  ],
+  "source_sha256": {
+    "src/kernel/src/protocol/operations/mod.rs": "bc44bd958f75e813ed61df23fc985803ef388494eb9bfd0f5774b0dfebd52ee0",
+    "src/kernel/src/protocol/operations/speech_ws.rs": "f5806dcd8be15866d8f07cc0e69f70b8bdb3341f443eb65544bf2d3870df0128",
+    "src/kernel/src/protocol/operations/speech_ws/streaming.rs": "bbfe9ec22659c00d2fcbe1b09ebe265ea1415e19a69643f8799b702d652de076",
+    "src/kernel/src/billing/speech.rs": "532d10493ef06152498b0c2cc1da961ff18bc6bc4e441c5f508d6e2f832f2b38",
+    "src/kernel/tests/speech_streaming.rs": "48a2bceb1d111169f764d833d96541dcb5773b305ff4f7a2e16cfe32669cce6e",
+    "src/gateway_runtime/src/config/speech_bridge.rs": "d7e4cdabc3038755b8d24f8ede07f4fcda0f86230d5b89f3ebbf2f9e5f60a712",
+    "src/gateway_runtime/src/gateway/engine/mod.rs": "b180daddc2dfbb2cc826445be1e80c23f1932823cb102d42bd87f5133f57a9ce",
+    "src/gateway_runtime/src/gateway/engine/websocket/mod.rs": "13752a4aeca5468bba85406f5e659c852aa6a655727d98eaaa71d3a8382c02d8",
+    "src/gateway_runtime/src/gateway/engine/speech_websocket.rs": "391fc54d13862c03c3be8a437327e4a5b7e8e47a2d025a927ec5aa49ebaccf32",
+    "src/gateway_runtime/src/gateway/engine/speech_websocket/tests.rs": "1cc62638783e5e2eff70a433e49869c28ba471b6d2d0c31ac76c04a0d186044d",
+    "src/gateway_runtime/src/gateway/engine/speech_bridge/tests.rs": "17aff7c3c33b1d0b0565e233dc6a40dcb4f211c2ee956755ae40323b3ecdf785",
+    "src/gateway_runtime/src/governance/access/speech.rs": "9a876e9167464dac9da49170d5a545841e070fefe2a16a46d5bf5ba59905560b",
+    "src/core/tests/speech_bridge.rs": "5137417a0ba29dd697c1b2025afa626a27c87d2d26c65ac7088062496bf229d3",
+    "src/core/examples/speech-websocket.toml": "34a4d73b46ba98c69cf09735b11b4adc395bc4623dfe4a3cb50f46d08152e6dc",
+    "src/core/examples/speech-websocket-billing.toml": "d982312ba6d36e086823be165ab53f2599853e72d392f3a9f1ae77cc136ec8a4",
+    "src/core/examples/speech_websocket.py": "2c6237589bd748fb55737e1bd8332b02239c3e167875a9938644077e1156d8ef",
+    "scripts/test_speech_websocket_client.py": "2d434fadd13c995d26d769027f77b90978d372a59ef59ad41b0f4fde33c071ca",
+    "scripts/check_shared_boundaries.py": "1eb4e1524c77f8049ffd5e79004d141282c548f419922157670e816689f4bc46",
+    "docs/speech-websocket.md": "3b8348232dd00ef8e438fc56717ce25f70139246eff5b32411a3d15c43324443"
+  }
+}

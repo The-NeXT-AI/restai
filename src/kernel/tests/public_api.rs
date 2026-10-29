@@ -34,10 +34,15 @@ fn portable_root_exports_and_protocol_contracts_remain_available() -> Result<()>
     assert!(!SessionState::Prepared.is_terminal());
     let _ = Pricing {
         currency: "USD".into(),
-        input_per_million: "1".into(),
-        output_per_million: "1".into(),
+        input_per_million: Some("1".into()),
+        output_per_million: Some("1".into()),
         cached_input_per_million: None,
         cache_creation_per_million: None,
+        cache_writes: None,
+        context_tiers: None,
+        media_tiers: None,
+        max_units: None,
+        minimum_units: None,
     };
     let event = sse::Event::json(None, &json::from_str::<serde_json::Value>("{}")?)?;
     events::validate_events(&[event], 1024)?;

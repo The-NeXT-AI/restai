@@ -27,7 +27,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"provider/modela","messages":[{"role":"user","content":"hello"}],"max_tokens":128}'
 ```
 
-如配置网关 Key，再添加 `Authorization: Bearer <gateway-key>`，与 Provider Key 分离。
+如配置网关 Key，再添加 `Authorization: Bearer <gateway-key>`（与 Provider Key 分离）。网关 Key 的呈现同样遵循入口协议方言：Gemini 入口另接受 `x-goog-api-key`、Anthropic 入口接受 `x-api-key`，显式 Authorization 优先，重复/歧义头失败关闭。
 
 ## 展开规则和兼容性
 
@@ -105,3 +105,16 @@ let gateway = restai_embed::EmbeddedGateway::builder(config)
 ## Token 计数
 
 相同公开模型可通过各协议 count tokens 入口查询；开源模型使用 `[[token_counting.tokenizers]]` 绑定本地文件和 chat template。见 [Token 计数](token-counting.md)。
+
+## Portal 下发的 provider / model（portal_models）
+
+入口路由可声明 `portal_models = true`，把模型面交给 Portal 目录下发（见 portal-billing.md「供应商目录下发」）。此类入口只允许 `path` 与 `client_protocol`，不得声明 `models`、上游字段或密钥引用；Gemini 客户端协议不支持（URL 选模型）。目录变化由网关自动拉取并热换代，无需修改 TOML。
+
+```toml
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+portal_models = true
+```
+
+目录模型现在支持 `routing`：多上游调度、权重/熔断参数和可选粘性绑定。协议、计费边界及管理面待补项见 [Portal 路由控制面](portal-routing-control-plane.md)。

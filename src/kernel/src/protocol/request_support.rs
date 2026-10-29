@@ -16,6 +16,7 @@ pub(super) fn base(v: Ref<'_>) -> GenerateRequest {
         tools: Vec::new(),
         tool_choice: None,
         include_usage: false,
+        reasoning: None,
     }
 }
 
@@ -46,6 +47,15 @@ pub(super) fn validate(r: GenerateRequest, v: Ref<'_>) -> Result<GenerateRequest
                             "invalid tool identity/arguments (object required)".into(),
                         ));
                     }
+                }
+                Content::Reasoning { .. }
+                | Content::RedactedThinking(_)
+                | Content::ReasoningDetails(_)
+                    if m.role != "assistant" =>
+                {
+                    return Err(Error::Invalid(
+                        "reasoning must be in assistant messages".into(),
+                    ));
                 }
                 Content::ToolResult { .. } if !["tool", "user"].contains(&m.role.as_str()) => {
                     return Err(Error::Invalid(

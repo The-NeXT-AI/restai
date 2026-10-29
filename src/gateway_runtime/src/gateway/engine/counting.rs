@@ -179,6 +179,15 @@ impl PreparedGateway {
         if candidates.is_empty() {
             return Err(rejected(StatusCode::NOT_FOUND, "unknown_model"));
         }
+        let mut credential = if candidates.iter().any(|i| self.routes[*i].byok_exposed) {
+            self.byok
+                .as_ref()
+                .expect("prepared BYOK")
+                .optional_credential(&parts.headers)?
+        } else {
+            None
+        };
+        let mut key_required = false;
         let mut authorized = false;
         let mut selected = None;
         for target in candidates {
@@ -188,10 +197,27 @@ impl PreparedGateway {
                 .as_deref()
                 .or(route.effective_model.as_deref())
                 .unwrap_or(&model);
-            if !self.metadata_allows(&auth, route, identity) {
+            if !self.metadata_allows(&auth, route, identity)
+                || auth
+                    .portal
+                    .as_ref()
+                    .is_some_and(|t| !t.allows_channel(identity, route.byok))
+            {
                 continue;
             }
             authorized = true;
+            if route.byok {
+                let Some(key) = credential.as_mut() else {
+                    key_required = true;
+                    continue;
+                };
+                self.byok.as_ref().expect("prepared BYOK").bind_request(
+                    key,
+                    &route.config.path,
+                    &model,
+                )?;
+                key.authorize(&route.urls[0])?;
+            }
             let local = self.tokenizers.get(identity);
             let remote = if let Some(url) = self.config.token_counting.upstream_urls.get(identity) {
                 Some(reqwest::Url::parse(url).expect("validated count URL"))
@@ -204,6 +230,9 @@ impl PreparedGateway {
             }
         }
         let Some((target, local, remote)) = selected else {
+            if key_required {
+                return Err(rejected(StatusCode::UNAUTHORIZED, "invalid_byok_key"));
+            }
             return Err(rejected(
                 if authorized {
                     StatusCode::NOT_IMPLEMENTED
@@ -280,17 +309,8 @@ impl PreparedGateway {
                     "count endpoint must use the inference origin".into(),
                 ));
             }
-            let key = if route.byok {
-                Some(
-                    self.byok
-                        .as_ref()
-                        .expect("prepared BYOK")
-                        .credential(&parts.headers)?,
-                )
-            } else {
-                None
-            };
-            let headers = route.request_headers(key.as_ref())?.into_owned();
+            let key = route.byok.then_some(credential.as_ref()).flatten();
+            let headers = route.request_headers(key)?.into_owned();
             let job = self
                 .resources
                 .json_jobs
@@ -340,30 +360,9 @@ impl PreparedGateway {
             .await
             .map_err(|_| Error::Timeout("upstream token count headers"))?
             .map_err(Error::http)?;
+            let response = transport::UpstreamResponse::new(response, lease);
             if !response.status().is_success() {
-                let status = response.status();
-                let retry_after = response
-                    .headers()
-                    .get(header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| {
-                        v.parse::<u64>().ok().or_else(|| {
-                            httpdate::parse_http_date(v).ok().map(|v| {
-                                v.duration_since(std::time::SystemTime::now())
-                                    .unwrap_or_default()
-                                    .as_secs()
-                            })
-                        })
-                    });
-                return Err(Error::Policy {
-                    status: if status.is_client_error() || status.is_server_error() {
-                        status
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    },
-                    reason: "upstream_token_count_rejected",
-                    retry_after,
-                });
+                return Err(self.upstream_error(response, route, key).await);
             }
             if response
                 .headers()
@@ -372,7 +371,7 @@ impl PreparedGateway {
             {
                 return Err(Error::Protocol("compressed count-token response".into()));
             }
-            let mut response = transport::UpstreamResponse::new(response, lease).bytes_stream();
+            let mut response = response.bytes_stream();
             let mut received = Vec::new();
             timeout(Duration::from_secs(self.config.body_timeout_secs), async {
                 while let Some(chunk) = response.next().await {

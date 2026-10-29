@@ -5,13 +5,14 @@ use http::{Request, Response};
 use http_body_util::{BodyExt, Full};
 use restai_embed::*;
 use serde_json::{Value, json};
+#[cfg(feature = "local-tokenizers")]
+use std::time::Duration;
 use std::{
     collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 use support::*;
 fn config_for(url: &str, protocol: &str) -> GatewayConfig {
@@ -450,10 +451,10 @@ async fn count_byok_uses_only_the_explicit_upstream_credential() {
     let mut c = config_for(&format!("{}/v1/messages", server.url), "anthropic");
     c.routes[0].api_key_env = None;
     c.routing.deployments[0].api_key_env = None;
+    c.routing.deployments[0].byok = true;
     c.observability.enabled = true;
     c.observability.usage = true;
     c.byok = Some(Arc::new(ByokConfig {
-        routes: vec!["/v1/chat/completions".into()],
         header: "x-restai-upstream-key".into(),
         ..Default::default()
     }));
@@ -527,4 +528,33 @@ async fn shared_tenant_cannot_count_another_users_gemini_cached_resource() {
     );
     assert_eq!(g.handle(r).await.status(), 400);
     assert_eq!(server.accepted.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn upstream_count_error_keeps_provider_message_and_retry_after() {
+    let server = mock(|_| async {
+        Response::builder()
+            .status(400)
+            .header("retry-after", "4")
+            .body(json_body(
+                json!({"error":{"message":"Token counting is unavailable for this model"}}),
+            ))
+            .unwrap()
+    })
+    .await;
+    let g = build(config_for(
+        &format!("{}/v1/chat/completions", server.url),
+        "openai",
+    ))
+    .await;
+    let response = g
+        .handle(call("/v1/chat/completions/count_tokens", chat()))
+        .await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(response.headers()["retry-after"], "4");
+    assert_eq!(
+        value(response).await["error"]["message"],
+        "Token counting is unavailable for this model"
+    );
+    assert_eq!(g.control().status().buffered_body_bytes, 0);
 }

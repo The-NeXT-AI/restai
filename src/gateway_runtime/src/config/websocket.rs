@@ -129,7 +129,7 @@ impl WebSocketConfig {
             if r.upstream_model.is_none()
                 || r.stream.is_some()
                 || c.routing.models.iter().any(|m| m.path == r.path)
-                || c.byok.as_ref().is_some_and(|b| b.includes(&r.path))
+                || r.byok
                 || c.portal.is_some()
             {
                 return Err(fail(

@@ -21,10 +21,15 @@ fn entries_share_kernel_and_native_sdk_type_identity() -> Result<()> {
     let _: restai_gateway_runtime::plugin::Registry = registry;
     let _: restai_client_embed::Pricing = kernel::Pricing {
         currency: "USD".into(),
-        input_per_million: "2".into(),
-        output_per_million: "8".into(),
+        input_per_million: Some("2".into()),
+        output_per_million: Some("8".into()),
         cached_input_per_million: None,
         cache_creation_per_million: None,
+        cache_writes: None,
+        context_tiers: None,
+        media_tiers: None,
+        max_units: None,
+        minimum_units: None,
     };
     Ok(())
 }
@@ -114,8 +119,10 @@ async fn three_entries_produce_equal_json_and_observe_the_same_upstream_usage() 
             upstream_url: endpoint.clone(),
             upstream_model: None,
             api_key_env: None,
+            byok: false,
             stream: None,
             filters: vec!["audit".into()],
+            portal_models: false,
         }],
         ..Default::default()
     };

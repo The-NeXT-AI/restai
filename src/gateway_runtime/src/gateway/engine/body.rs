@@ -353,8 +353,11 @@ mod tests {
         let life = Lifecycle {
             log_state: None,
             byok: None,
+            byok_active: false,
             upstream_complete: false,
             server_tool_run: false,
+            manual_channel: None,
+            routing_identity: None,
             server_tool_resources: None,
             access: None,
             observation: None,

@@ -65,6 +65,7 @@ fn completion() -> protocol::Completion {
 }
 fn canonical(stream: bool) -> protocol::GenerateRequest {
     protocol::GenerateRequest {
+        reasoning: None,
         model: "alias".into(),
         messages: vec![protocol::Message {
             role: "user".into(),
@@ -80,6 +81,105 @@ fn canonical(stream: bool) -> protocol::GenerateRequest {
         include_usage: true,
     }
 }
+#[cfg(feature = "protocol-openai")]
+#[tokio::test]
+async fn reasoning_upstream_response_converts_to_interactions_instead_of_502() {
+    for streaming in [false, true] {
+        let server = mock(move |request| async move {
+            assert_eq!(request.uri().path(), "/v1/chat/completions");
+            let input: Value =
+                serde_json::from_slice(&request.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(input["model"], "fixed");
+            assert_eq!(input["stream"].as_bool().unwrap_or(false), streaming);
+            let adapter = protocol::builtin_adapter("openai").unwrap();
+            let mut answer = completion();
+            answer.content.insert(
+                0,
+                protocol::Content::Reasoning {
+                    text: "Let me think.".into(),
+                    signature: None,
+                },
+            );
+            if !streaming {
+                return Response::new(json_body(adapter.encode_response(&answer).unwrap()));
+            }
+            let mut encoder = adapter.stream_encoder("fixed", true, 16384);
+            let mut wire = String::new();
+            for delta in [
+                protocol::Delta::Start {
+                    id: "int_1".into(),
+                    model: "fixed".into(),
+                    usage: protocol::Usage::default(),
+                },
+                protocol::Delta::Reasoning("Let me think.".into()),
+                protocol::Delta::ReasoningEnd,
+                protocol::Delta::Text("hello".into()),
+                protocol::Delta::Usage(answer.usage),
+                protocol::Delta::Finish(protocol::StopReason::Stop),
+                protocol::Delta::End,
+            ] {
+                for event in encoder.encode(delta).unwrap() {
+                    if let Some(name) = event.event {
+                        wire.push_str(&format!("event: {name}\n"));
+                    }
+                    wire.push_str(&format!(
+                        "data: {}\n\n",
+                        String::from_utf8(event.data.to_vec()).unwrap()
+                    ));
+                }
+            }
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(full(wire))
+                .unwrap()
+        })
+        .await;
+        let mut config = c(&server.url, NAME, "openai", streaming);
+        config.routes[0].upstream_url = format!("{}/v1/chat/completions", server.url);
+        let gateway = build(config).await;
+        let response = gateway
+            .handle(request_at(
+                "/custom",
+                json!({
+                    "model":"alias", "input":"hi", "stream":streaming
+                }),
+            ))
+            .await;
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        if !streaming {
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["steps"][0]["type"], "thought");
+            assert_eq!(value["steps"][0]["summary"][0]["text"], "Let me think.");
+            assert!(value["steps"][0].get("signature").is_none());
+            assert_eq!(value["steps"][1]["content"][0]["text"], "hello");
+            assert_eq!(value["usage"]["total_tokens"], 5);
+        } else {
+            let mut parser = restai_embed::sse::Decoder::new(16384);
+            let mut decoder = protocol::builtin_adapter(NAME)
+                .unwrap()
+                .stream_decoder(16384);
+            let mut thought = String::new();
+            let mut text = String::new();
+            for event in parser.push(&body).unwrap() {
+                for delta in decoder.decode(event).unwrap() {
+                    match delta {
+                        protocol::Delta::Reasoning(fragment) => thought.push_str(&fragment),
+                        protocol::Delta::Text(fragment) => text.push_str(&fragment),
+                        _ => {}
+                    }
+                }
+            }
+            decoder.finish().unwrap();
+            assert_eq!(thought, "Let me think.");
+            assert_eq!(text, "hello");
+            assert!(decoder.is_complete());
+        }
+    }
+}
+
 #[cfg(feature = "protocol-openai")]
 fn events() -> Vec<Bytes> {
     let a = protocol::builtin_adapter(NAME).unwrap();
@@ -377,8 +477,10 @@ async fn resource_get_delete_cancel_use_safe_ids_no_model_injection_and_no_resum
             upstream_url: format!("{}/v1beta{path}", server.url),
             upstream_model: Some("resource-owner".into()),
             api_key_env: None,
+            byok: false,
             stream: None,
             filters: vec![],
+            portal_models: false,
         });
     }
     let g = build(cfg).await;
@@ -453,6 +555,109 @@ fn secrets() -> Arc<MapSecrets> {
         ("key".into(), "a".repeat(64)),
     ])))
 }
+#[cfg(feature = "protocol-openai")]
+#[tokio::test]
+async fn shared_interactions_conversion_does_not_require_explicit_store_false() {
+    // A catalog entry's first channel need not be the channel selected for a
+    // model. Exercise both directions so the native guard cannot use that
+    // placeholder's protocol to decide whether this is passthrough.
+    for (routed, entry, target) in [
+        (false, "openai", "openai"),
+        (true, NAME, "openai"),
+        (true, "openai", NAME),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let server = mock(move |r| {
+            count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let input: Value = serde_json::from_slice(
+                    &r.into_body().collect().await.unwrap().to_bytes(),
+                )
+                .unwrap();
+                assert_eq!(input["model"], "fixed");
+                if target == "openai" {
+                    assert_eq!(input["messages"][0]["content"], "hi");
+                    assert!(input.get("store").is_none());
+                } else {
+                    assert_eq!(input["store"], false);
+                    assert_eq!(input["input"], "hi");
+                }
+                Response::new(json_body(
+                    protocol::builtin_adapter(target)
+                        .unwrap()
+                        .encode_response(&completion())
+                        .unwrap(),
+                ))
+            }
+        })
+        .await;
+        let mut cfg = c(&server.url, NAME, entry, false);
+        cfg.access = Some(Arc::new(tenant()));
+        if routed {
+            cfg.routing = serde_json::from_value(json!({
+                "deployments": [{
+                    "id": "selected",
+                    "protocol": target,
+                    "url": format!("{}/v1beta/interactions", server.url),
+                    "model": "fixed",
+                    "metering_model": "fixed"
+                }],
+                "models": [{
+                    "path": "/custom",
+                    "model": "alias",
+                    "deployments": ["selected"],
+                    "strategy": "weighted"
+                }]
+            }))
+            .unwrap();
+        }
+        let g = EmbeddedGateway::builder(cfg)
+            .registry(plugin::Registry::builtins())
+            .secrets(secrets())
+            .build()
+            .await
+            .unwrap();
+        let call = |input: Value| {
+            g.handle(
+                Request::post("/custom")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer 7.{}", "a".repeat(64)))
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&input).unwrap())))
+                    .unwrap(),
+            )
+        };
+        let response = call(json!({"model":"alias","input":"hi"})).await;
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            status,
+            if target == NAME { 400 } else { 200 },
+            "entry {entry}, selected {target}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let response = call(json!({"model":"alias","input":"hi","store":false})).await;
+        assert_eq!(response.status(), 200, "selected {target}");
+        response.into_body().collect().await.unwrap();
+        let before = calls.load(Ordering::SeqCst);
+        for input in [
+            json!({"model":"alias","input":"hi","store":true}),
+            json!({"model":"alias","input":"hi","store":"false"}),
+            json!({"model":"alias","input":"hi","store":null}),
+            json!({"model":"alias","input":"hi","background":true}),
+            json!({"model":"alias","input":"hi","previous_interaction_id":"private"}),
+            json!({"agent":"research","input":"hi","store":false}),
+            json!({"model":"alias","input":"hi","tools":[{"type":"google_search"}]}),
+            json!({"model":"alias","input":{"type":"image","uri":"https://provider/files/private"},"store":false}),
+        ] {
+            let response = call(input).await;
+            assert_eq!(response.status(), 400);
+            response.into_body().collect().await.unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+    }
+}
+
 #[tokio::test]
 async fn shared_credentials_reject_state_storage_agents_and_uri_before_network() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -472,6 +677,7 @@ async fn shared_credentials_reject_state_storage_agents_and_uri_before_network()
         .unwrap();
     for input in [
         json!({"model":"alias","input":"hi"}),
+        json!({"model":"alias","input":"hi","store":true}),
         json!({"model":"alias","input":"hi","store":false,"previous_interaction_id":"private"}),
         json!({"agent":"research","input":"hi","store":false}),
         json!({"model":"alias","input":{"type":"image","uri":"https://provider/files/private"},"store":false}),

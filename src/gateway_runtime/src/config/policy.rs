@@ -9,6 +9,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
     pub websocket: crate::websocket::WebSocketConfig,
+    pub speech_bridge: crate::config::SpeechBridgeConfig,
     pub byok: Option<std::sync::Arc<crate::config::ByokConfig>>,
     pub portal: Option<std::sync::Arc<crate::portal::PortalConfig>>,
     pub access: Option<std::sync::Arc<crate::access::AccessConfig>>,
@@ -42,6 +43,10 @@ pub struct GatewayConfig {
     pub observability: crate::telemetry::ObservabilityConfig,
     pub logging: crate::logging::LoggingConfig,
     pub routes: Vec<Route>,
+    pub portal_catalog_applied: bool,
+    pub portal_secrets: crate::config::secrets::MapSecrets,
+    pub portal_channels:
+        std::collections::HashMap<String, std::sync::Arc<crate::portal::control::Channel>>,
     pub javascript: Vec<ScriptConfig>,
 }
 impl Default for GatewayConfig {
@@ -55,6 +60,7 @@ impl From<Config> for GatewayConfig {
     fn from(c: Config) -> Self {
         Self {
             websocket: c.websocket,
+            speech_bridge: c.speech_bridge,
             byok: c.byok,
             portal: c.portal,
             access: c.access,
@@ -88,11 +94,21 @@ impl From<Config> for GatewayConfig {
             observability: c.observability,
             logging: c.logging,
             routes: c.routes,
+            portal_catalog_applied: c.portal_catalog_applied,
+            portal_secrets: c.portal_secrets,
+            portal_channels: c.portal_channels,
             javascript: c.javascript,
         }
     }
 }
 impl GatewayConfig {
+    /// Merge a fresh host-owned policy before build/reload. Network synchronization remains host-owned.
+    pub fn apply_portal_catalog(&mut self, catalog: &crate::config::Catalog) -> crate::Result<()> {
+        let mut config = self.legacy(&AuthPolicy::HostManaged);
+        config.apply_portal_catalog(catalog)?;
+        *self = config.into();
+        Ok(())
+    }
     /// Parse the same provider/model shorthand and legacy TOML as the CLI.
     /// Listener/auth fields are discarded as in `From<Config>`; choose the
     /// embedded builder's AuthPolicy explicitly. Server tools use the builder.
@@ -104,6 +120,7 @@ impl GatewayConfig {
     pub(crate) fn legacy(&self, auth: &AuthPolicy) -> Config {
         Config {
             websocket: self.websocket.clone(),
+            speech_bridge: self.speech_bridge.clone(),
             byok: self.byok.clone(),
             portal: self.portal.clone(),
             access: self.access.clone(),
@@ -137,6 +154,9 @@ impl GatewayConfig {
             observability: self.observability.clone(),
             logging: self.logging.clone(),
             routes: self.routes.clone(),
+            portal_catalog_applied: self.portal_catalog_applied,
+            portal_secrets: self.portal_secrets.clone(),
+            portal_channels: self.portal_channels.clone(),
             javascript: self.javascript.clone(),
             gateway_api_key_env: match auth {
                 AuthPolicy::HostManaged => None,

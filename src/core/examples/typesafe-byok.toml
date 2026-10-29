@@ -1,0 +1,24 @@
+# Client TypeSafe keys are supplied per request, never as server environment keys.
+listen = "127.0.0.1:8080"
+gateway_api_key_env = "RESTAI_GATEWAY_KEY"
+max_request_bytes = 33554432
+max_response_bytes = 33554432
+
+[observability]
+enabled = true
+usage = true
+report_file = "typesafe-byok-requests.jsonl"
+
+[byok]
+header = "x-restai-upstream-key"
+# No guessed supplier prices. Add an explicit price for typesafe-systemone /
+# jev-latest if estimates are wanted; usage is reported without a price.
+
+[[routes]]
+path = "/v1/systemone"
+client_protocol = "typesafe-systemone"
+upstream_protocol = "typesafe-systemone"
+upstream_url = "https://api.typesafe.ai/v1/systemone"
+upstream_model = "jev-latest"
+# byok = true: missing client keys must fail, never use a shared key.
+byok = true

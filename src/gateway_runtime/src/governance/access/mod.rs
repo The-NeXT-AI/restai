@@ -3,14 +3,47 @@ pub(crate) mod accounting;
 mod config;
 pub(crate) mod limits;
 mod realtime;
+pub(crate) mod speech;
 pub use accounting::{
     AccountingStatus, CompletionRecord, Outcome, TokenCounts, VideoJob, VideoModelConfig,
 };
 pub use config::*;
 pub use limits::Gcra;
+pub use speech::{SpeechEvidence, SpeechModelConfig};
 /// Trusted transport peer supplied by the CLI listener or an authenticated host.
 #[derive(Debug, Clone, Copy)]
 pub struct TransportPeer(pub std::net::SocketAddr);
+
+/// Client credential presentation follows the entry's protocol dialect.
+/// `Authorization: Bearer` works on every entry; gemini entries additionally
+/// accept their native `x-goog-api-key` header and anthropic entries
+/// `x-api-key`. An explicit Authorization header always wins; ambiguous
+/// duplicate headers are rejected instead of guessed.
+pub(crate) fn client_credential<'a>(
+    headers: &'a http::HeaderMap,
+    client_protocol: &str,
+) -> Option<&'a str> {
+    let mut authorization = headers.get_all(http::header::AUTHORIZATION).iter();
+    let bearer = authorization.next();
+    if authorization.next().is_some() {
+        return None;
+    }
+    if let Some(value) = bearer {
+        return value.to_str().ok().and_then(|s| s.strip_prefix("Bearer "));
+    }
+    let native = match client_protocol {
+        "gemini" | "gemini-interactions" => "x-goog-api-key",
+        "anthropic" => "x-api-key",
+        _ => return None,
+    };
+    let mut values = headers.get_all(native).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.to_str().ok()
+}
+
 struct Edge {
     buckets: Vec<Gcra>,
     hash: std::collections::hash_map::RandomState,
@@ -383,10 +416,15 @@ impl PreparedAccess {
                     max_output_tokens: c.max_output_tokens,
                     pricing: crate::kernel::Pricing {
                         currency: "QUOTA".into(),
-                        input_per_million: "0".into(),
-                        output_per_million: "0".into(),
+                        input_per_million: Some("0".into()),
+                        output_per_million: Some("0".into()),
                         cached_input_per_million: None,
                         cache_creation_per_million: None,
+                        cache_writes: None,
+                        context_tiers: None,
+                        media_tiers: None,
+                        max_units: None,
+                        minimum_units: None,
                     },
                 },
                 price: None,
@@ -652,16 +690,21 @@ impl Ticket {
         let i = binding.priced.ok_or(Rejection::Forbidden)?;
         let m = &self.snapshot.models[i];
         let facts = inspect_chain(chain, inspect).map_err(|_| Rejection::InvalidRequest)?;
-        if !facts.model_matches
-            || facts.output_cap == 0
-            || facts.output_cap > m.config.max_output_tokens
-        {
+        if !facts.model_matches {
             return Err(Rejection::InvalidRequest);
         }
+        // Caller caps stay optional: the verified model output limit bounds
+        // the charge when the request declares none.
+        let output_cap = match facts.output_cap {
+            Some(cap) if cap > 0 && cap <= m.config.max_output_tokens => cap,
+            Some(_) => return Err(Rejection::InvalidRequest),
+            None if m.config.max_output_tokens > 0 => m.config.max_output_tokens,
+            None => return Err(Rejection::InvalidRequest),
+        };
         let tokens = m
             .config
             .max_input_tokens
-            .checked_add(facts.output_cap)
+            .checked_add(output_cap)
             .ok_or(Rejection::InvalidRequest)?;
         if let Some(window) = &key.tenant.tokens {
             let epoch = window.reserve(self.snapshot.now(), tokens)?;
@@ -682,7 +725,7 @@ impl Ticket {
                 return Err(Rejection::Forbidden);
             }
             let cost = price
-                .upper_bound(m.config.max_input_tokens, facts.output_cap)
+                .upper_bound(m.config.max_input_tokens, output_cap)
                 .map_err(|_| Rejection::Unavailable)?;
             let mut reservation = accounting.reserve(account, cost, tokens)?;
             let record = reservation.record_mut();
@@ -693,7 +736,7 @@ impl Ticket {
             self.reservation = Some(reservation);
         }
         self.model = Some(i);
-        self.output_cap = facts.output_cap;
+        self.output_cap = output_cap;
         Ok(())
     }
     pub(crate) fn begin_server_tool_run(&mut self) -> std::result::Result<(), Rejection> {
@@ -742,6 +785,10 @@ impl Ticket {
                 Outcome::Unsent
             };
             record.charge_peta = None;
+            if let Some(e) = &mut record.speech {
+                e.usage.complete = false;
+                e.usage.final_units = None;
+            }
         }
     }
     pub(crate) fn observe(&mut self, r: &BillingRecord, complete: bool) -> Result<()> {
@@ -841,10 +888,10 @@ fn inspect(
         crate::protocol::inspect_metered(protocol, v, stream, effective_model)
     })
 }
-pub(crate) fn inspect_chain(
+pub(crate) fn inspect_chain<T>(
     chain: &crate::buffer::BufferChain,
-    inspect: impl Fn(crate::json::Ref<'_>) -> Result<crate::protocol::MeteredRequest>,
-) -> Result<crate::protocol::MeteredRequest> {
+    inspect: impl Fn(crate::json::Ref<'_>) -> Result<T>,
+) -> Result<T> {
     thread_local! {static INPUT:std::cell::RefCell<Vec<u8>>=const{std::cell::RefCell::new(Vec::new())};}
     let inspect = |bytes: &[u8]| crate::json::with_slice(bytes, &inspect);
     let mut segments = chain.segments();

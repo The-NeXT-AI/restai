@@ -29,6 +29,7 @@ struct TrackedPart {
 struct TrackedItem {
     id: String,
     call: Option<(String, String)>,
+    reasoning: bool,
     args: String,
     args_done: bool,
     parts: Vec<TrackedPart>,
@@ -59,6 +60,27 @@ impl TrackedItem {
                 && string(v, "call_id")? == id
                 && string(v, "name")? == name
                 && string(v, "arguments")? == self.args)
+        } else if self.reasoning {
+            if v.at("type") != "reasoning" {
+                return Ok(false);
+            }
+            let parts = v
+                .at("summary")
+                .as_array()
+                .ok_or_else(|| invalid("Responses reasoning summary"))?;
+            if parts.len() != self.parts.len() {
+                return Ok(false);
+            }
+            for (raw, stored) in parts.iter().zip(&self.parts) {
+                let text = match &stored.value {
+                    Content::Reasoning { text, .. } => text.as_str(),
+                    _ => return Ok(false),
+                };
+                if raw.at("type") != "summary_text" || raw.at("text").as_str() != Some(text) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         } else {
             if v.at("type") != "message" || v.at("role") != "assistant" {
                 return Ok(false);
@@ -229,10 +251,13 @@ impl StreamDecoder for Decoder {
                     }
                     let raw = v.at("item");
                     let id = string(raw, "id")?;
-                    let call = match raw.at("type").as_str() {
-                        Some("message") if raw.at("role") == "assistant" && raw.at("content").as_array().is_some_and(|a| a.is_empty()) => None,
-                        Some("function_call") if raw.at("arguments") == "" => Some((string(raw,"call_id")?.to_owned(),string(raw,"name")?.to_owned())),
-                        _ => return Err(Error::Unsupported("Responses provider/reasoning/nonempty initial item requires native passthrough".into())),
+                    let (call, reasoning) = match raw.at("type").as_str() {
+                        Some("message") if raw.at("role") == "assistant" && raw.at("content").as_array().is_some_and(|a| a.is_empty()) => (None, false),
+                        Some("function_call") if raw.at("arguments") == "" => (Some((string(raw,"call_id")?.to_owned(),string(raw,"name")?.to_owned())), false),
+                        // Visible reasoning starts empty and fills through
+                        // summary part/delta events; encrypted state stays native.
+                        Some("reasoning") if raw.at("summary").as_array().is_some_and(|a| a.is_empty()) => (None, true),
+                        _ => return Err(Error::Unsupported("Responses provider/nonempty initial item requires native passthrough".into())),
                     };
                     self.retain(
                         id.len() + call.as_ref().map_or(0, |(id, name)| id.len() + name.len()),
@@ -249,6 +274,7 @@ impl StreamDecoder for Decoder {
                         TrackedItem {
                             id: id.into(),
                             call,
+                            reasoning,
                             args: String::new(),
                             args_done: false,
                             parts: Vec::new(),
@@ -330,6 +356,84 @@ impl StreamDecoder for Decoder {
                         .ok_or_else(|| invalid("unknown Responses done part"))?;
                     if !part.text_done || part.part_done || part.value != content {
                         return Err(invalid("Responses content_part.done mismatch"));
+                    }
+                    part.part_done = true;
+                }
+                "response.reasoning_summary_part.added" => {
+                    let p = index(v, "summary_index")?;
+                    if v.at("part").at("type") != "summary_text"
+                        || v.at("part").at("text").as_str() != Some("")
+                    {
+                        return Err(Error::Unsupported(
+                            "Responses initial reasoning summary must be empty text".into(),
+                        ));
+                    }
+                    let item = self.item(v)?;
+                    if item.call.is_some() || !item.reasoning || p != item.parts.len() {
+                        return Err(invalid("invalid Responses reasoning summary index"));
+                    }
+                    item.parts.push(TrackedPart {
+                        value: Content::Reasoning {
+                            text: String::new(),
+                            signature: None,
+                        },
+                        text_done: false,
+                        part_done: false,
+                    });
+                }
+                "response.reasoning_summary_text.delta" => {
+                    let text = string(v, "delta")?;
+                    self.retain(text.len())?;
+                    self.content |= !text.is_empty();
+                    let p = index(v, "summary_index")?;
+                    let part = self
+                        .item(v)?
+                        .parts
+                        .get_mut(p)
+                        .ok_or_else(|| invalid("unknown Responses reasoning summary part"))?;
+                    if part.text_done || part.part_done {
+                        return Err(invalid("Responses reasoning after done"));
+                    }
+                    match &mut part.value {
+                        Content::Reasoning { text: all, .. } => {
+                            all.push_str(text);
+                            out.push(Delta::Reasoning(text.into()));
+                        }
+                        _ => return Err(invalid("Responses reasoning type changed")),
+                    }
+                }
+                "response.reasoning_summary_text.done" => {
+                    let p = index(v, "summary_index")?;
+                    let part = self
+                        .item(v)?
+                        .parts
+                        .get_mut(p)
+                        .ok_or_else(|| invalid("unknown Responses reasoning done part"))?;
+                    let matches = match &part.value {
+                        Content::Reasoning { text, .. } => string(v, "text")? == text,
+                        _ => false,
+                    };
+                    if part.text_done || !matches {
+                        return Err(invalid("Responses reasoning done mismatch"));
+                    }
+                    part.text_done = true;
+                }
+                "response.reasoning_summary_part.done" => {
+                    let p = index(v, "summary_index")?;
+                    let text = v.at("part").at("text").as_str();
+                    let part = self
+                        .item(v)?
+                        .parts
+                        .get_mut(p)
+                        .ok_or_else(|| invalid("unknown Responses reasoning done part"))?;
+                    let matches = match &part.value {
+                        Content::Reasoning { text: all, .. } => {
+                            v.at("part").at("type") == "summary_text" && text == Some(all.as_str())
+                        }
+                        _ => false,
+                    };
+                    if !part.text_done || part.part_done || !matches {
+                        return Err(invalid("Responses reasoning part done mismatch"));
                     }
                     part.part_done = true;
                 }
@@ -435,6 +539,7 @@ pub(super) struct Encoder {
     tools: BTreeMap<usize, usize>,
     text: Option<usize>,
     refusal: Option<usize>,
+    reasoning: Option<usize>,
 }
 impl Encoder {
     pub(super) fn new(model: &str, max: usize) -> Self {
@@ -453,6 +558,7 @@ impl Encoder {
             tools: BTreeMap::new(),
             text: None,
             refusal: None,
+            reasoning: None,
         }
     }
     fn retain(&mut self, n: usize) -> Result<()> {
@@ -486,8 +592,27 @@ impl Encoder {
             Content::ToolCall { id, name, .. } => Ok(
                 json!({"type":"function_call","id":format!("fc_{}_{}",self.id,index),"status":if done{"completed"}else{"in_progress"},"call_id":id,"name":name,"arguments":if done{item.args.as_str()}else{""}}),
             ),
+            Content::Reasoning { text, .. } => Ok(
+                json!({"type":"reasoning","id":format!("rs_{}_{}",self.id,index),"summary":if done{vec![json!({"type":"summary_text","text":text})]}else{vec![]}}),
+            ),
             _ => Err(Error::Unsupported("Responses stream content".into())),
         }
+    }
+    /// Closes the active reasoning summary part (text.done + part.done). No-op
+    /// when no reasoning item is open; chat upstreams may omit ReasoningEnd
+    /// only when they never started reasoning.
+    fn close_reasoning(&mut self, out: &mut Vec<Event>) -> Result<()> {
+        let index = match self.reasoning.take() {
+            Some(index) => index,
+            None => return Ok(()),
+        };
+        let text = match &self.items[index].part {
+            Content::Reasoning { text, .. } => text.clone(),
+            _ => return Err(invalid("Responses reasoning slot corrupted")),
+        };
+        out.push(self.event("response.reasoning_summary_text.done", json!({"item_id":format!("rs_{}_{}",self.id,index),"output_index":index,"summary_index":0,"text":text}))?);
+        out.push(self.event("response.reasoning_summary_part.done", json!({"item_id":format!("rs_{}_{}",self.id,index),"output_index":index,"summary_index":0,"part":{"type":"summary_text","text":text}}))?);
+        Ok(())
     }
 }
 impl StreamEncoder for Encoder {
@@ -497,6 +622,56 @@ impl StreamEncoder for Encoder {
         }
         let mut out = Vec::new();
         match delta {
+            // Unsigned visible reasoning (chat-upstream reasoning_content
+            // deltas) surfaces as a native reasoning item with one
+            // summary_text part. Signed/redacted/structured reasoning holds
+            // opaque provider state and stays native-only.
+            Delta::Reasoning(text) => {
+                if !self.started || self.reason.is_some() {
+                    return Err(invalid("Responses reasoning outside active stream"));
+                }
+                self.retain(text.len())?;
+                let index = match self.reasoning {
+                    Some(index) => index,
+                    None => {
+                        if self.items.len() >= 128 {
+                            return Err(Error::Limit("Responses output items"));
+                        }
+                        let index = self.items.len();
+                        self.items.push(Item {
+                            output_index: index,
+                            part: Content::Reasoning {
+                                text: String::new(),
+                                signature: None,
+                            },
+                            args: String::new(),
+                        });
+                        self.reasoning = Some(index);
+                        self.text = None;
+                        self.refusal = None;
+                        out.push(self.event(
+                            "response.output_item.added",
+                            json!({"output_index":index,"item":self.item_value(index,false)?}),
+                        )?);
+                        out.push(self.event("response.reasoning_summary_part.added", json!({"item_id":format!("rs_{}_{}",self.id,index),"output_index":index,"summary_index":0,"part":{"type":"summary_text","text":""}}))?);
+                        index
+                    }
+                };
+                if let Content::Reasoning { text: all, .. } = &mut self.items[index].part {
+                    all.push_str(&text);
+                } else {
+                    return Err(invalid("Responses reasoning slot corrupted"));
+                }
+                out.push(self.event("response.reasoning_summary_text.delta", json!({"item_id":format!("rs_{}_{}",self.id,index),"output_index":index,"summary_index":0,"delta":text}))?);
+            }
+            Delta::ReasoningEnd => self.close_reasoning(&mut out)?,
+            Delta::ReasoningSignature(_)
+            | Delta::RedactedThinking(_)
+            | Delta::ReasoningDetails(_) => {
+                return Err(Error::Unsupported(
+                    "reasoning stream needs native provider events".into(),
+                ));
+            }
             Delta::Start { id, model, usage } => {
                 if self.started {
                     return Err(invalid("duplicate Responses start"));
@@ -532,6 +707,7 @@ impl StreamEncoder for Encoder {
                 if !self.started || self.reason.is_some() {
                     return Err(invalid("Responses text outside active stream"));
                 }
+                self.close_reasoning(&mut out)?;
                 self.retain(text.len())?;
                 let index = if let Some(index) = if refusal { self.refusal } else { self.text } {
                     index
@@ -578,6 +754,7 @@ impl StreamEncoder for Encoder {
                 {
                     return Err(invalid("Responses invalid tool start"));
                 }
+                self.close_reasoning(&mut out)?;
                 self.retain(id.len() + name.len())?;
                 let i = self.items.len();
                 self.text = None;
@@ -638,6 +815,20 @@ impl StreamEncoder for Encoder {
                             done[if refusal { "refusal" } else { "text" }] = json!(text);
                             out.push(self.event(&format!("response.{kind}.done"), done)?);
                             out.push(self.event("response.content_part.done",json!({"item_id":format!("msg_{}_{}",self.id,i),"output_index":i,"content_index":0,"part":if refusal {json!({"type":"refusal","refusal":text})} else {json!({"type":"output_text","text":text,"annotations":[]})}}))?);
+                            canonical.push(content);
+                        }
+                        content @ Content::Reasoning { .. } => {
+                            let text = match &content {
+                                Content::Reasoning { text, .. } => text.clone(),
+                                _ => unreachable!(),
+                            };
+                            // An upstream that never sent ReasoningEnd still
+                            // needs the summary part closed before item.done.
+                            if self.reasoning == Some(index) {
+                                self.reasoning = None;
+                                out.push(self.event("response.reasoning_summary_text.done", json!({"item_id":format!("rs_{}_{}",self.id,i),"output_index":i,"summary_index":0,"text":text}))?);
+                                out.push(self.event("response.reasoning_summary_part.done", json!({"item_id":format!("rs_{}_{}",self.id,i),"output_index":i,"summary_index":0,"part":{"type":"summary_text","text":text}}))?);
+                            }
                             canonical.push(content);
                         }
                         Content::ToolCall { id, name, .. } => {

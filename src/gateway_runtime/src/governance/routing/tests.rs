@@ -120,6 +120,29 @@ fn client_errors_do_not_open_circuit_but_429_honors_retry_after() {
     assert_eq!(r.status()[0].circuit, "open");
     assert_eq!(r.select(0, "alias").unwrap().lease.id().as_ref(), "b");
 }
+#[test]
+fn byok_429_never_creates_shared_circuit_debt() {
+    let mut c = config();
+    c.routing.models[0].strategy = "priority".into();
+    c.routing.deployments[0].byok = true;
+    c.observability.enabled = true;
+    c.observability.usage = true;
+    c.byok = Some(Arc::new(crate::config::ByokConfig::default()));
+    let bank = StateBank::default();
+    let r = prepare(&c, &bank);
+    let mut s = r.select(0, "alias").unwrap();
+    s.lease.dispatched();
+    s.lease.rejected(
+        http::StatusCode::TOO_MANY_REQUESTS,
+        Some(&http::HeaderValue::from_static("60")),
+    );
+    s.lease.finish(crate::state::Phase::Failed);
+    drop(s);
+    let next = prepare(&c, &bank);
+    assert_eq!(next.status()[0].failures, 0);
+    assert_eq!(next.status()[0].circuit, "closed");
+    assert_eq!(next.select(0, "alias").unwrap().lease.id().as_ref(), "a");
+}
 struct Last;
 impl DeploymentSelector for Last {
     fn name(&self) -> &str {

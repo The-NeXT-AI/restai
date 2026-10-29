@@ -68,6 +68,8 @@ pub struct AccountingConfig {
     pub models: Vec<ModelConfig>,
     #[serde(default)]
     pub video_models: Vec<super::VideoModelConfig>,
+    #[serde(default)]
+    pub speech_models: Vec<super::SpeechModelConfig>,
     #[serde(default = "default_video_tasks")]
     pub max_video_tasks: usize,
     #[serde(default = "default_pending")]
@@ -211,7 +213,7 @@ impl AccessConfig {
             if a.journal.as_os_str().is_empty()
                 || a.accounts.is_empty()
                 || a.accounts.len() > 100_000
-                || (a.models.is_empty() && a.video_models.is_empty())
+                || (a.models.is_empty() && a.video_models.is_empty() && a.speech_models.is_empty())
                 || a.video_models.len() > 4096
                 || !(1..=1_000_000).contains(&a.max_video_tasks)
                 || a.models.len() > 4096
@@ -249,6 +251,7 @@ impl AccessConfig {
                 return Err(fail("funded access requires registered account bindings"));
             }
             super::accounting::video::validate_models(a)?;
+            super::speech::validate_models(a)?;
             let mut models = HashSet::new();
             for m in &a.models {
                 if !models.insert(&m.model)

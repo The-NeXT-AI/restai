@@ -1,3 +1,4 @@
+# Requires: cargo run --features local-tokenizers -- -c src/core/examples/count-tokens.toml
 # Fully offline local-tokenizer demo. The tiny tokenizer is a test fixture,
 # NOT a tokenizer for any production model. Replace paths/model with your model.
 listen = "127.0.0.1:8080"

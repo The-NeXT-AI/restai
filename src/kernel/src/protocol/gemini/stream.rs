@@ -124,15 +124,25 @@ impl Decoder {
                         let fields = part
                             .as_object()
                             .ok_or_else(|| protocol("Gemini part must be object"))?;
-                        if fields.keys().count() != 1 {
+                        if part.get("thought").is_some_and(|b| !b.is_boolean()) {
+                            return Err(protocol("thought must be boolean"));
+                        }
+                        if fields.keys().filter(|k| *k != "thought").count() != 1 {
                             return Err(protocol("Gemini part needs exactly one data field"));
                         }
                         for key in fields.keys() {
-                            if !["text", "functionCall", "functionResponse"].contains(&key) {
+                            if !["text", "functionCall", "functionResponse", "thought"]
+                                .contains(&key)
+                            {
                                 return Err(protocol(format!("unsupported Gemini part {key}")));
                             }
                         }
-                        if let Some(t) = part.get("text") {
+                        if part.at("thought").as_bool() == Some(true) {
+                            let text = string(part, "text")?;
+                            self.content_seen |= !text.is_empty();
+                            out.push(Delta::Reasoning(text));
+                            out.push(Delta::ReasoningEnd);
+                        } else if let Some(t) = part.get("text") {
                             out.text(
                                 t.as_str()
                                     .ok_or_else(|| protocol("Gemini text must be string"))?,
@@ -439,6 +449,24 @@ impl StreamEncoder for Encoder {
                 });
             }
             Delta::Text(t) => return self.encode_text(&t),
+            Delta::Reasoning(text) => {
+                if !self.started || self.reason.is_some() {
+                    return Err(protocol("reasoning outside active stream"));
+                }
+                out.push(self.gemini(vec![json!({"text":text,"thought":true})], None, false)?);
+            }
+            Delta::ReasoningEnd => {
+                if !self.started || self.reason.is_some() {
+                    return Err(protocol("reasoning end outside active stream"));
+                }
+            }
+            Delta::ReasoningSignature(_)
+            | Delta::RedactedThinking(_)
+            | Delta::ReasoningDetails(_) => {
+                return Err(Error::Unsupported(
+                    "opaque reasoning has no lossless Gemini stream mapping".into(),
+                ));
+            }
             Delta::Refusal(_) => {
                 return Err(Error::Unsupported(
                     "target protocol has no lossless refusal delta".into(),

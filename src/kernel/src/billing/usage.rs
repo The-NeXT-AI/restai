@@ -20,6 +20,14 @@ pub(crate) fn count(value: crate::json::Ref<'_>, key: &str) -> Result<Option<u64
     }
 }
 
+/// Cache writes attributed to an explicit TTL tier (Anthropic-style 5m/1h).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CacheWriteUse {
+    pub ttl_seconds: u64,
+    pub tokens: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct BillingRecord {
@@ -27,6 +35,13 @@ pub struct BillingRecord {
     pub output_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
+    /// TTL-attributed cache writes for pricebooks with per-TTL write tiers.
+    pub cache_write_ttls: Option<Vec<CacheWriteUse>>,
+    /// Media metering: final billable units (images/seconds/minutes/hours or
+    /// characters) after the gateway's rounding/doubling rules, plus the
+    /// pricing tier key (resolution/quality). Mutually exclusive with tokens.
+    pub units: Option<u64>,
+    pub tier: Option<String>,
     /// Decimal text, not floating-point money. The gateway does not price tokens.
     pub amount: Option<String>,
     pub currency: Option<String>,
@@ -45,6 +60,9 @@ impl BillingRecord {
             output_tokens,
             cached_input_tokens,
             cache_creation_input_tokens,
+            cache_write_ttls,
+            units,
+            tier,
             amount,
             currency
         );
@@ -66,6 +84,10 @@ impl BillingRecord {
             "gemini-interactions" => {
                 crate::protocol::interactions::observe_billing_ref(self, value)
             }
+            #[cfg(feature = "protocol-typesafe")]
+            "typesafe-systemone" => {
+                crate::protocol::operations::typesafe::observe_billing_ref(self, value)
+            }
             _ => Ok(()),
         }
     }
@@ -80,6 +102,7 @@ impl BillingRecord {
                 "anthropic",
                 "gemini",
                 "gemini-interactions",
+                "typesafe-systemone",
             ]
             .contains(&protocol)
         {
@@ -102,6 +125,10 @@ impl BillingRecord {
             #[cfg(feature = "protocol-gemini")]
             "gemini-interactions" => crate::json::with_slice(data, |v| {
                 crate::protocol::interactions::observe_billing_ref(self, v)
+            }),
+            #[cfg(feature = "protocol-typesafe")]
+            "typesafe-systemone" => crate::json::with_slice(data, |v| {
+                crate::protocol::operations::typesafe::observe_billing_ref(self, v)
             }),
             _ => Ok(()),
         }

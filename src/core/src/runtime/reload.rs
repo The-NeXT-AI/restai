@@ -252,31 +252,33 @@ async fn write_reply(socket: &mut TcpStream, reply: Reply) -> Result<()> {
 }
 
 /// Run a file-backed instance with a reload endpoint beside its configuration.
-pub async fn run_config(path: impl AsRef<Path>) -> Result<()> {
-    let path = absolute_config(path.as_ref())?;
-    let signals = platform::ShutdownSignals::new()?;
-    let (config, registry) = load_config(&path).await?;
-    config.validate_secrets()?;
-    let resources = Resources::new(&config);
-    let gateways = (0..config.workers)
-        .map(|_| Gateway::prepare(config.clone(), registry.clone(), resources.clone(), None))
-        .collect::<Result<Vec<_>>>()?;
-    for gateway in &gateways {
-        gateway.commit_prepared_state();
+/// Merge the portal's provider catalog into a fresh TOML config; with no
+/// catalog yet, portal_models entries drop out entirely (fail-closed).
+fn apply_portal_catalog(config: &mut Config, resources: &Resources) -> Result<()> {
+    if !config.wants_portal_catalog() {
+        return Ok(());
     }
-    let listener = platform::bind_listener(config.listen)?;
-    let snapshots = Arc::new(arc_swap::ArcSwap::from_pointee(gateways));
-    let control = ControlServer::bind(&path).await?;
-    run_prepared(
-        snapshots.clone(),
-        listener,
-        control.serve(path, snapshots, signals.wait()),
-    )
-    .await
+    let catalog = resources.portal().and_then(|portal| portal.last_catalog());
+    match catalog {
+        Some(catalog) => config.apply_portal_catalog(&catalog),
+        None => config.apply_portal_catalog(&empty_portal_catalog()),
+    }
 }
-async fn replace_config(path: &Path, snapshots: &GatewaySnapshots) -> Result<()> {
-    let (config, registry) = load_config(path).await?;
-    config.validate_secrets()?;
+fn empty_portal_catalog() -> restai_gateway_runtime::Catalog {
+    restai_gateway_runtime::Catalog {
+        version: "boot-unsynced".into(),
+        control: None,
+        providers: Vec::new(),
+        models: Vec::new(),
+    }
+}
+
+/// Prepare all workers from a validated config and swap the live generation.
+async fn swap_generation(
+    config: Config,
+    registry: Registry,
+    snapshots: &GatewaySnapshots,
+) -> Result<()> {
     let current = snapshots.load()[0].clone();
     let old = current.config();
     for (name, changed) in [
@@ -299,8 +301,6 @@ async fn replace_config(path: &Path, snapshots: &GatewaySnapshots) -> Result<()>
             )));
         }
     }
-    // Preparation is all-or-nothing. Keep the SAME admission semaphores so old
-    // SSE streams continue counting against the new generation's global limits.
     let previous_workers = snapshots.load_full();
     let next = previous_workers
         .iter()
@@ -319,6 +319,117 @@ async fn replace_config(path: &Path, snapshots: &GatewaySnapshots) -> Result<()>
     let previous = snapshots.swap(Arc::new(next));
     drop(previous);
     Ok(())
+}
+
+pub async fn run_config(path: impl AsRef<Path>) -> Result<()> {
+    let path = absolute_config(path.as_ref())?;
+    let signals = platform::ShutdownSignals::new()?;
+    let (config, registry) = load_config(&path).await?;
+    config.validate_secrets()?;
+    let resources = Resources::new(&config);
+    // The boot generation merges the portal catalog (empty until the first
+    // sync: portal_models entries drop out fail-closed, never dial placeholders).
+    let mut boot = config.clone();
+    apply_portal_catalog(&mut boot, &resources)?;
+    let gateways = (0..config.workers)
+        .map(|_| Gateway::prepare(boot.clone(), registry.clone(), resources.clone(), None))
+        .collect::<Result<Vec<_>>>()?;
+    for gateway in &gateways {
+        gateway.commit_prepared_state();
+    }
+    let listener = platform::bind_listener(config.listen)?;
+    let snapshots = Arc::new(arc_swap::ArcSwap::from_pointee(gateways));
+    wire_catalog_applier(&path, &resources, &snapshots);
+    let control = ControlServer::bind(&path).await?;
+    run_prepared(
+        snapshots.clone(),
+        listener,
+        control.serve(path, snapshots, signals.wait()),
+    )
+    .await
+}
+
+/// Portal catalog changes rebuild a generation from the CURRENT TOML and swap
+/// it in atomically; in-flight requests keep the old snapshot. Unchanged
+/// versions and failures keep the previous generation.
+fn wire_catalog_applier(path: &Path, resources: &Resources, snapshots: &GatewaySnapshots) {
+    let Some(portal) = resources.portal() else {
+        return;
+    };
+    // One bounded latest-value slot, rather than an unbounded task per notification.
+    let (updates, mut pending) =
+        tokio::sync::watch::channel(None::<Arc<restai_gateway_runtime::Catalog>>);
+    let weak_portal = Arc::downgrade(&portal);
+    let weak_snapshots = Arc::downgrade(snapshots);
+    let path = path.to_path_buf();
+    tokio::spawn(async move {
+        let mut applied = None::<String>;
+        while pending.changed().await.is_ok() {
+            let Some(catalog) = pending.borrow_and_update().clone() else {
+                continue;
+            };
+            let (Some(portal), Some(snapshots)) = (weak_portal.upgrade(), weak_snapshots.upgrade())
+            else {
+                break;
+            };
+            let resources = snapshots.load()[0].resources.clone();
+            let _serial = resources.reload.lock().await;
+            if portal
+                .last_catalog()
+                .is_none_or(|latest| latest.version != catalog.version)
+            {
+                continue;
+            }
+            if applied.as_deref() == Some(&catalog.version) {
+                portal.catalog_result(&catalog, true);
+                continue;
+            }
+            let merged = async {
+                let (mut config, registry) = load_config(&path).await?;
+                config.apply_portal_catalog(&catalog)?;
+                if portal
+                    .last_catalog()
+                    .is_none_or(|latest| latest.version != catalog.version)
+                {
+                    return Ok(false);
+                }
+                swap_generation(config, registry, &snapshots).await?;
+                Ok::<_, Error>(true)
+            }
+            .await;
+            match merged {
+                Ok(true) => {
+                    applied = Some(catalog.version.clone());
+                    portal.catalog_result(&catalog, true);
+                    tracing::info!(version=%catalog.version,"portal catalog applied");
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    portal.catalog_result(&catalog, false);
+                    tracing::warn!(%error,"portal catalog swap rejected; previous generation retained");
+                }
+            }
+        }
+    });
+    let applier = Arc::new(move |catalog: &Arc<restai_gateway_runtime::Catalog>| {
+        updates.send_replace(Some(catalog.clone()));
+    });
+    portal.set_catalog_applier(applier.clone());
+    if let Some(catalog) = portal.last_catalog() {
+        applier(&catalog);
+    }
+}
+
+async fn replace_config(path: &Path, snapshots: &GatewaySnapshots) -> Result<()> {
+    let resources = snapshots.load()[0].resources.clone();
+    let _serial = resources.reload.lock().await;
+    let (mut config, registry) = load_config(path).await?;
+    config.validate_secrets()?;
+    // TOML reloads keep the portal catalog overlay: re-apply the last snapshot
+    // so portal_models entries never regress to the unsynced placeholder.
+    let resources = snapshots.load()[0].resources.clone();
+    apply_portal_catalog(&mut config, &resources)?;
+    swap_generation(config, registry, snapshots).await
 }
 
 /// Ask the instance associated with this path to reload, and await its result.

@@ -40,10 +40,15 @@ fn json_conversion_and_cached_usage_with_exact_decimal_pricing() {
     let mut c = config("anthropic");
     c.pricing = Some(Pricing {
         currency: "USD".into(),
-        input_per_million: "2".into(),
-        output_per_million: "8".into(),
+        input_per_million: Some("2".into()),
+        output_per_million: Some("8".into()),
         cached_input_per_million: Some("0.5".into()),
         cache_creation_per_million: None,
+        cache_writes: None,
+        context_tiers: None,
+        media_tiers: None,
+        max_units: None,
+        minimum_units: None,
     });
     let mut s = Session::new(c).unwrap();
     let plan = s.prepare_request(&request(false)).unwrap();
@@ -216,10 +221,15 @@ fn estimates_use_checked_integer_math_not_float_and_reject_invalid_rates() {
         let mut c = config("openai");
         c.pricing = Some(Pricing {
             currency: "USD".into(),
-            input_per_million: rate.into(),
-            output_per_million: "1".into(),
+            input_per_million: Some(rate.into()),
+            output_per_million: Some("1".into()),
             cached_input_per_million: None,
             cache_creation_per_million: None,
+            cache_writes: None,
+            context_tiers: None,
+            media_tiers: None,
+            max_units: None,
+            minimum_units: None,
         });
         assert!(Session::new(c).is_err());
     }

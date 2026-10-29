@@ -21,11 +21,29 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             "tool_choice",
             "stream_options",
             "n",
+            "thinking",
+            "reasoning_effort",
+            "reasoning_split",
+            "enable_thinking",
+            "thinking_budget",
+            "reasoning",
         ],
     )?;
     if v.get("n").is_some() && v.at("n") != 1 {
         return Err(unsupported("n != 1"));
     }
+    r.reasoning = super::super::reasoning::decode(
+        v,
+        "openai",
+        &[
+            "thinking",
+            "reasoning_effort",
+            "reasoning_split",
+            "enable_thinking",
+            "thinking_budget",
+            "reasoning",
+        ],
+    )?;
     r.model = string(v, "model")?;
     if v.get("max_tokens").is_some() && v.get("max_completion_tokens").is_some() {
         return Err(Error::Invalid("specify only one token limit".into()));
@@ -48,11 +66,24 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
         };
     }
     for m in array(v, "messages")? {
-        allowed(m, &["role", "content", "tool_calls", "tool_call_id"])?;
+        allowed(
+            m,
+            &[
+                "role",
+                "content",
+                "tool_calls",
+                "tool_call_id",
+                "reasoning_content",
+                "reasoning",
+                "reasoning_details",
+            ],
+        )?;
         let role = string(m, "role")?;
         if !["system", "user", "assistant", "tool"].contains(&role.as_str()) {
             return Err(unsupported(format!("role {role}")));
         }
+        let mut reasoning = Vec::new();
+        super::super::reasoning::chat_content(m, &mut reasoning)?;
         let cv = m.at("content");
         let mut content = if cv.is_array() {
             cv.as_array()
@@ -94,7 +125,11 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
                 });
             }
         }
-        r.messages.push(Message { role, content });
+        reasoning.append(&mut content);
+        r.messages.push(Message {
+            role,
+            content: reasoning,
+        });
     }
     if let Some(tools) = v.get("tools") {
         for t in tools
@@ -119,6 +154,13 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     let mut v = json!({});
     let mut messages = Vec::new();
     for m in &r.messages {
+        let fields = super::super::reasoning::chat_fields(&m.content)?;
+        if !fields.as_object().expect("object").is_empty() && m.role != "assistant" {
+            return Err(Error::Invalid(
+                "reasoning must be in assistant messages".into(),
+            ));
+        }
+        let message_start = messages.len();
         let mut text = String::new();
         if m.content
             .iter()
@@ -130,6 +172,9 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
                     Content::Text(t) => json!({"type":"text","text":t}),
                     Content::Media(media) => super::super::media::encode_openai(media, false)?,
                     Content::Refusal(t) => json!({"type":"refusal","refusal":t}),
+                    Content::Reasoning { .. }
+                    | Content::RedactedThinking(_)
+                    | Content::ReasoningDetails(_) => continue,
                     _ => {
                         return Err(Error::Unsupported(
                             "mixed media/tool message must use distinct messages".into(),
@@ -137,7 +182,11 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
                     }
                 });
             }
-            messages.push(json!({"role":m.role,"content":parts}));
+            let mut msg = json!({"role":m.role,"content":parts});
+            msg.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            messages.push(msg);
             continue;
         }
         let mut calls = Vec::new();
@@ -153,6 +202,7 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         let before = messages.len();
         for c in &m.content {
             match c {
+            Content::Reasoning{..}|Content::RedactedThinking(_)|Content::ReasoningDetails(_)=>{},
             Content::Text(t)=>text.push_str(t),
             Content::Media(_)|Content::Refusal(_)=>unreachable!("handled media branch"),
             Content::ToolCall{id,name,arguments}=>calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::json::to_string(arguments)?}})),
@@ -163,6 +213,10 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         if messages.len() == before {
             messages.push(json!({"role":m.role,"content":""}));
         }
+        messages[message_start]
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
     }
     v["model"] = json!(r.model);
     v["messages"] = json!(messages);
@@ -191,5 +245,6 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         v["stream_options"] = json!({"include_usage":true});
     }
 
+    super::super::reasoning::encode(&r.reasoning, "openai", &mut v)?;
     Ok(v)
 }

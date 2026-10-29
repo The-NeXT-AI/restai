@@ -71,10 +71,15 @@ jobs:
           key: release-${{ matrix.target }}
       - name: Stamp all local packages and lock entries
         run: python scripts/release.py stamp --version "$RELEASE_VERSION"
-      - name: Build CLI, gateway Embed and native client C ABI
+      - name: Build full-featured gateway Embed and native client C ABI
         run: |
-          cargo build --locked --release --target "$RELEASE_TARGET" -p restai -p restai-embed -p restai-client-embed-ffi --all-features --message-format=json-render-diagnostics |
+          cargo build --locked --release --target "$RELEASE_TARGET" -p restai-embed -p restai-client-embed-ffi --all-features --message-format=json-render-diagnostics |
             tee "$RUNNER_TEMP/release-build.jsonl"
+      # A separate Cargo invocation prevents SDK features from unifying into the CLI.
+      - name: Build CLI with default features (local tokenizers remain opt-in)
+        run: |
+          cargo build --locked --release --target "$RELEASE_TARGET" -p restai --bin restai --message-format=json-render-diagnostics |
+            tee -a "$RUNNER_TEMP/release-build.jsonl"
       - name: Test native Embed API and client ABI on the actual architecture
         run: cargo test --locked --release --target "$RELEASE_TARGET" -p restai-gateway-runtime -p restai-client-embed-ffi --all-features --test public_api --test abi
       - name: Package platform-specific CLI, Rust Embed and C libraries
@@ -112,12 +117,12 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: release-wasm
+          cache-bin: false
       - name: Stamp release version
         run: python scripts/release.py stamp --version "$RELEASE_VERSION"
       - name: Fetch locked workspace dependencies before offline boundary checks
         run: cargo fetch --locked
-      - name: Install matching wasm-bindgen CLI
-        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
+      - uses: ./.github/actions/setup-wasm-bindgen
       - name: Build and test release baseline WASM
         env:
           RESTAI_WASM_ARTIFACT: ${{ github.workspace }}/target/client_embed/release

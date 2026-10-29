@@ -9,7 +9,8 @@ readme = "README.md"
 
 [features]
 default = ["protocols"]
-protocols = ["protocol-openai", "protocol-anthropic", "protocol-gemini"]
+protocols = ["protocol-openai", "protocol-anthropic", "protocol-gemini", "protocol-typesafe"]
+protocol-typesafe = []
 protocol-openai = []
 protocol-anthropic = []
 protocol-gemini = []

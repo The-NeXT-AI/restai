@@ -353,12 +353,16 @@ impl Loaded {
         limit: usize,
     ) -> Result<u64> {
         let canonical = counting::canonical(protocol, body, model)?;
-        if canonical
-            .messages
-            .iter()
-            .flat_map(|m| &m.content)
-            .any(|c| matches!(c, Content::Media(_) | Content::Refusal(_)))
-        {
+        if canonical.messages.iter().flat_map(|m| &m.content).any(|c| {
+            matches!(
+                c,
+                Content::Media(_)
+                    | Content::Refusal(_)
+                    | Content::Reasoning { .. }
+                    | Content::RedactedThinking(_)
+                    | Content::ReasoningDetails(_)
+            )
+        }) {
             return Err(Error::Unsupported("local tokenizer supports text and client function tools, not media or hidden provider state".into()));
         }
         let (messages, tools) = if protocol == CountProtocol::Openai {

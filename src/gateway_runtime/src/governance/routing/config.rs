@@ -14,7 +14,52 @@ pub struct RoutingConfig {
     pub deployments: Vec<DeploymentConfig>,
     pub models: Vec<ModelRoute>,
     pub quotas: Vec<QuotaConfig>,
+    pub binding: Option<BindingConfig>,
+    pub policies: Vec<RoutingPolicyConfig>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BindingConfig {
+    pub path: std::path::PathBuf,
+    pub host_managed_identity: bool,
+    pub namespace: String,
+    pub capacity: usize,
+    pub queue_capacity: usize,
+    pub max_inflight_loads: usize,
+    pub max_waiters_per_key: usize,
+    pub store_timeout_ms: u64,
+    pub batch_size: usize,
+    pub manual_channel_header: String,
+}
+impl Default for BindingConfig {
+    fn default() -> Self {
+        Self {
+            path: "state/routing-bindings.sqlite3".into(),
+            host_managed_identity: false,
+            namespace: "default".into(),
+            capacity: 100_000,
+            queue_capacity: 1024,
+            max_inflight_loads: 1024,
+            max_waiters_per_key: 64,
+            store_timeout_ms: 1000,
+            batch_size: 64,
+            manual_channel_header: "x-restai-upstream".into(),
+        }
+    }
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingPolicyConfig {
+    pub name: String,
+    pub selector: String,
+    #[serde(default)]
+    pub options: serde_json::Value,
+    pub binding: Option<String>,
+    #[serde(default)]
+    pub migrate_on: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentConfig {
@@ -25,6 +70,9 @@ pub struct DeploymentConfig {
     /// Optional provider/deployment-scoped authorization and price identity.
     pub metering_model: Option<String>,
     pub api_key_env: Option<String>,
+    /// Channel uses the caller-supplied BYOK key instead of static credentials.
+    #[serde(default)]
+    pub byok: bool,
     #[serde(default = "one")]
     pub weight: u32,
     #[serde(default = "capacity")]
@@ -81,8 +129,107 @@ impl RoutingConfig {
         if self.deployments.len() > 4096 || self.models.len() > 65536 {
             return Err(Error::Config("routing table capacity exceeded".into()));
         }
-        if self.quotas.len() > 4096 {
+        if self.quotas.len() > 4096 || self.policies.len() > 4096 {
             return Err(Error::Config("too many upstream quotas".into()));
+        }
+        if let Some(b) = &self.binding {
+            if b.path.as_os_str().is_empty()
+                || b.namespace.is_empty()
+                || b.namespace.len() > 128
+                || !(1..=10_000_000).contains(&b.capacity)
+                || !(1..=65536).contains(&b.queue_capacity)
+                || !(1..=65536).contains(&b.max_inflight_loads)
+                || !(1..=4096).contains(&b.max_waiters_per_key)
+                || !(1..=60000).contains(&b.store_timeout_ms)
+                || !(1..=1024).contains(&b.batch_size)
+            {
+                return Err(Error::Config("invalid routing binding limits".into()));
+            }
+            for protected in c
+                .observability
+                .report_file
+                .iter()
+                .chain(
+                    c.access
+                        .iter()
+                        .filter_map(|a| a.accounting.as_ref())
+                        .map(|a| &a.journal),
+                )
+                .chain(c.portal.iter().map(|p| &p.journal))
+                .map(std::path::PathBuf::as_path)
+                .chain(c.logging.file_paths())
+            {
+                if same_path(&b.path, protected) {
+                    return Err(Error::Config(
+                        "routing bindings must not share financial or log files".into(),
+                    ));
+                }
+            }
+            let header = http::header::HeaderName::from_bytes(b.manual_channel_header.as_bytes())
+                .map_err(|_| Error::Config("invalid manual channel header".into()))?;
+            if matches!(
+                header.as_str(),
+                "authorization"
+                    | "cookie"
+                    | "host"
+                    | "content-type"
+                    | "content-length"
+                    | "x-api-key"
+                    | "x-goog-api-key"
+                    | "x-restai-upstream-key"
+                    | "x-restai-upstream-origin"
+            ) {
+                return Err(Error::Config("reserved manual channel header".into()));
+            }
+            if c.access.is_none()
+                && c.portal.is_none()
+                && c.gateway_api_key_env.is_none()
+                && !b.host_managed_identity
+            {
+                return Err(Error::Config(
+                    "routing binding requires authenticated API key identity".into(),
+                ));
+            }
+        }
+        let mut policies = HashMap::new();
+        for p in &self.policies {
+            if p.name.is_empty()
+                || p.name.len() > 128
+                || matches!(
+                    p.name.as_str(),
+                    "weighted" | "least_inflight" | "priority" | "fixed"
+                )
+                || policies.insert(p.name.as_str(), p).is_some()
+                || registry.selector(&p.name).is_ok()
+                || registry.strategy(&p.name).is_ok()
+                || p.binding.as_deref().is_some_and(|s| s != "api_key_model")
+                || p.migrate_on
+                    .iter()
+                    .any(|s| !matches!(s.as_str(), "circuit_open" | "deployment_invalid"))
+                || (p.binding.is_some() && self.binding.is_none())
+            {
+                return Err(Error::Config("invalid/duplicate routing policy".into()));
+            }
+            if !matches!(
+                p.selector.as_str(),
+                "weighted" | "least_inflight" | "priority" | "fixed"
+            ) && registry.selector(&p.selector).is_err()
+            {
+                registry.strategy(&p.selector)?;
+            }
+            if p.selector == "fixed"
+                && p.options
+                    .get("deployment")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none()
+            {
+                return Err(Error::Config(
+                    "fixed policy requires options.deployment".into(),
+                ));
+            }
+            if p.selector == "fixed" && (!p.migrate_on.is_empty() || p.binding.is_some()) {
+                return Err(Error::Config("fixed policy cannot migrate or bind".into()));
+            }
         }
         let mut quotas = HashMap::new();
         for q in &self.quotas {
@@ -190,6 +337,7 @@ impl RoutingConfig {
             }
             adapter.upstream_urls(url, d.model.as_deref())?;
         }
+        let mut bound_models: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut expanded = HashSet::new();
         let mut keys = HashSet::new();
         for m in &self.models {
@@ -206,7 +354,35 @@ impl RoutingConfig {
                 m.strategy.as_str(),
                 "weighted" | "least_inflight" | "priority"
             ) {
-                registry.selector(&m.strategy)?;
+                if let Some(policy) = policies.get(m.strategy.as_str()) {
+                    if policy.selector == "fixed"
+                        && !m.deployments.iter().any(|d| {
+                            Some(d.as_str())
+                                == policy
+                                    .options
+                                    .get("deployment")
+                                    .and_then(serde_json::Value::as_str)
+                        })
+                    {
+                        return Err(Error::Config(
+                            "fixed deployment is outside model group".into(),
+                        ));
+                    }
+                } else {
+                    registry.selector(&m.strategy)?;
+                }
+            }
+            if policies
+                .get(m.strategy.as_str())
+                .is_some_and(|p| p.binding.is_some())
+            {
+                let mut members: Vec<_> = m.deployments.iter().map(String::as_str).collect();
+                members.sort_unstable();
+                if let Some(old) = bound_models.insert(&m.model, members.clone())
+                    && old != members
+                {
+                    return Err(Error::Config("same bound public model must use compatible deployment sets across endpoints".into()));
+                }
             }
             let mut seen = HashSet::new();
             for id in &m.deployments {
@@ -225,4 +401,39 @@ impl RoutingConfig {
         }
         Ok(())
     }
+}
+
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    fn normalize(p: &std::path::Path) -> std::path::PathBuf {
+        let p = if p.is_absolute() {
+            p.to_owned()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(p)
+        };
+        if let Ok(p) = p.canonicalize() {
+            return p;
+        }
+        let mut out = std::path::PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => (),
+                _ => out.push(c.as_os_str()),
+            }
+        }
+        out
+    }
+    if normalize(a) == normalize(b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (a.metadata(), b.metadata()) {
+            return a.dev() == b.dev() && a.ino() == b.ino();
+        }
+    }
+    false
 }

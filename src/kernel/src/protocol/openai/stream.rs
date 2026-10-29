@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 pub struct Decoder {
+    reasoning_open: bool,
     content_seen: bool,
     observe_content: bool,
     billing: Option<crate::billing::BillingRecord>,
@@ -24,6 +25,7 @@ pub struct Decoder {
 impl Decoder {
     pub fn new(max: usize) -> Self {
         Self {
+            reasoning_open: false,
             content_seen: false,
             observe_content: false,
             billing: None,
@@ -117,10 +119,48 @@ impl Decoder {
             let d = choice.at("delta");
             if let Some(fields) = d.as_object() {
                 for key in fields.keys() {
-                    if !["role", "content", "tool_calls", "refusal"].contains(&key) {
+                    if ![
+                        "role",
+                        "content",
+                        "tool_calls",
+                        "refusal",
+                        "reasoning_content",
+                        "reasoning",
+                        "reasoning_details",
+                    ]
+                    .contains(&key)
+                    {
                         return Err(protocol(format!("unsupported OpenAI delta field {key}")));
                     }
                 }
+            }
+            let mut reasoning = Vec::new();
+            super::super::reasoning::chat_content(d, &mut reasoning)?;
+            if self.finished && !reasoning.is_empty() {
+                return Err(protocol("reasoning after finish_reason"));
+            }
+            for part in reasoning {
+                match part {
+                    super::super::Content::Reasoning { text, .. } => {
+                        self.content_seen |= !text.is_empty();
+                        self.reasoning_open = true;
+                        out.push(Delta::Reasoning(text));
+                    }
+                    super::super::Content::ReasoningDetails(details) => {
+                        self.content_seen |= !details.is_empty();
+                        out.push(Delta::ReasoningDetails(details));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if self.reasoning_open
+                && (d.at("content").as_str().is_some_and(|s| !s.is_empty())
+                    || d.get("refusal").is_some_and(|v| !v.is_null())
+                    || d.at("tool_calls").as_array().is_some_and(|a| !a.is_empty())
+                    || choice.at("finish_reason").is_string())
+            {
+                self.reasoning_open = false;
+                out.push(Delta::ReasoningEnd);
             }
             if d.get("content")
                 .is_some_and(|v| !v.is_null() && !v.is_string())
@@ -462,6 +502,31 @@ impl StreamEncoder for Encoder {
                 });
             }
             Delta::Text(t) => return self.encode_text(&t),
+            Delta::Reasoning(t) => {
+                if !self.started || self.reason.is_some() {
+                    return Err(protocol("reasoning outside active stream"));
+                }
+                out.push(self.chat(json!({"reasoning_content":t}), Value::Null)?);
+            }
+            Delta::ReasoningDetails(details) => {
+                if !self.started || self.reason.is_some() {
+                    return Err(protocol("reasoning outside active stream"));
+                }
+                if details.iter().any(|d| !d.is_object()) {
+                    return Err(protocol("reasoning detail must be object"));
+                }
+                out.push(self.chat(json!({"reasoning_details":details}), Value::Null)?);
+            }
+            Delta::ReasoningEnd => {
+                if !self.started || self.reason.is_some() {
+                    return Err(protocol("reasoning end outside active stream"));
+                }
+            }
+            Delta::ReasoningSignature(_) | Delta::RedactedThinking(_) => {
+                return Err(Error::Unsupported(
+                    "signed/redacted thinking requires native Messages".into(),
+                ));
+            }
             Delta::Refusal(t) => {
                 if !self.started || self.reason.is_some() {
                     return Err(protocol("refusal outside active stream"));

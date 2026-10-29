@@ -19,16 +19,20 @@
 | 原生 model → model | JSON/SSE 原文透传；保留未知字段、thinking、托管工具、媒体和后台状态；model/stream 可按路由改写 |
 | 原生 agent → agent | 不注入 model；固定同协议路由，必须省略 upstream_model，不能挂模型路由或请求 JSON hook |
 | Interactions ↔ OpenAI Chat / Responses / Anthropic / GenerateContent | 无状态文本、system_instruction、函数 tools/calls/results、token limit、temperature/top_p、stop_sequences（目标有等价能力时）和 tool_choice |
-| 转换后的 JSON | `steps` 中的 model_output/function_call；completed/requires_action 与基础 usage |
-| 转换后的 SSE | interaction.created、step.start/delta/stop、interaction.status_update、interaction.completed；文本增量及并行函数参数 |
+| 转换后的 JSON | `steps` 中的 thought（无签名文本推理）/model_output/function_call；completed/requires_action 与基础 usage |
+| 转换后的 SSE | interaction.created、step.start/delta/stop、interaction.status_update、interaction.completed；thought_summary、文本增量及并行函数参数 |
 | get / delete / cancel | 原生显式资源路由；安全 `{id}` 绑定；不注入 model，不自动轮询或重放 |
 | 客户端 Rust/WASM/FFI Session | 聊天 JSON/SSE 与原生 Agent 身份；资源操作仍由原生宿主传输，不是聊天 Session |
 
 跨协议请求主动写 `store=false`。`input` 支持字符串、text content、text content list、以及 user_input/model_output/function_call/function_result step list；不捏造旧 Beta 的 role/content 或 outputs/content.* 兼容格式。
 
-以下能力**只能走原生透传**：previous_interaction_id、store=true/background=true、Agent、provider tools、thinking/signature、structured output、安全配置、媒体输入输出、结构化多模态函数结果与带语义的错误工具结果。转换只接受文本/对象函数结果，不静默丢弃媒体、引用或签名。
+Interactions 客户端转换到其他协议时，调用方可以省略 `store`；无状态语义由转换解码器保证，不再套用原生透传的显式 `store=false` 校验。原生 Interactions → Interactions 的共享凭据隔离要求不变；校验在模型路由选定实际渠道后执行，并使用请求 hook 修改后的有效输入。显式 `store=true`、后台执行等无法等价转换的语义仍被拒绝，不能静默降级为无状态请求。
 
-`incomplete` 没有足够原因信息来无损区分 canonical length/content-filter 等终态，因此当前转换明确拒绝，原生路径保留。跨协议 refusal、不能等价表示的结束原因同样拒绝。若模型默认返回 thought/provider steps，须使用原生路由；本适配器不会主动改变模型推理设置来隐藏它们。
+无签名的上游文本推理（例如 OpenAI 兼容响应的 `reasoning_content`）独立转换为 `thought.summary`，SSE 使用 `thought_summary` 增量；不会混入最终答案，也不会伪造 Google `signature`。响应解码支持无签名 thought；请求历史中的 thought、供应商绑定的签名、redacted/encrypted reasoning 仍不跨供应商映射。2026-10-29 核对官方 OpenAPI：ThoughtStep 仅必需 `type`，`signature` 可省略。原生同协议透传继续原样保留签名。
+
+以下能力**只能走原生透传**：previous_interaction_id、store=true/background=true、Agent、provider tools、签名/加密推理、structured output、安全配置、媒体输入输出、结构化多模态函数结果与带语义的错误工具结果。转换只接受文本/对象函数结果，不静默丢弃媒体、引用或签名。
+
+`incomplete` 没有足够原因信息来无损区分 canonical length/content-filter 等终态，因此当前转换明确拒绝，原生路径保留。跨协议 refusal、不能等价表示的结束原因同样拒绝。若模型返回签名 thought 或私有 provider steps，须使用原生路由；本适配器不会主动改变模型推理设置来隐藏它们。
 
 网关 MCP `server_tools` 尚未为 Interactions 增加原生续接契约，配置会拒绝，不能把供应商托管 MCP 和网关 MCP 编排混为一谈。
 

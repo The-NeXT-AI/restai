@@ -77,8 +77,26 @@ impl ResolvedSecrets {
         Ok(())
     }
 
+    /// Catalog-borne credentials resolve from the config, never the process
+    /// environment; they shadow same-named environment variables.
+    fn insert_portal_secrets(
+        values: &mut HashMap<String, String>,
+        config: &crate::config::Config,
+    ) -> Result<()> {
+        for (reference, value) in &config.portal_secrets.0 {
+            if value.is_empty() || http::HeaderValue::from_str(value).is_err() {
+                return Err(Error::Config(format!(
+                    "invalid portal credential {reference}"
+                )));
+            }
+            values.insert(reference.clone(), value.clone());
+        }
+        Ok(())
+    }
+
     pub(crate) fn environment(config: &crate::config::Config) -> Result<Self> {
         let mut values = HashMap::new();
+        Self::insert_portal_secrets(&mut values, config)?;
         for reference in config.gateway_api_key_env.iter().chain(
             config
                 .routes
@@ -128,6 +146,7 @@ impl ResolvedSecrets {
         provider: &dyn SecretProvider,
     ) -> Result<Self> {
         let mut values = HashMap::new();
+        Self::insert_portal_secrets(&mut values, config)?;
         for reference in config
             .gateway_api_key_env
             .iter()

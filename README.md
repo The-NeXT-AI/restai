@@ -14,9 +14,21 @@
 
 详见 [共享内核架构](docs/shared-kernel.md)、[职责化源码结构](docs/source-layout.md)、[客户端接入](src/client_embed/README.md)。
 
+## Jev / TypeSafe System One
+
+新增 `typesafe-systemone` 原生结构化决策端点，由独立 `protocol-typesafe` feature 启用并包含在默认协议集合。支持 JSON、图片 multipart、官方 opt-in 请求头、客户端 BYOK 与可选 token 费用估算，typed answers/usage 原样返回，不伪装成聊天协议。配置、SDK 压缩设置和计费边界见 [Jev 接入](docs/typesafe.md)，示例见 `src/core/examples/typesafe.toml`。
+
 ## Gemini Interactions API
 
 新增独立 `gemini-interactions` 适配器（由 `protocol-gemini` 启用），支持模型/Agent 原生 JSON/SSE、无状态文本/函数工具双向转换，以及 get/delete/cancel 资源路由。它使用 `/interactions`、JSON model/agent 和 `step.*` SSE，不复用 GenerateContent 格式。状态归属、严格财务计量、媒体/思考等转换及流恢复保持明确边界。详见 [Interactions 支持范围](docs/gemini-interactions.md)，离线配置示例为 `src/core/examples/gemini-interactions.toml`。
+
+## HTTP → WebSocket 语音桥接
+
+支持用普通 HTTP 音频接口调用 DashScope Paraformer ASR / CosyVoice TTS 的 WS 上游：`openai-transcriptions → dashscope-asr-ws`、`openai-speech → dashscope-tts-ws`。单请求单任务、非流式、受限 PCM/WAV；支持本机 `access.accounting` 按 ASR 秒数 / TTS 字符数计费，与 token 请求共用余额和 WAL，不把语音单位伪装成 token。CLI / Embed 共用执行器；Portal / token TPM 暂不支持，详见 [接入与边界](docs/speech-bridge.md)、[配置示例](src/core/examples/speech-bridge.toml) 和 [计费配置](src/core/examples/speech-bridge-billing.toml)。
+
+## 原生 WebSocket 实时语音识别 / 合成
+
+复用 `dashscope-asr-ws` / `dashscope-tts-ws` 作为两端协议，支持 WS 二进制 PCM 实时识别、原生中间结果回传、分段文本 TTS 与音频即时输出。兼容 ASR token 元数据和最终累计 usage，不新增模型专用后端；原有 HTTP 桥接保留。CLI / Embed 共用鉴权、限额、取消和本机单位计费。见 [接入文档](docs/speech-websocket.md)、[配置](src/core/examples/speech-websocket.toml)、[本机计费配置](src/core/examples/speech-websocket-billing.toml) 与 [客户端示例](src/core/examples/speech_websocket.py)。
 
 ## 原生 WebSocket 与实时模型
 
@@ -68,7 +80,7 @@ python3 -B scripts/test_protocol_conformance.py --full --wasm
 
 每种协议是独立的静态模块，位于 `src/kernel/src/protocol/{openai,anthropic,gemini}/`，各自维护请求、响应、SSE 状态机、用量提取和 HTTP 规则。共享层只提供 canonical 类型、SIMD JSON、SSE framing 与借用输出支持，不再在每个 token 上切换三套协议分支。这里是 **Cargo feature 控制的 Rust 源码模块**，不是独立 crate 或运行时 `.so` 插件。
 
-默认仍启用三个协议和 JavaScript，原有命令/配置保持可用。裁剪构建示例：
+默认启用三个聊天协议、TypeSafe System One 和 JavaScript；本地 tokenizer 默认不编入，需要时显式添加 `--features local-tokenizers`。裁剪构建示例：
 
 ```sh
 # 仅 OpenAI，不包含其他协议或 JavaScript
@@ -154,7 +166,7 @@ cargo run --locked --release
 - 非 loopback 监听必须配置 `access` 或 `gateway_api_key_env = "RESTAI_API_KEY"`，否则 `--check`、启动及重载都拒绝；旧单密钥客户端发送 `Authorization: Bearer ...`。默认仍仅绑定 loopback；下游 HTTPS 建议由 NGINX/Caddy/负载均衡器终止。
 - 只有确实由可信反向代理完成认证、且后端端口不对不可信网络开放时，才显式设置 `allow_unauthenticated = true`。该开关默认 `false`，不会禁用已经配置的网关认证；它仅属于独立监听器配置，不加入 embed 的 `GatewayConfig`。宿主传入自有 listener 时同样检查实际绑定地址。
 
-`upstream_url` 必须是完整固定 API endpoint。默认上游密钥从环境读取，不转发客户端的 Authorization、Cookie 或任意请求头；显式启用 [BYOK](docs/byok.md) 的路由仅提取指定凭据，按目标上游协议重新构造认证头；禁用重定向和环境代理。上游错误保留 4xx/5xx 和 Retry-After，但转换为脱敏错误体，不盲目重试计费请求。
+`upstream_url` 必须是完整固定 API endpoint。默认上游密钥从环境读取，不转发客户端的 Authorization、Cookie 或任意请求头；显式启用 [BYOK](docs/byok.md) 的路由仅提取指定凭据，按目标上游协议重新构造认证头；禁用重定向和环境代理。上游错误保留 4xx/5xx 和 Retry-After，并在最多读取 16 KiB / 200 ms 后提取 JSON 中的 `error.message`、字符串 `error` 或 `message`，遮蔽已知凭据、限制消息长度后放入客户端协议的错误体；空白、非 JSON、过大、压缩或读取失败的错误体回退为包含上游 HTTP 状态的说明，不透传原始 metadata/HTML，也不盲目重试计费请求。
 
 ## 简化配置：多 Provider、多模型与模型列表
 
@@ -183,7 +195,7 @@ models = ["provider/modela", "provider/modelb"]
 
 已支持 Anthropic `/v1/messages/count_tokens`、Gemini `:countTokens`、OpenAI Responses `/v1/responses/input_tokens`，并提供 Chat Completions / Interactions 的网关计数扩展入口。复用模型路由和访问权限，不通过执行生成来模拟计数。
 
-开源模型可通过 `[[token_counting.tokenizers]]` 绑定本地 Hugging Face `tokenizer.json` 和实际 chat template，支持 BPE / WordPiece / Unigram 等分词器。CLI 默认启用，Embed 使用 `local-tokenizers` feature；缺少模板或遇到不支持的输入时明确拒绝，不以字符比例冒充准确计数。
+开源模型可通过 `[[token_counting.tokenizers]]` 绑定本地 Hugging Face `tokenizer.json` 和实际 chat template，支持 BPE / WordPiece / Unigram 等分词器。CLI 与 Embed 均需显式启用 `local-tokenizers` feature（CLI 构建使用 `cargo build --locked --release --features local-tokenizers`）；默认构建保留上游计数 API，不编入本地分词与模板引擎。缺少模板或遇到不支持的输入时明确拒绝，不以字符比例冒充准确计数。
 
 接入、精度边界、BYOK、资源限制和重载见 [Token 计数](docs/token-counting.md)；可离线运行的合成 tokenizer 示例见 [count-tokens.toml](src/core/examples/count-tokens.toml)。
 
@@ -266,6 +278,8 @@ cargo build --locked --release
 
 ## 模型路由、观测与统一计量
 
+新增可选的 API Key + model 渠道绑定：实例级严格 LRU、每请求更新时间、SQLite 持久化、手动渠道及可插拔选择策略。配置与边界见 [绑定调度](docs/routing-bindings.md)，示例为 `src/core/examples/routing-bindings.toml`。
+
 新增编译式 model/deployment 路由、供应商账户共享并发/RPM/TPM、熔断/半开与发送前 fallback；固定维度指标、W3C trace、独立鉴权 metrics、readiness、有界异步报告；三协议文本/函数工具可信计量及无预付费独立 TPM。默认固定上游与关闭观测的路径保留。
 
 完整配置、扩展 API、故障/计费边界见 [网关能力说明](docs/gateway-v2.md)，实际 before/after、按需功能成本及复现材料见 [本轮性能验收](docs/gateway-v2-performance.md)；可运行示例为 `src/core/examples/gateway.toml`。未知模型不落到隐藏默认上游；已发送的推理请求不自动重放。
@@ -274,7 +288,7 @@ cargo build --locked --release
 
 - 跨协议支持：文本/system、函数工具定义/调用/结果、token limit、temperature/top_p、stop、tool_choice、流结束、基本 usage。仅一个 choice/candidate。
 - Anthropic 目标要求显式 `max_tokens`，不会偷偷设置可能扩大费用的默认值。Anthropic cached input token 纳入输入 token 总数；厂商特有的缓存/推理/计费细分信息不是无损映射。
-- 图像/音频仅支持[明确列出的转换组合](docs/multimodal.md)；其他不支持的跨协议字段通常直接拒绝：thinking/signature、provider tools、严格 JSON schema/strict tools、logprobs、多候选等。不要假定不同供应商相同数值参数有完全相同语义。
+- 图像/音频仅支持[明确列出的转换组合](docs/multimodal.md)；[思考协议适配](docs/reasoning.md)支持 Chat `reasoning_content`、无签名思考的 JSON/SSE 转换及工具续接；不支持的跨协议字段仍明确拒绝：不可映射的签名/加密状态、provider tools、严格 JSON schema/strict tools、logprobs、多候选等。不要假定不同供应商相同数值参数有完全相同语义。
 - 同协议且无请求 JSON hook 时，只扫描路由字段并保留请求原字节；别名/stream 改写使用 Bytes 切片。未知 JSON 字段和原始 SSE 可透传，但不是完整 HTTP 任意头透明代理。不自动转发 Anthropic beta 等扩展头。
 - Gemini 客户端路由使用固定 `/v1beta/models/<model>:generateContent` / `:streamGenerateContent`，流选择来自路由 URL 或配置 `stream`，而非请求体。
 - JSON 上游成功响应归一化为 200；错误流开始后不能更改 HTTP 状态。转换模式发送 SSE `event: error`；字节直通模式使用传输错误关闭，不伪造 `[DONE]`。
@@ -285,7 +299,7 @@ cargo build --locked --release
 
 ### 请求级 BYOK
 
-支持客户端每次请求携带自己的**上游服务商 API Key**，网关完成协议转换、JSON/SSE 用量采集与配置价格下的费用估算记录，不代扣平台余额。默认关闭，按路由显式启用；用户 Key 不存入共享配置或记录。配置示例为 `src/core/examples/byok.toml`，认证头分离、价目表、记录出口及限制见 [BYOK 接入说明](docs/byok.md)。
+支持客户端每次请求携带自己的**上游服务商 API Key**，网关完成协议转换、JSON/SSE 用量采集与配置价格下的费用估算记录，不代扣平台余额。默认关闭，按路由显式启用；用户 Key 不存入共享配置或记录。配置示例为 `src/core/examples/byok.toml`，认证头分离、价目表、记录出口及限制见 [BYOK 接入说明](docs/byok.md)。通过独立网关认证接入 OpenRouter 的配置、Python 客户端与 curl 示例见 [OpenRouter BYOK 客户端示例](docs/openrouter-byok.md)。
 
 ### 外部 Portal Key 与在线计费
 

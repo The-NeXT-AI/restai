@@ -16,6 +16,7 @@ fn adapter() -> protocol::interactions::Adapter {
 }
 fn request() -> GenerateRequest {
     GenerateRequest {
+        reasoning: None,
         model: "test".into(),
         messages: vec![Message {
             role: "user".into(),
@@ -233,6 +234,156 @@ fn json_nonfinal_unknown_reason_and_thought_steps_are_not_flattened() {
     c.reason = StopReason::Length;
     assert!(adapter().encode_response(&c).is_err());
 }
+#[test]
+fn unsigned_reasoning_has_a_distinct_thought_step_and_no_fabricated_signature() {
+    let mut c = completion();
+    c.content.insert(
+        0,
+        Content::Reasoning {
+            text: "先思考，再回答".into(),
+            signature: None,
+        },
+    );
+    let wire = adapter().encode_response(&c).unwrap();
+    assert_eq!(
+        wire["steps"][0],
+        json!({"type":"thought","summary":[{"type":"text","text":"先思考，再回答"}]})
+    );
+    assert_eq!(wire["steps"][1]["type"], "model_output");
+    assert!(wire["steps"][0].get("signature").is_none());
+    let decoded = adapter().decode_response(wire.clone()).unwrap();
+    assert_eq!(decoded.content, c.content);
+    assert_eq!(decoded.usage, c.usage);
+    for content in [
+        Content::Reasoning {
+            text: "signed".into(),
+            signature: Some("opaque".into()),
+        },
+        Content::RedactedThinking("opaque".into()),
+        Content::ReasoningDetails(vec![json!({"data":"encrypted"})]),
+    ] {
+        c.content = vec![content];
+        assert!(adapter().encode_response(&c).is_err());
+    }
+    for patch in [
+        json!({"type":"thought","signature":"opaque","summary":[{"type":"text","text":"thinking"}]}),
+        json!({"type":"thought","summary":[{"type":"image","data":"aGVsbG8="}]}),
+        json!({"type":"thought","summary":[{"type":"text","text":"thinking","annotations":[{"type":"citation"}]}]}),
+    ] {
+        let mut invalid = wire.clone();
+        invalid["steps"][0] = patch;
+        assert!(adapter().decode_response(invalid).is_err());
+    }
+}
+
+#[test]
+fn reasoning_sse_roundtrip_preserves_step_order_terminal_content_and_usage() {
+    let mut encoder = adapter().stream_encoder("test", true, 16384);
+    let mut decoder = adapter().stream_decoder(16384);
+    let mut reasoning = String::new();
+    let mut answer = String::new();
+    let mut thoughts_ended = 0;
+    let mut usage = None;
+    for delta in [
+        Delta::Start {
+            id: "int_1".into(),
+            model: "test".into(),
+            usage: Usage::default(),
+        },
+        Delta::Reasoning("先".into()),
+        Delta::Reasoning("思考".into()),
+        Delta::ReasoningEnd,
+        Delta::Text("你好".into()),
+        Delta::Usage(Usage {
+            input: 3,
+            output: 2,
+        }),
+        Delta::Finish(StopReason::Stop),
+        Delta::End,
+    ] {
+        for event in encoder.encode(delta).unwrap() {
+            let mut wire: Value = serde_json::from_slice(&event.data).unwrap();
+            if wire["event_type"] == "interaction.completed" {
+                wire["interaction"]["steps"] = json!([
+                    {"type":"thought","summary":[{"type":"text","text":"先思考"}]},
+                    {"type":"model_output","content":[{"type":"text","text":"你好"}]}
+                ]);
+            }
+            for decoded in decoder.decode(self::event(wire)).unwrap() {
+                match decoded {
+                    Delta::Reasoning(text) => reasoning.push_str(&text),
+                    Delta::ReasoningEnd => thoughts_ended += 1,
+                    Delta::Text(text) => answer.push_str(&text),
+                    Delta::Usage(u) => usage = Some(u),
+                    _ => {}
+                }
+            }
+        }
+    }
+    decoder.finish().unwrap();
+    assert!(decoder.is_complete());
+    assert_eq!(
+        (reasoning.as_str(), answer.as_str(), thoughts_ended),
+        ("先思考", "你好", 1)
+    );
+    assert_eq!(
+        usage,
+        Some(Usage {
+            input: 3,
+            output: 2
+        })
+    );
+}
+
+#[test]
+fn thought_sse_is_bounded_and_does_not_accept_text_or_signature_as_an_alias() {
+    let mut decoder = adapter().stream_decoder(256);
+    decoder.decode(created()).unwrap();
+    decoder
+        .decode(event(
+            json!({"event_type":"step.start","index":0,"step":{"type":"thought"}}),
+        ))
+        .unwrap();
+    let mut failed = false;
+    for _ in 0..40 {
+        if decoder.decode(event(json!({"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"01234567890123456789"}}}))).is_err() { failed = true; break; }
+    }
+    assert!(failed);
+    for delta in [
+        json!({"type":"text","text":"not an answer"}),
+        json!({"type":"thought_signature","signature":"opaque"}),
+        json!({"type":"thought_summary","content":{"type":"image","data":"aGVsbG8="}}),
+    ] {
+        let mut decoder = adapter().stream_decoder(16384);
+        decoder.decode(created()).unwrap();
+        decoder
+            .decode(event(
+                json!({"event_type":"step.start","index":0,"step":{"type":"thought"}}),
+            ))
+            .unwrap();
+        assert!(
+            decoder
+                .decode(event(
+                    json!({"event_type":"step.delta","index":0,"delta":delta})
+                ))
+                .is_err()
+        );
+    }
+    let mut encoder = adapter().stream_encoder("test", true, 16384);
+    encoder
+        .encode(Delta::Start {
+            id: "int_1".into(),
+            model: "test".into(),
+            usage: Usage::default(),
+        })
+        .unwrap();
+    assert!(
+        encoder
+            .encode(Delta::ReasoningSignature("opaque".into()))
+            .is_err()
+    );
+}
+
 #[test]
 fn usage_observation_includes_thought_and_tool_tokens_without_double_counting() {
     let u = json!({"total_input_tokens":3,"total_tool_use_tokens":2,"total_output_tokens":4,"total_thought_tokens":1,"total_tokens":10,"total_cached_tokens":2});
@@ -495,7 +646,7 @@ fn unknown_provider_deltas_and_events_are_not_silently_discarded() {
         event(
             json!({"event_type":"content.delta","index":0,"delta":{"type":"text","text":"old schema"}}),
         ),
-        event(json!({"event_type":"step.start","index":0,"step":{"type":"thought"}})),
+        event(json!({"event_type":"step.start","index":0,"step":{"type":"provider_private_step"}})),
     ] {
         let mut d = adapter().stream_decoder(16384);
         d.decode(created()).unwrap();

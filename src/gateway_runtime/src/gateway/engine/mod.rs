@@ -4,12 +4,15 @@
 mod admission;
 mod catalog;
 mod counting;
+mod upstream_error;
 use admission::RequestTicket;
 pub(crate) mod body;
 mod limits;
 mod media;
 mod operations;
 mod server_tools;
+mod speech_bridge;
+mod speech_websocket;
 mod transport;
 mod upstream;
 mod video;
@@ -38,7 +41,7 @@ use std::{
     convert::Infallible,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -53,6 +56,9 @@ pub type Body<D = Bytes> = UnsyncBoxBody<D, Error>;
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 struct PreparedRoute {
     byok: bool,
+    /// Any reachable channel of this entry path takes a caller key; the header
+    /// is interpreted at admission even before the channel is selected.
+    byok_exposed: bool,
     s3_audio: bool,
     s3_video: bool,
     access_route_id: Option<usize>,
@@ -60,6 +66,7 @@ struct PreparedRoute {
     label: Arc<str>,
     effective_model: Option<Arc<str>>,
     metering_model: Option<Arc<str>>,
+    portal_channel: Option<Arc<crate::portal::control::Channel>>,
     client: Arc<dyn ProtocolAdapter>,
     upstream: Arc<dyn ProtocolAdapter>,
     headers: http::HeaderMap,
@@ -72,16 +79,29 @@ struct PreparedRoute {
     upstream_admission: Arc<Scope>,
 }
 impl PreparedRoute {
+    fn authorization_model<'a>(&'a self, requested: &'a str) -> &'a str {
+        self.metering_model
+            .as_deref()
+            .or(self.effective_model.as_deref())
+            .unwrap_or(requested)
+    }
     fn request_headers(
         &self,
         credential: Option<&crate::config::Credential>,
     ) -> Result<std::borrow::Cow<'_, http::HeaderMap>> {
-        if let Some(credential) = credential {
-            Ok(std::borrow::Cow::Owned(
-                self.upstream.upstream_headers(Some(credential.key()))?,
-            ))
-        } else {
-            Ok(std::borrow::Cow::Borrowed(&self.headers))
+        match (self.byok, credential) {
+            (true, Some(credential)) => {
+                credential.authorize(&self.urls[0])?;
+                Ok(std::borrow::Cow::Owned(
+                    self.upstream.upstream_headers(Some(credential.key()))?,
+                ))
+            }
+            (false, None) => Ok(std::borrow::Cow::Borrowed(&self.headers)),
+            _ => Err(Error::Policy {
+                status: StatusCode::UNAUTHORIZED,
+                reason: "invalid_byok_key",
+                retry_after: None,
+            }),
         }
     }
 }
@@ -120,11 +140,16 @@ pub struct PreparedGateway {
 struct Lifecycle {
     log_state: Option<Arc<crate::logging::RequestLogState>>,
     byok: Option<crate::config::Credential>,
+    // The selected channel bills the caller's key; `byok` alone only says the
+    // caller offered one, which static channels must never consume.
+    byok_active: bool,
     // Provider completion and downstream delivery are independent. Once the
     // complete source response has been validated, output-hook/encoding errors
     // cannot revoke its trusted final usage. Stream parser errors still can.
     upstream_complete: bool,
     server_tool_run: bool,
+    manual_channel: Option<String>,
+    routing_identity: Option<(u64, u64)>,
     server_tool_resources: Option<Box<server_tools::RunResources>>,
     access: Option<RequestTicket>,
     observation: Option<crate::telemetry::Observation>,
@@ -211,7 +236,7 @@ pub(crate) fn error_response(
 ) -> Response<WireBody> {
     let message = match error {
         Error::Policy { reason, .. } => (*reason).into(),
-        Error::Invalid(m) | Error::Unsupported(m) => m.clone(),
+        Error::Invalid(m) | Error::Unsupported(m) | Error::Upstream { message: m, .. } => m.clone(),
         Error::Limit(m) => format!("limit exceeded: {m}"),
         Error::Timeout(m) => format!("timeout: {m}"),
         Error::Busy => "gateway at capacity".into(),
@@ -223,6 +248,13 @@ pub(crate) fn error_response(
         |adapter| adapter.error_body(error.status(), &message),
     );
     let mut builder = Response::builder().status(error.status());
+    if let Error::Upstream {
+        retry_after: Some(value),
+        ..
+    } = error
+    {
+        builder = builder.header(header::RETRY_AFTER, value.clone());
+    }
     if let Error::Policy { retry_after, .. } = error {
         if let Some(seconds) = retry_after {
             builder = builder.header(header::RETRY_AFTER, seconds.to_string());
@@ -303,6 +335,11 @@ impl PreparedGateway {
         logs_flushed && sink.pending() == 0 && sink.healthy()
     }
 
+    pub fn binding_cache_status(
+        &self,
+    ) -> Result<Option<crate::routing::binding_cache::BindingCacheStatus>> {
+        self.routing.binding_status()
+    }
     pub fn deployment_status(&self) -> Vec<crate::routing::DeploymentStatus> {
         self.routing.status()
     }
@@ -356,6 +393,17 @@ impl PreparedGateway {
                 sink.dropped()
             );
         }
+        if let Some(portal) = &self.portal {
+            let s = portal.control_status();
+            let _ = writeln!(
+                text,
+                "restai_control_desired_revision {}\nrestai_control_applied_revision {}\nrestai_control_last_sync_ms {}\nrestai_control_rejected {}",
+                s.desired_revision,
+                s.applied_revision,
+                s.last_sync_ms,
+                u8::from(s.state == "rejected")
+            );
+        }
         if let Some(a) = self.accounting_status() {
             let _ = writeln!(
                 text,
@@ -374,8 +422,10 @@ impl PreparedGateway {
         text
     }
     pub fn ready(&self) -> bool {
-        self.accounting_status()
-            .is_none_or(|s| s.healthy && !s.closed)
+        self.portal.as_ref().is_none_or(|p| p.control_ready())
+            && self
+                .accounting_status()
+                .is_none_or(|s| s.healthy && !s.closed)
             && (!self.config.observability.readiness_requires_deployments || self.routing.ready())
     }
     pub fn metrics_authorized(&self, headers: &http::HeaderMap) -> bool {
@@ -453,8 +503,12 @@ impl PreparedGateway {
             .as_ref()
             .map(|_| resources.upstream("s3:media-storage"));
         let http = transport::ClientPool::prepare(&config, previous.map(|old| &old.http))?;
-        let (routing, expanded) =
-            crate::routing::PreparedRouting::prepare(&config, &registry, &resources.routing)?;
+        let (routing, expanded) = crate::routing::PreparedRouting::prepare_resolved(
+            &config,
+            &registry,
+            &resources.routing,
+            Some(secrets),
+        )?;
         let base_count = config.routes.len();
         let all_routes: Vec<_> = config.routes.iter().chain(expanded.iter()).collect();
         let mut routes = all_routes
@@ -474,7 +528,22 @@ impl PreparedGateway {
                 )?;
                 let headers = upstream.upstream_headers(key.as_deref())?;
                 Ok(PreparedRoute {
-                    byok: config.byok.as_ref().is_some_and(|b| b.includes(&r.path)),
+                    byok: r.byok,
+                    byok_exposed: r.byok
+                        || config
+                            .routing
+                            .models
+                            .iter()
+                            .filter(|m| m.path == r.path)
+                            .any(|m| {
+                                m.deployments.iter().any(|id| {
+                                    config
+                                        .routing
+                                        .deployments
+                                        .iter()
+                                        .any(|d| &d.id == id && d.byok)
+                                })
+                            }),
                     s3_audio: config
                         .media_storage
                         .as_ref()
@@ -487,6 +556,10 @@ impl PreparedGateway {
                     config: r.clone(),
                     label: r.path.as_str().into(),
                     metering_model: routing.metering_model(route_index).map(Arc::from),
+                    portal_channel: routing
+                        .deployment_id(route_index)
+                        .and_then(|id| config.portal_channels.get(id))
+                        .cloned(),
                     effective_model: r.upstream_model.as_deref().map(Arc::from).or_else(|| {
                         upstream
                             .path_metadata(urls[0].path())
@@ -688,7 +761,7 @@ impl PreparedGateway {
             byok: config
                 .byok
                 .as_ref()
-                .map(|b| crate::config::PreparedByok::new(b)),
+                .map(|b| crate::config::PreparedByok::new(b, &config)),
             server_tools,
             routing,
             metric_series,
@@ -897,6 +970,21 @@ impl PreparedGateway {
                 .expect("static response"));
         };
         let protocol = self.routes[index].client.clone();
+        if protocol
+            .operation()
+            .is_some_and(|s| s.speech_websocket().is_some())
+        {
+            return Ok(
+                match self
+                    .clone()
+                    .speech_websocket(index, req, observation, observer, id)
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => error_response(&error, Some(protocol.as_ref())),
+                },
+            );
+        }
         if protocol.websocket_protocol().is_some()
             || (self
                 .config
@@ -936,7 +1024,16 @@ impl PreparedGateway {
                 if let Some(o) = &mut observation {
                     o.error(&error);
                 }
-                tracing::warn!(kind=?error.status(),"request rejected or upstream failed");
+                // Correlate generic client errors without logging raw provider
+                // bodies, generated content, URLs or credential-bearing errors.
+                let failure = match &error {
+                    Error::Protocol(_) => "response_protocol_or_conversion",
+                    Error::Http(_) => "upstream_transport",
+                    Error::Upstream { .. } => "upstream_http",
+                    Error::UpstreamLimit(_) => "upstream_response_limit",
+                    _ => "request_or_gateway",
+                };
+                tracing::warn!(request_id=id,kind=?error.status(),failure,"request rejected or upstream failed");
                 error_response(&error, Some(protocol.as_ref()))
             }
         };
@@ -961,6 +1058,15 @@ impl PreparedGateway {
         B::Error: Send,
     {
         let route = &self.routes[index];
+        if route.config.portal_models
+            && route.config.upstream_url == "http://127.0.0.1:9/restai-portal-models-pending"
+        {
+            return Err(Error::Policy {
+                status: StatusCode::NOT_FOUND,
+                reason: "route_not_found",
+                retry_after: None,
+            });
+        }
         let c = &self.config;
         let allowed_method = route.client.operation().map_or("POST", |s| s.method());
         if !route
@@ -993,24 +1099,30 @@ impl PreparedGateway {
                 o.report.tenant_id = Some(tenant);
                 o.report.credential_id = Some(credential);
             }
-            Some(RequestTicket::Local(
+            Some(RequestTicket::Local(Box::new(
                 plan.begin(key).map_err(crate::access::Rejection::error)?,
-            ))
+            )))
         } else if let Some(portal) = &self.portal {
-            Some(RequestTicket::Portal(
+            Some(RequestTicket::Portal(Box::new(
                 portal
-                    .authenticate(req.headers(), &route.config.path)
+                    .authenticate(
+                        req.headers(),
+                        &route.config.client_protocol,
+                        &route.config.path,
+                        req.extensions()
+                            .get::<crate::access::TransportPeer>()
+                            .map(|p| p.0),
+                    )
                     .await?,
-            ))
+            )))
         } else {
             None
         };
         if let Some(key) = &self.gateway_key {
-            let supplied = req
-                .headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer "));
+            // Same dialect rule as portal credentials: Bearer everywhere,
+            // native headers (x-goog-api-key / x-api-key) per entry protocol.
+            let supplied =
+                crate::access::client_credential(req.headers(), &route.config.client_protocol);
             if !supplied.is_some_and(|s| constant_time_eq(s.as_bytes(), key.as_bytes())) {
                 return Ok(Response::builder()
                     .status(StatusCode::UNAUTHORIZED)
@@ -1018,13 +1130,16 @@ impl PreparedGateway {
                     .expect("static response"));
             }
         }
-        let byok = if route.byok {
-            Some(
-                self.byok
-                    .as_ref()
-                    .expect("prepared BYOK")
-                    .credential(req.headers())?,
-            )
+        let byok = if route.byok_exposed {
+            let prepared = self.byok.as_ref().expect("prepared BYOK");
+            if route.byok {
+                // The direct channel has no static fallback: the key is required.
+                Some(prepared.credential(req.headers())?)
+            } else {
+                // Mixed/routed paths read the key only when offered; a missing
+                // header just narrows selection to static channels.
+                prepared.optional_credential(req.headers())?
+            }
         } else {
             None
         };
@@ -1095,14 +1210,47 @@ impl PreparedGateway {
             o.report.tenant_id = Some(tenant);
             o.report.credential_id = Some(key);
         }
+        let routing_identity = self.routing.request_identity(
+            access.as_ref().map(|a| a.identity()),
+            req.extensions().get::<crate::RoutingIdentity>(),
+            byok.as_ref().map(|c| c.key()),
+        );
+        let manual_channel = if let Some(header) = self.routing.manual_header() {
+            let mut values = req.headers().get_all(header).iter();
+            let value = values.next();
+            if values.next().is_some() {
+                return Err(Error::Invalid("duplicate manual channel header".into()));
+            }
+            value
+                .map(|v| {
+                    let id = v
+                        .to_str()
+                        .map_err(|_| Error::Invalid("invalid manual channel".into()))?;
+                    if id.is_empty()
+                        || id.len() > 128
+                        || !id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                    {
+                        return Err(Error::Invalid("invalid manual channel".into()));
+                    }
+                    Ok(id.to_owned())
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let mut slot = Some(Lifecycle {
             log_state: req
                 .extensions()
                 .get::<Arc<crate::logging::RequestLogState>>()
                 .cloned(),
             byok,
+            byok_active: false,
             upstream_complete: false,
             server_tool_run: false,
+            manual_channel,
+            routing_identity,
             server_tool_resources: None,
             observation: observation.take(),
             deployment: None,
@@ -1151,7 +1299,8 @@ impl PreparedGateway {
         let operation_head = route
             .client
             .operation()
-            .map(|_| operations::RequestHead::new(&req));
+            .map(|spec| operations::RequestHead::new(&req, spec))
+            .transpose()?;
         let mut body = Box::pin(req.into_body());
         let mut lease = self.pool.checkout();
         timeout(Duration::from_secs(c.body_timeout_secs), async {
@@ -1173,7 +1322,7 @@ impl PreparedGateway {
         drop(reading);
         drop(reading_scope);
         if let Some(access) = &mut life.access {
-            access.end_reading();
+            access.end_reading()?;
         }
         // A partial/slow upload never reserves an upstream execution slot.
         life._scopes
@@ -1189,7 +1338,49 @@ impl PreparedGateway {
         if let Some(o) = &mut life.observation {
             o.report.request_bytes = lease.data_mut().len() as u64;
         }
+        if let Some(credential) = life.byok.as_mut() {
+            let original_model = if self.routing.has_path(index) {
+                if let Some(meta) = &route.path_metadata {
+                    meta.model.clone()
+                } else if route.client.builtin_protocol().is_some() {
+                    crate::json::raw::scan(lease.data_mut(), None)?
+                        .model
+                        .into_owned()
+                } else {
+                    let input = crate::json::from_slice(lease.data_mut())?;
+                    if route.client.asynchronous() {
+                        route
+                            .client
+                            .request_metadata_async(&input, &route.config.path)
+                            .await?
+                            .model
+                    } else {
+                        route
+                            .client
+                            .request_metadata(&input, &route.config.path)?
+                            .model
+                    }
+                }
+            } else {
+                String::new()
+            };
+            self.byok.as_ref().expect("prepared BYOK").bind_request(
+                credential,
+                &route.config.path,
+                &original_model,
+            )?;
+        }
         if let Some(head) = operation_head {
+            if route
+                .upstream
+                .operation()
+                .is_some_and(|s| s.speech_websocket().is_some())
+            {
+                return self
+                    .clone()
+                    .execute_speech_bridge(index, head, lease, request_budget, slot)
+                    .await;
+            }
             return self
                 .clone()
                 .execute_operation(index, head, lease, request_budget, slot)
@@ -1199,15 +1390,6 @@ impl PreparedGateway {
             crate::json::with_slice(
                 lease.data_mut(),
                 crate::protocol::media::reject_shared_references,
-            )?;
-        }
-        #[cfg(feature = "protocol-gemini")]
-        if (self.access.is_some() || self.portal.is_some())
-            && route.client.name() == "gemini-interactions"
-        {
-            crate::json::with_slice(
-                lease.data_mut(),
-                crate::protocol::interactions::validate_shared_request,
             )?;
         }
         let request_filters = life.filters.iter().any(|f| f.needs_request_json());
@@ -1252,13 +1434,6 @@ impl PreparedGateway {
         if route.client.name() == "gemini-interactions"
             && let Some(input) = &filtered_input
         {
-            // Hooks may change provider identities or storage flags. Check the
-            // effective input again rather than trusting the pre-hook proof.
-            if self.access.is_some() || self.portal.is_some() {
-                crate::protocol::interactions::validate_shared_request(crate::json::Ref::Compat(
-                    input,
-                ))?;
-            }
             if input.get("agent").is_some() {
                 return Err(Error::Unsupported(
                     "request hooks cannot introduce native agent execution".into(),
@@ -1356,20 +1531,60 @@ impl PreparedGateway {
             } else {
                 None
             };
-            let selection = self
+            // BYOK channels only take requests that actually carry a caller
+            // key; otherwise they stay out of the candidate set entirely.
+            let byok_blocked = AtomicBool::new(false);
+            let resolved = self
                 .routing
-                .select_with(index, model, output_cap, |target| {
-                    let target = &self.routes[target];
-                    life.access.as_ref().is_none_or(|a| {
-                        a.allows_model(
-                            target
-                                .metering_model
-                                .as_deref()
-                                .or(target.effective_model.as_deref())
-                                .unwrap_or(model),
-                        )
-                    })
-                })?;
+                .resolve(
+                    index,
+                    model,
+                    output_cap,
+                    life.routing_identity,
+                    life.manual_channel.as_deref(),
+                    |target| {
+                        let target = &self.routes[target];
+                        let keyed = !target.byok || life.byok.is_some();
+                        if !keyed {
+                            byok_blocked.store(true, Ordering::Relaxed);
+                        }
+                        keyed
+                            && target.portal_channel.as_ref().is_none_or(|c| c.available())
+                            && life.access.as_ref().is_none_or(|a| {
+                                a.allows_channel(target.authorization_model(model), target.byok)
+                            })
+                    },
+                    |target| match self.routes[target]
+                        .upstream_admission
+                        .acquire(self.upstream_limit)
+                    {
+                        Ok(p) => Ok(Some(p)),
+                        Err(Error::Busy) => Ok(None),
+                        Err(e) => Err(e),
+                    },
+                )
+                .await;
+            let (selection, origin_permit) = match resolved {
+                Ok(ok) => ok,
+                // Every candidate the caller could use needs the key they did
+                // not supply; that is a caller failure, not a pool outage.
+                Err(Error::Policy { status, reason, .. })
+                    if byok_blocked.load(Ordering::Relaxed)
+                        && matches!(
+                            (status, reason),
+                            (StatusCode::SERVICE_UNAVAILABLE, "no_available_deployment")
+                                | (StatusCode::FORBIDDEN, "no_authorized_deployment")
+                        ) =>
+                {
+                    return Err(Error::Policy {
+                        status: StatusCode::UNAUTHORIZED,
+                        reason: "invalid_byok_key",
+                        retry_after: None,
+                    });
+                }
+                Err(e) => return Err(e),
+            };
+            life._scopes.push(origin_permit);
             if let Some(o) = &mut life.observation {
                 o.report.deployment = Some(selection.lease.id());
                 o.report.client_model = Some(selection.model.clone());
@@ -1389,9 +1604,17 @@ impl PreparedGateway {
             index
         };
         let route = &self.routes[selected];
+        // Credential binding follows the selected channel: the caller key is
+        // only consumed by the channel that opted into BYOK.
+        life.byok_active = route.byok;
+        if let Some(o) = &mut life.observation {
+            o.report.byok = life.byok_active;
+        }
         // Acquire the selected origin, not the legacy placeholder's origin.
-        life._scopes
-            .push(route.upstream_admission.acquire(self.upstream_limit)?);
+        if !self.routing.has_path(index) {
+            life._scopes
+                .push(route.upstream_admission.acquire(self.upstream_limit)?);
+        }
         let model_in_path = route.path_metadata.is_some();
         let convert = route.config.client_protocol != route.config.upstream_protocol
             || route.client.asynchronous()
@@ -1399,8 +1622,31 @@ impl PreparedGateway {
             || route.client.builtin_protocol().is_none()
             || route.upstream.builtin_protocol().is_none();
 
+        #[cfg(feature = "protocol-gemini")]
+        if (self.access.is_some() || self.portal.is_some())
+            && route.client.name() == "gemini-interactions"
+            && !convert
+        {
+            // Only native passthrough can persist provider-side interactions.
+            // Conversion already validates stateless semantics in its decoder;
+            // it must not require callers to explicitly set store=false.
+            // Use the selected channel (not a catalog entry's placeholder) and
+            // the effective post-hook input so neither routing nor hooks can
+            // bypass the native shared-credential ownership boundary.
+            if let Some(input) = &filtered_input {
+                crate::protocol::interactions::validate_shared_request(crate::json::Ref::Compat(
+                    input,
+                ))?;
+            } else {
+                crate::json::with_slice(
+                    lease.data_mut(),
+                    crate::protocol::interactions::validate_shared_request,
+                )?;
+            }
+        }
+
         let force_upstream_usage = route.upstream.name() == "openai"
-            && (life.byok.is_some()
+            && (life.byok_active
                 || life.access.as_ref().is_some_and(|a| a.requires_metering())
                 || life
                     .deployment
@@ -1616,13 +1862,14 @@ impl PreparedGateway {
             return Err(Error::Invalid("model must have 1..=256 bytes".into()));
         }
         life.ctx.client_model = model.clone();
-        if life.byok.is_some()
+        if life.byok_active
             && let Some(o) = &mut life.observation
         {
             o.pricing = self.byok.as_ref().and_then(|b| {
                 b.price(
                     route.upstream.name(),
                     route.effective_model.as_deref().unwrap_or(&model),
+                    &route.urls[0],
                 )
             });
         }
@@ -1658,17 +1905,22 @@ impl PreparedGateway {
             )?;
         }
         if let Some(access) = &mut life.access {
-            access.bind_supplier(
-                &route.config.upstream_url,
-                route.effective_model.as_deref().unwrap_or(&model),
-            );
+            access.bind_runtime_channel(route.portal_channel.clone());
+            if !life.byok_active {
+                access.bind_supplier(
+                    &route.config.upstream_url,
+                    route.effective_model.as_deref().unwrap_or(&model),
+                );
+            }
             access
                 .admit_with_adapter(
                     &chain,
                     route.effective_model.as_deref().unwrap_or(&model),
                     route.metering_model.as_deref(),
                     route.upstream.as_ref(),
+                    &route.config.client_protocol,
                     stream,
+                    life.byok_active,
                 )
                 .await?;
         }
@@ -1686,7 +1938,7 @@ impl PreparedGateway {
                 stream,
                 life.observation.as_ref().and_then(|o| o.report.trace),
                 life.access.as_ref().and_then(|a| a.correlation()),
-                life.byok.as_ref(),
+                life.byok_active.then_some(life.byok.as_ref()).flatten(),
             )
             .await?;
         drop(request_owner);
@@ -1717,28 +1969,11 @@ impl PreparedGateway {
             );
         }
         if !response.status().is_success() {
-            let status = response.status();
-            let mut reply = error_response(
-                &Error::Protocol("upstream rejected request".into()),
-                Some(route.client.as_ref()),
-            );
-            *reply.status_mut() = if status.is_client_error() || status.is_server_error() {
-                status
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            if let Some(v) = response.headers().get(header::RETRY_AFTER) {
-                reply.headers_mut().insert(header::RETRY_AFTER, v.clone());
-            }
+            let error = self
+                .upstream_error(response, route, life.byok.as_ref())
+                .await;
+            let reply = error_response(&error, Some(route.client.as_ref()));
             life.ctx.state.advance(Phase::Failed)?;
-            let version = response.version();
-            upstream::recycle(
-                &self.resources,
-                response.bytes_stream(),
-                version,
-                c.upstream_drain_timeout_ms,
-                c.upstream_drain_max_bytes,
-            );
             return Ok(reply);
         }
         if response
@@ -1766,17 +2001,16 @@ impl PreparedGateway {
                 return Err(Error::Protocol("expected text/event-stream".into()));
             }
             life.ctx.state.advance(Phase::Streaming)?;
-            let codecs = if convert
-                || (route.config.upstream_protocol == "openai"
-                    && route.config.client_protocol == "openai"
-                    && (life.strict_metering() || life.byok.is_some())
-                    && !include_usage)
-            {
+            // Funded streams already force upstream usage for metering; that
+            // usage is delivered to the client by default instead of stripped,
+            // so same-protocol funded streams stay raw byte passthrough.
+            let emit_usage = include_usage || life.strict_metering() || life.byok_active;
+            let codecs = if convert {
                 Some((
                     route.upstream.stream_decoder(c.max_event_bytes),
                     route.client.stream_encoder_at(
                         &model,
-                        include_usage,
+                        emit_usage,
                         c.max_event_bytes,
                         crate::integrations::epoch_seconds(),
                     ),
@@ -2051,6 +2285,9 @@ impl PreparedGateway {
             ))
         };
         let url = route.urls[usize::from(stream)].clone();
+        if let Some(credential) = credential {
+            credential.authorize(&url)?;
+        }
         let (client, pool_lease) = self
             .http
             .select(&url, route.pools[usize::from(stream)].as_ref());
@@ -2105,7 +2342,7 @@ impl PreparedGateway {
             let c=&self.config;
             let filter_sse=life.filters.iter().any(|f|f.needs_sse_events());
             let billing=life.filters.iter().any(|f|f.needs_billing());
-            let funded=life.strict_metering()||life.byok.is_some();
+            let funded=life.strict_metering()||life.byok_active;
             let observe_only=life.observation.as_ref().is_some_and(|o|o.usage_enabled)&&!funded;
             let usage_adapter=if observe_only{Some(self.registry.adapter(&upstream_protocol)?)}else{None};
             let mut observed_record=crate::billing::BillingRecord::default();
@@ -2209,7 +2446,16 @@ impl PreparedGateway {
                                 }
                                 result?;
                             }
-                            else if let Some(decoder)=&mut meter_only {decoder.transcode_into(event,&mut discard,&mut pending)?;}
+                            else if let Some(decoder)=&mut meter_only {
+                                // meter_only bills from its own parse; SSE
+                                // filters still need the raw event.
+                                if filter_sse {
+                                    decoder.transcode_into(event.clone(),&mut discard,&mut pending)?;
+                                    pending.push(event);
+                                } else {
+                                    decoder.transcode_into(event,&mut discard,&mut pending)?;
+                                }
+                            }
                             else if filter_sse {pending.push(event);}
                             if let Some(o)=&mut life.observation && o.report.first_content_micros.is_none(){let content=codecs.as_ref().is_some_and(|(d,_)|d.has_content())||meter_only.as_ref().is_some_and(|d|d.has_content());if content{o.chunk(0,true);}}
                             if funded {let decoder=codecs.as_ref().map(|(d,_)|d.as_ref()).or_else(||meter_only.as_ref().map(|d|d.as_ref()));if let Some(decoder)=decoder && let Some(record)=decoder.billing() {life.observe_usage(record,decoder.billing_complete())?;}}
@@ -2269,6 +2515,7 @@ fn stream_error(error: &Error) -> Bytes {
 fn stream_error_for(error: &Error, adapter: Option<&dyn ProtocolAdapter>) -> Bytes {
     let message = match error {
         Error::Timeout(m) => format!("timeout: {m}"),
+        Error::Upstream { message, .. } => message.clone(),
         Error::Limit(m) => format!("limit exceeded: {m}"),
         _ => "upstream stream failed or ended prematurely".into(),
     };

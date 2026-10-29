@@ -94,6 +94,7 @@ impl ProtocolAdapter for Private {
     }
     fn decode_request(&self, v: Value) -> Result<GenerateRequest> {
         Ok(GenerateRequest {
+            reasoning: None,
             model: v["model"].as_str().unwrap_or("test").into(),
             messages: vec![],
             stream: v["stream"].as_bool().unwrap_or(false),
@@ -182,8 +183,10 @@ pub fn route(url: &str) -> Route {
         upstream_url: url.into(),
         upstream_model: None,
         api_key_env: None,
+        byok: false,
         stream: None,
         filters: vec![],
+        portal_models: false,
     }
 }
 pub fn config(url: &str) -> GatewayConfig {

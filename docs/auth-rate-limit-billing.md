@@ -140,7 +140,7 @@ AccessTicket        ≈ generation owner + principal/account/model IDs
 ```
 
 - scopes/模型集合在 prepare 时编译成 bitset、排序小数组或 ID 索引；字符串表达式、正则、复杂继承不进入快路径。
-- 先授权 route，再对请求 hook、别名转换后的实际出站 ModelId、输出 cap、候选数、工具/模态能力授权。第二步不重新验 Key。
+- 先授权 route，再对请求 hook、别名转换后的实际出站 ModelId、输出 cap、候选数、工具/模态能力授权。第二步不重新验 Key。输出 cap 对调用方选填：未声明时按价目/配置里已验证的模型输出上限回退并以此封顶预留。
 - 冻结 `EffectiveRequestPlan` 后，不再允许普通 hook 改写影响费用的字段。
 - 内置 `FastApiKeyPlan` 走具体类型短函数；自定义 Provider 通过准备好的 enum/function pointer/trait 慢路径扩展。注册表查找不发生在每个 SSE 事件。
 
@@ -335,7 +335,7 @@ F = free + active_reserved + unresolved_reserved + locally_consumed
 - 同协议：保留原 Bytes，旁路 SSE framing 和必要的 usage 字段扫描；只有语义证明不含用量的事件才能快跳过。转义键、未知格式走有界 fallback，不能仅凭没找到明文 `usage` 就漏账。
 - 普通 JSON：复用现有解析/有界缓冲取得 usage；大包增量 visitor 可后续专门优化，不能提前宣称启用计费后仍完全不观察 body。
 - 可信计量在 response/SSE Filter 之前，插件只看只读副本/兼容展示视图，不能修改账户和实际扣款金额。
-- client `include_usage=false` 不得关闭服务端计量；必要时控制出站 usage 开关。若为隐藏 usage 过滤同协议事件，就不再承诺逐字节透明转发。
+- client `include_usage=false` 不得关闭服务端计量；服务端计量获取的 usage 默认透传给下游。同协议不再为隐藏 usage 过滤事件，逐字节透明转发保持。
 - provider 的 finish chunk 可能早于 final usage；协议结束和账务完整性分别判断。缺字段保持 unknown，不以 `None=0` 结算。
 
 ### 9.2 TPM、日月配额和中途停止

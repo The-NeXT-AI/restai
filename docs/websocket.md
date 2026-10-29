@@ -14,7 +14,7 @@
 
 ### 入口配置
 
-独立 WS 路由使用上述协议标识，必须有固定 `upstream_model`。支持同协议原生转发，以及 `openai-realtime` ↔ `gemini-live` 的显式公共子集转换。`openai-responses-ws` 只对接同协议，不转换成语音会话；普通 HTTP JSON/SSE 与 WS 也不互转。
+独立 WS 路由使用上述协议标识，必须有固定 `upstream_model`。支持同协议原生转发，以及 `openai-realtime` ↔ `gemini-live` 的显式公共子集转换。`openai-responses-ws` 只对接同协议，不转换成语音会话；普通聊天 HTTP JSON/SSE 与这些实时 WS 协议也不互转。独立 ASR/TTS 支持 [原生 WS 实时链路](speech-websocket.md)，以及 [HTTP→任务 WS 桥接](speech-bridge.md)；两者均复用现有 DashScope 任务协议，不使用此处的 Realtime/Live token 计费。
 
 若已有 HTTP Responses 路由，可保持 `openai-responses` 和 HTTP(S) 上游 URL，并显式添加：
 

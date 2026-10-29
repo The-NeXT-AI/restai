@@ -1,0 +1,33 @@
+# Portal owns models[].routing; entry protocols and trusted local paths stay here.
+# Inject RESTAI_PORTAL_TOKEN securely; it must match Portal GATEWAY_SERVICE_TOKEN.
+listen = "127.0.0.1:8080"
+
+[portal]
+url = "http://127.0.0.1:3000"
+node_id = "gateway-routing-1"
+# Match the management release scope; these labels are deployment-owned.
+environment = "default"
+node_group = "default"
+catalog_poll_secs = 30
+status_interval_secs = 10
+control_max_stale_secs = 120
+journal = "portal-routing-usage.jsonl"
+
+# Required if the catalog contains BYOK providers; independent of Portal auth.
+[byok]
+header = "x-restai-upstream-key"
+
+[observability]
+enabled = true
+usage = true
+
+# Optional infrastructure for Portal policies with sticky=true.
+# This is a node-owned path, never supplied by the remote catalog.
+[routing.binding]
+path = "portal-routing-bindings.sqlite3"
+namespace = "portal-routing"
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+portal_models = true

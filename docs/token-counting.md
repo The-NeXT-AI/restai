@@ -90,8 +90,8 @@ template_kwargs = { enable_thinking = false }
 可运行的**合成 tiny tokenizer 演示**：`src/core/examples/count-tokens.toml`，无需真实 API Key 或推理服务：
 
 ```sh
-cargo run --locked -- -c src/core/examples/count-tokens.toml --check
-cargo run --locked -- -c src/core/examples/count-tokens.toml
+cargo run --locked --features local-tokenizers -- -c src/core/examples/count-tokens.toml --check
+cargo run --locked --features local-tokenizers -- -c src/core/examples/count-tokens.toml
 curl http://127.0.0.1:8080/v1/chat/completions/count_tokens \
   -H 'Content-Type: application/json' \
   -d '{"model":"local/tiny","messages":[{"role":"user","content":"hello world"}]}'
@@ -111,6 +111,6 @@ curl http://127.0.0.1:8080/v1/chat/completions/count_tokens \
 - 带请求 hooks / Server Tools 注入的路由暂拒绝计数，不能冒充已经执行过同样的提示词改写。
 - `--check` 离线加载并解析文件，不要求上游密钥、不调用供应商。路径相对配置文件目录；Embed 必须提供绝对路径或显式绝对 `base_dir`。
 - 显式 reload 会重新读取 artifact 内容。相同内容共享不可变 tokenizer；同一路径内容改变会准备新快照。失败候选不发布，旧请求/旧模型计数仍使用旧快照，不自动监视文件变化。
-- CLI 默认启用 `local-tokenizers`；Embed 通过 Cargo feature `local-tokenizers` 启用。裁剪后仅保留上游计数；配置本地 tokenizer 时明确报错。WASM/kernel/client 不依赖原生 tokenizer 或模板引擎。
+- CLI 与 Embed 默认均不启用 `local-tokenizers`，仅保留上游计数；需要本地计数时显式添加 Cargo feature `local-tokenizers`。未启用时配置本地 tokenizer 会明确报错。WASM/kernel/client 不依赖原生 tokenizer 或模板引擎。
 
 官方契约核对来源（2026-10-20）：Anthropic Messages Count Tokens 文档、Google Gemini API Tokens 文档、OpenAI 官方 API Reference 的 Responses Input Tokens 及官方 Python SDK `responses/input_tokens.py`；实现的网关扩展路径与原生端点已在表格中区分。
