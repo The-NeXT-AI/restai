@@ -259,11 +259,50 @@ fn partial_live_snapshot_is_not_final_evidence() {
     assert!(!m.usage().complete);
 }
 #[test]
+fn heartbeat_live_snapshot_does_not_finalize_or_abort_the_task() {
+    let mut s = ready(true);
+    s.client_binary(&[0, 0]).unwrap();
+    let mut heartbeat = event("result-generated");
+    heartbeat["payload"] = json!({"output":{"sentence":{"heartbeat":true}},"usage":usage()});
+    assert_eq!(s.server(&heartbeat).unwrap(), Event::Progress);
+    assert_eq!(s.billing_usage().observed_units, Some(2));
+    assert!(!s.billing_usage().observed_after_input);
+    s.client(&mut command("finish-task", json!({})), "fixed")
+        .unwrap();
+    s.server(&heartbeat).unwrap();
+    s.server(&event("task-finished")).unwrap();
+    assert!(!s.billing_usage().complete);
+}
+#[test]
+fn integer_second_coverage_handles_fractional_audio_without_a_whole_second_tolerance() {
+    for (samples, reported, floor, complete) in [
+        (26 * 16000 + 8000, 26, 26, true),
+        (27 * 16000 - 1, 26, 26, true),
+        (27 * 16000, 26, 27, false),
+        (28 * 16000 + 8000, 26, 28, false),
+        (8000, 0, 1, false),
+        (8000, 1, 1, true),
+    ] {
+        let mut s = ready(true);
+        s.client_binary(&vec![0; samples * 2]).unwrap();
+        s.client(&mut command("finish-task", json!({})), "fixed")
+            .unwrap();
+        assert_eq!(s.coverage_floor(), floor);
+        let mut terminal = event("task-finished");
+        terminal["payload"]["usage"] = json!({"duration":reported});
+        assert_eq!(s.server(&terminal).unwrap(), Event::Finished);
+        assert_eq!(s.billing_usage().observed_units, Some(reported));
+        assert_eq!(s.billing_usage().complete, complete);
+        assert_eq!(s.billing_usage().final_units, complete.then_some(reported));
+    }
+}
+#[test]
 fn http_bridge_also_accepts_generic_token_metadata_and_sentence_id_revisions() {
     let mut s = Session::new(Backend::Paraformer, ID.into(), 4096);
     s.server(&event("task-started")).unwrap();
     let mut partial = sentence("he", false);
     partial["payload"]["output"]["sentence"]["begin_time"] = json!(0);
+    partial["payload"]["usage"] = usage();
     s.server_json(&serde_json::to_vec(&partial).unwrap())
         .unwrap();
     s.input_finished().unwrap();

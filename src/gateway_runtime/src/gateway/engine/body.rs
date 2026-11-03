@@ -592,3 +592,16 @@ pub(super) fn raw_operation(
         }
     })
 }
+
+/// Preserve the original frame/lifecycle ownership while stopping long HTTP/SSE on revocation.
+pub(super) fn delegated_body(
+    mut body: WireBody,
+    stop: tokio_util::sync::CancellationToken,
+) -> WireBody {
+    frames(async_stream::try_stream! {
+        loop {
+            let next=tokio::select! {biased;_=stop.cancelled()=>Err(crate::Error::Protocol("delegation expired or revoked".into())),frame=body.frame()=>Ok(frame)}?;
+            match next {Some(frame)=>yield frame?,None=>break,}
+        }
+    })
+}

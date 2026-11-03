@@ -306,7 +306,11 @@ impl RoutingConfig {
                 });
             let cap = adapter.metering_capabilities();
             if (strict && !cap.bounded_text_tools)
-                || ((strict || c.observability.usage) && !cap.trusted_usage)
+                || ((strict
+                    || (c.observability.usage
+                        && adapter.operation().is_none()
+                        && adapter.websocket_protocol().is_none()))
+                    && !cap.trusted_usage)
             {
                 return Err(Error::Config(
                     "deployment lacks required bounded-request/trusted-usage capabilities".into(),
@@ -315,8 +319,21 @@ impl RoutingConfig {
 
             let url = reqwest::Url::parse(&d.url)
                 .map_err(|_| Error::Config("invalid deployment URL".into()))?;
-            if !matches!(url.scheme(), "http" | "https")
-                || url.host_str().is_none()
+            let ws = adapter.websocket_protocol().is_some()
+                || adapter
+                    .operation()
+                    .is_some_and(|s| s.speech_websocket().is_some());
+            let loopback = url.host_str().is_some_and(|h| {
+                h == "localhost"
+                    || h.trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.to_canonical().is_loopback())
+            });
+            if !(if ws {
+                url.scheme() == "wss" || (url.scheme() == "ws" && loopback)
+            } else {
+                matches!(url.scheme(), "http" | "https")
+            }) || url.host_str().is_none()
                 || !url.username().is_empty()
                 || url.password().is_some()
                 || url.fragment().is_some()
@@ -391,6 +408,19 @@ impl RoutingConfig {
                     return Err(Error::Config(
                         "compiled deployment route capacity exceeded".into(),
                     ));
+                }
+                if let Some(d) = ids.get(id.as_str()) {
+                    let entry = c.routes.iter().find(|r| r.path == m.path).expect("entry");
+                    if entry.portal_models
+                        && !crate::config::catalog_protocols::compatible(
+                            &entry.client_protocol,
+                            &d.protocol,
+                        )
+                    {
+                        return Err(Error::Config(
+                            "incompatible Portal operation/transport channel".into(),
+                        ));
+                    }
                 }
                 if !ids.contains_key(id.as_str()) || !seen.insert(id) {
                     return Err(Error::Config(

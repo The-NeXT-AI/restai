@@ -221,20 +221,25 @@ fn validate_channel(
     }
     let client = registry.adapter(client_protocol)?;
     let upstream = registry.adapter(upstream_protocol)?;
-    // System One is the only audited native operation with a token
-    // usage contract. Do not open BYOK for media/jobs or conversions.
+    // BYOK never spends platform funds. Admit only audited operation/duplex pairs;
+    // optional usage observation is not proof of a zero-cost request.
     let allowed_operation = match (client.operation(), upstream.operation()) {
         (None, None) => true,
         (Some(source), Some(target)) => {
             use crate::protocol::operations::{Format, Operation};
-            source.operation == Operation::SystemOne
+            (source.operation == Operation::SystemOne
                 && target.operation == Operation::SystemOne
                 && source.format == Format::Typesafe
-                && target.format == Format::Typesafe
+                && target.format == Format::Typesafe)
+                || crate::config::catalog_protocols::compatible(client_protocol, upstream_protocol)
         }
         _ => false,
     };
-    if !allowed_operation || !upstream.metering_capabilities().trusted_usage {
+    if !allowed_operation
+        || (!upstream.metering_capabilities().trusted_usage
+            && upstream.operation().is_none()
+            && upstream.websocket_protocol().is_none())
+    {
         return Err(fail("BYOK requires an upstream with trusted token usage"));
     }
     let url = reqwest::Url::parse(url).map_err(|_| fail("invalid BYOK upstream URL"))?;
@@ -245,7 +250,12 @@ fn validate_channel(
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.to_canonical().is_loopback())
     });
-    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+    let ws = crate::config::catalog_protocols::websocket(upstream_protocol);
+    if !(if ws {
+        url.scheme() == "wss" || url.scheme() == "ws" && loopback
+    } else {
+        url.scheme() == "https" || url.scheme() == "http" && loopback
+    }) {
         return Err(fail(
             "BYOK requires HTTPS upstreams (HTTP is only allowed on loopback)",
         ));

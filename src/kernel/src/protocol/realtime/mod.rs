@@ -7,7 +7,10 @@ use crate::{Error, Result};
 pub use conversion::{Duplex, RealtimeBridge};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-pub use usage::{gemini_usage, openai_realtime_usage, responses_usage};
+pub use usage::{
+    gemini_http_usage, gemini_usage, openai_chat_usage, openai_image_usage, openai_realtime_usage,
+    responses_usage,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

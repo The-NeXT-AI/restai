@@ -31,6 +31,8 @@ pub struct CacheWriteUse {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct BillingRecord {
+    #[serde(skip)]
+    pub modality_usage: Option<super::realtime::Usage>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
@@ -56,6 +58,7 @@ impl BillingRecord {
     pub fn merge(&mut self, update: Self) {
         macro_rules! replace { ($($field:ident),*) => {$(if update.$field.is_some() { self.$field = update.$field; })*}; }
         replace!(
+            modality_usage,
             input_tokens,
             output_tokens,
             cached_input_tokens,

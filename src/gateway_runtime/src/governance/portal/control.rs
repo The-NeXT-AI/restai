@@ -41,6 +41,7 @@ pub struct VersionedLimits {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IdentityPolicy {
+    pub parent: Option<VersionedLimits>,
     pub key: Option<VersionedLimits>,
     pub tenant: Option<VersionedLimits>,
 }
@@ -344,7 +345,7 @@ impl Governor {
             capacity,
         )
     }
-    fn acquire_attempt(
+    pub(super) fn acquire_attempt(
         self: &Arc<Self>,
         scopes: Vec<Scope>,
         tokens: u64,
@@ -595,6 +596,12 @@ pub(super) fn runtime_scopes(binding: &Binding) -> Vec<Scope> {
             policy: p.clone(),
         });
     }
+    if let (Some(p), Some(d)) = (&binding.runtime_policy.parent, &binding.delegation) {
+        scopes.push(Scope {
+            id: format!("key:{}", d.parent_key_id),
+            policy: p.clone(),
+        });
+    }
     if let Some(p) = &binding.runtime_policy.key {
         scopes.push(Scope {
             id: format!("key:{}", binding.key_id),
@@ -698,10 +705,21 @@ impl Ticket {
         let mut tokens = 0;
         if tpm || max_input.is_some() || max_output.is_some() {
             let facts = crate::access::inspect_chain(chain, |v| {
-                adapter.inspect_metered_request(v, stream, model)
+                super::metering::inspect_request(
+                    self.binding
+                        .models
+                        .iter()
+                        .find(|m| m.model == metering.unwrap_or(model)),
+                    adapter,
+                    v,
+                    stream,
+                    model,
+                )
             })?;
             if !facts.model_matches
-                || facts.output_cap.is_some_and(|c| max_output.is_some_and(|v| c > v))
+                || facts
+                    .output_cap
+                    .is_some_and(|c| max_output.is_some_and(|v| c > v))
             {
                 return Err(policy(
                     http::StatusCode::BAD_REQUEST,

@@ -189,6 +189,37 @@ fn images_reject_unequal_counts_and_non_equivalent_options() {
 }
 #[cfg(all(feature = "protocol-openai", feature = "protocol-gemini"))]
 #[test]
+fn speech_conversion_drops_only_unmapped_optional_controls() {
+    let a = spec("openai-speech");
+    let g = spec("gemini-speech");
+    let base = json!({"model":"a","input":"你好","voice":"Kore","response_format":"pcm"});
+    let expected = convert_json_request(a, g, &base, "fixed").unwrap();
+    let mut v = base.clone();
+    v["instructions"] = json!("Speak cheerfully");
+    v["speed"] = json!(1.5);
+    v["metadata"] = json!({"nested":[true, null]});
+    assert_eq!(convert_json_request(a, g, &v, "fixed").unwrap(), expected);
+
+    let mut gemini = expected;
+    gemini["systemInstruction"] = json!({"parts":[{"text":"Speak cheerfully"}]});
+    gemini["generationConfig"]["temperature"] = json!(0.7);
+    gemini["generationConfig"]["speechConfig"]["unused"] = json!({});
+    assert_eq!(convert_json_request(g, a, &gemini, "a").unwrap(), base);
+    for (key, value) in [
+        ("stream", json!(true)),
+        ("speed", json!("fast")),
+        ("speed", json!(0)),
+        ("response_format", json!("mp3")),
+        ("input", json!(null)),
+        ("voice", json!({})),
+    ] {
+        let mut v = base.clone();
+        v[key] = value;
+        assert!(convert_json_request(a, g, &v, "fixed").is_err(), "{key}");
+    }
+}
+#[cfg(all(feature = "protocol-openai", feature = "protocol-gemini"))]
+#[test]
 fn speech_voice_and_pcm_sample_layout_are_exact() {
     let a = spec("openai-speech");
     let g = spec("gemini-speech");

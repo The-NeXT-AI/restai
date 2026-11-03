@@ -3,6 +3,7 @@
 
 mod admission;
 mod catalog;
+mod channel;
 mod counting;
 mod upstream_error;
 use admission::RequestTicket;
@@ -241,6 +242,9 @@ pub(crate) fn error_response(
         Error::Timeout(m) => format!("timeout: {m}"),
         Error::Busy => "gateway at capacity".into(),
         Error::Json(_) | Error::CompatJson(_) => "invalid JSON request".into(),
+        Error::Protocol(_) => speech_bridge::public_error(error)
+            .unwrap_or("upstream or gateway failure")
+            .into(),
         _ => "upstream or gateway failure".into(),
     };
     let body = protocol.map_or_else(
@@ -522,10 +526,17 @@ impl PreparedGateway {
                     .as_deref()
                     .map(|name| secrets.get(name))
                     .transpose()?;
-                let urls = upstream.upstream_urls(
-                    reqwest::Url::parse(&r.upstream_url).expect("validated URL"),
-                    r.upstream_model.as_deref(),
-                )?;
+                let url = reqwest::Url::parse(&r.upstream_url).expect("validated URL");
+                let urls = if r.portal_models
+                    && crate::config::catalog_protocols::is_pending(&r.upstream_url)
+                {
+                    // A sentinel is never dialed. In particular, native Google
+                    // adapters require real resource paths which do not exist
+                    // until the first compatible catalog generation arrives.
+                    [url.clone(), url]
+                } else {
+                    upstream.upstream_urls(url, r.upstream_model.as_deref())?
+                };
                 let headers = upstream.upstream_headers(key.as_deref())?;
                 Ok(PreparedRoute {
                     byok: r.byok,
@@ -836,11 +847,20 @@ impl PreparedGateway {
                 .take(self.config.routes.len())
                 .position(|r| {
                     r.client.operation().is_some()
-                        && crate::protocol::operations::resource_id(
+                        && (crate::protocol::operations::resource_id(
                             &r.config.path,
                             req.uri().path(),
                         )
                         .is_some()
+                            || (r
+                                .client
+                                .operation()
+                                .is_some_and(|s| s.name == "veo-video-get")
+                                && crate::protocol::operations::veo_resource_id(
+                                    &r.config.path,
+                                    req.uri().path(),
+                                )
+                                .is_some()))
                 })
         });
         let is_models = req.uri().path() == "/v1/models";
@@ -1059,7 +1079,7 @@ impl PreparedGateway {
     {
         let route = &self.routes[index];
         if route.config.portal_models
-            && route.config.upstream_url == "http://127.0.0.1:9/restai-portal-models-pending"
+            && crate::config::catalog_protocols::is_pending(&route.config.upstream_url)
         {
             return Err(Error::Policy {
                 status: StatusCode::NOT_FOUND,
@@ -1262,7 +1282,22 @@ impl PreparedGateway {
             _body_budget: self.resources.bodies.lease(),
             observer,
         });
-        let result = self.execute(index, req, &mut slot).await;
+        let cancellation = slot
+            .as_ref()
+            .and_then(|life| life.access.as_ref())
+            .and_then(RequestTicket::delegation_stop);
+        let result = if let Some(stop) = &cancellation {
+            tokio::select! {biased;_=stop.cancelled()=>Err(Error::Policy{status:StatusCode::UNAUTHORIZED,reason:"delegation_expired_or_revoked",retry_after:None}),result=self.execute(index,req,&mut slot)=>result}
+        } else {
+            self.execute(index, req, &mut slot).await
+        };
+        let result = result.map(|mut response| {
+            if let Some(stop) = cancellation {
+                let body = std::mem::replace(response.body_mut(), full(Bytes::new()));
+                *response.body_mut() = body::delegated_body(body, stop);
+            }
+            response
+        });
         if let Err(error) = &result
             && let Some(life) = slot.as_mut()
         {
@@ -1296,7 +1331,7 @@ impl PreparedGateway {
         let life = slot.as_mut().expect("request lifecycle");
         let id = life.ctx.id;
         life.ctx.state.advance(Phase::Reading)?;
-        let operation_head = route
+        let mut operation_head = route
             .client
             .operation()
             .map(|spec| operations::RequestHead::new(&req, spec))
@@ -1337,6 +1372,55 @@ impl PreparedGateway {
         );
         if let Some(o) = &mut life.observation {
             o.report.request_bytes = lease.data_mut().len() as u64;
+        }
+        if self.routing.has_path(index)
+            && let Some(head) = operation_head.take()
+        {
+            let model = operations::public_model(&head, lease.data_mut())?;
+            if let Some(credential) = life.byok.as_mut() {
+                self.byok.as_ref().expect("BYOK").bind_request(
+                    credential,
+                    &route.config.path,
+                    &model,
+                )?;
+            }
+            let (selected, deployment, scope) = self
+                .select_transport(
+                    index,
+                    &model,
+                    life.access.as_ref(),
+                    life.byok.as_ref(),
+                    life.routing_identity,
+                    life.manual_channel.as_deref(),
+                )
+                .await?;
+            life.deployment = deployment;
+            if let Some(scope) = scope {
+                life._scopes.push(scope);
+            }
+            life.ctx.client_model = model;
+            let chosen = &self.routes[selected];
+            life.byok_active = chosen.byok;
+            if let Some(ticket) = life.access.as_mut() {
+                ticket.bind_runtime_channel(chosen.portal_channel.clone());
+                ticket.bind_supplier(
+                    chosen.urls[0].as_str(),
+                    chosen.effective_model.as_deref().unwrap_or(""),
+                );
+            }
+            return if chosen
+                .upstream
+                .operation()
+                .is_some_and(|s| s.speech_websocket().is_some())
+            {
+                self.clone()
+                    .execute_speech_bridge(selected, head, lease, request_budget, slot)
+                    .await
+            } else {
+                self.clone()
+                    .execute_operation(selected, head, lease, request_budget, slot)
+                    .await
+            };
         }
         if let Some(credential) = life.byok.as_mut() {
             let original_model = if self.routing.has_path(index) {
@@ -1433,12 +1517,11 @@ impl PreparedGateway {
         #[cfg(feature = "protocol-gemini")]
         if route.client.name() == "gemini-interactions"
             && let Some(input) = &filtered_input
+            && input.get("agent").is_some()
         {
-            if input.get("agent").is_some() {
-                return Err(Error::Unsupported(
-                    "request hooks cannot introduce native agent execution".into(),
-                ));
-            }
+            return Err(Error::Unsupported(
+                "request hooks cannot introduce native agent execution".into(),
+            ));
         }
         if let Some(tools) = &self.server_tools
             && (tools.wants_request(&route.config.path, lease.data_mut())

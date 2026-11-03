@@ -541,10 +541,9 @@ async fn funded_native_asr_and_tts_settle_real_terminal_usage() {
         assert_eq!(r["outcome"], "final");
         let units = if asr { 2 } else { 5 };
         assert_eq!(r["speech"]["usage"]["final_units"], units);
-        assert_eq!(
-            r["speech"]["usage"]["coverage_floor"],
-            if asr { 2 } else { 1 }
-        );
+        // 1s plus one PCM sample has a one-second lower bound. The supplier's
+        // final two seconds still drive the unchanged actual charge below.
+        assert_eq!(r["speech"]["usage"]["coverage_floor"], 1);
         assert_eq!(
             r["charge_peta"],
             (u128::from(units as u64) * 1_000_000_000_000).to_string()

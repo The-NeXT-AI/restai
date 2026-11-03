@@ -1,0 +1,106 @@
+# Requires the upgraded multimodal gateway; not the historical pinned image.
+# Local Portal-managed text, media and WebSocket entries. Provider endpoints, credentials and models
+# come exclusively from the Portal catalog; no placeholder supplier is dialed.
+listen = "127.0.0.1:8080"
+workers = 2
+max_connections = 512
+max_inflight = 64
+shutdown_timeout_secs = 30
+
+[portal]
+url = "http://127.0.0.1:3000"
+service_token_env = "RESTAI_PORTAL_TOKEN"
+node_id = "portal-multimodal-local-1"
+journal = "../../../target/portal-multimodal-usage.jsonl"
+durable_request = true
+max_journal_bytes = 67108864
+catalog_poll_secs = 1
+
+[byok]
+header = "x-restai-upstream-key"
+
+[observability]
+enabled = true
+usage = true
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+portal_models = true
+
+[[routes]]
+path = "/v1/responses"
+client_protocol = "openai-responses"
+portal_models = true
+
+[[routes]]
+path = "/v1/messages"
+client_protocol = "anthropic"
+portal_models = true
+
+[[routes]]
+path = "/v1beta/interactions"
+client_protocol = "gemini-interactions"
+portal_models = true
+
+[[routes]]
+path = "/v1/images/generations"
+client_protocol = "openai-images"
+portal_models = true
+
+[[routes]]
+path = "/v1/images/edits"
+client_protocol = "openai-image-edits"
+portal_models = true
+
+[[routes]]
+path = "/v1/audio/speech"
+client_protocol = "openai-speech"
+portal_models = true
+
+[[routes]]
+path = "/v1/audio/transcriptions"
+client_protocol = "openai-transcriptions"
+portal_models = true
+
+[[routes]]
+path = "/v1/audio/translations"
+client_protocol = "openai-translations"
+portal_models = true
+
+# Creation only: no implicit resource ownership, polling or TTL refunds.
+[[routes]]
+path = "/v1/videos"
+client_protocol = "openai-videos"
+portal_models = true
+
+[[routes]]
+path = "/v1/embeddings"
+client_protocol = "openai-embeddings"
+portal_models = true
+
+# Public model selector: ?model=<provider/model>; credentials stay in headers.
+[[routes]]
+path = "/v1/responses/ws"
+client_protocol = "openai-responses-ws"
+portal_models = true
+
+[[routes]]
+path = "/v1/realtime"
+client_protocol = "openai-realtime"
+portal_models = true
+
+[[routes]]
+path = "/gemini/live"
+client_protocol = "gemini-live"
+portal_models = true
+
+[[routes]]
+path = "/speech/asr"
+client_protocol = "dashscope-asr-ws"
+portal_models = true
+
+[[routes]]
+path = "/speech/tts"
+client_protocol = "dashscope-tts-ws"
+portal_models = true

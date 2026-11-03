@@ -70,7 +70,7 @@ impl PreparedGateway {
             .upstream
             .operation()
             .expect("validated operation target");
-        if source.operation != Operation::AudioUpload {
+        if source.operation != Operation::AudioUpload && life.deployment.is_none() {
             life._scopes
                 .push(route.upstream_admission.acquire(self.upstream_limit)?);
         }
@@ -93,6 +93,34 @@ impl PreparedGateway {
             .trim()
             .eq_ignore_ascii_case("multipart/form-data");
         let owner = lease.freeze();
+        let operation_stream = !multipart
+            && !owner.bytes().is_empty()
+            && crate::json::with_slice(owner.bytes(), |v| {
+                Ok(v.at("stream").to_owned() == Value::Bool(true))
+            })?;
+        let characters = if matches!(route.upstream.name(), "openai-speech" | "gemini-speech") {
+            let input: Value = crate::json::from_slice(owner.bytes())?;
+            input
+                .get("input")
+                .and_then(|v| v.as_str())
+                .map(|s| s.chars().count() as u64)
+                .or_else(|| {
+                    input
+                        .get("contents")
+                        .and_then(|v| v.as_array())
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|v| v["parts"].as_array())
+                                .flatten()
+                                .filter_map(|p| p["text"].as_str())
+                                .map(|s| s.chars().count() as u64)
+                                .sum()
+                        })
+                })
+        } else {
+            None
+        };
         if (c.access.is_some() || c.portal.is_some()) && !multipart && !owner.bytes().is_empty() {
             crate::json::with_slice(
                 owner.bytes(),
@@ -256,8 +284,17 @@ impl PreparedGateway {
                         c.max_request_bytes,
                     )?
                 } else {
-                    crate::json::raw::scan(owner.bytes(), Some(model))?;
-                    owner.bytes().clone().into()
+                    if route.metering_model.is_some() {
+                        let mut input: Value = crate::json::from_slice(owner.bytes())?;
+                        input
+                            .as_object_mut()
+                            .ok_or_else(|| Error::Invalid("operation input must be object".into()))?
+                            .remove("model");
+                        Bytes::from(crate::json::to_vec(&input)?).into()
+                    } else {
+                        crate::json::raw::scan(owner.bytes(), Some(model))?;
+                        owner.bytes().clone().into()
+                    }
                 };
                 (
                     chain,
@@ -303,27 +340,53 @@ impl PreparedGateway {
             return Err(Error::Limit("operation request bytes"));
         }
         budget.resize(output_len as usize)?;
-        life.ctx.client_model = model.into();
+        if life.ctx.client_model.is_empty() {
+            life.ctx.client_model = model.into();
+        }
         life.ctx.state.advance(Phase::Routing)?;
+        let portal_task_resource = c.portal.is_some()
+            && head.method == http::Method::GET
+            && matches!(
+                source.operation,
+                Operation::VideoGet | Operation::VideoContent
+            );
         if c.video_model(&route.config.path).is_none()
+            && !portal_task_resource
             && let Some(access) = &mut life.access
         {
             access
                 .admit_with_adapter(
                     &chain,
                     model,
-                    None,
+                    route.metering_model.as_deref(),
                     route.upstream.as_ref(),
                     &route.config.client_protocol,
-                    false,
+                    operation_stream,
                     route.byok,
                 )
                 .await?;
         }
+        if let Some(RequestTicket::Portal(ticket)) = life.access.as_ref() {
+            life._body_budget.resize(
+                owner
+                    .bytes()
+                    .len()
+                    .checked_mul(2)
+                    .ok_or(Error::Limit("operation validation exposure"))?,
+            )?;
+            ticket.validate_operation_input(source.name, owner.bytes(), content_type)?;
+        }
+        if let (Some(characters), Some(ticket)) = (characters, life.access.as_ref())
+            && ticket
+                .speech_unit_bound(route.authorization_model(model))
+                .is_some_and(|n| characters > n)
+        {
+            return Err(Error::Limit("speech characters exceed the funded bound"));
+        }
         if let Some(o) = &mut life.observation {
-            o.report.client_model = Some(model.into());
+            o.report.client_model = Some(life.ctx.client_model.as_str().into());
             o.report.upstream_model = Some(model.into());
-            o.report.metering_model = Some(model.into());
+            o.report.metering_model = Some(route.authorization_model(model).into());
             if life.byok_active {
                 o.pricing = self
                     .byok
@@ -331,9 +394,19 @@ impl PreparedGateway {
                     .and_then(|b| b.price(route.upstream.name(), model, &route.urls[0]));
             }
         }
-        let resource = api::resource_id(&route.config.path, &head.path)
-            .ok_or_else(|| Error::Invalid("invalid operation resource id".into()))?;
-        let mut url = api::bind_resource(route.urls[0].clone(), resource)?;
+        let resource = if source.name == "veo-video-get" {
+            api::veo_resource_id(&route.config.path, &head.path)
+                .or_else(|| api::resource_id(&route.config.path, &head.path))
+        } else {
+            api::resource_id(&route.config.path, &head.path)
+        }
+        .ok_or_else(|| Error::Invalid("invalid operation resource id".into()))?;
+        let mut url = if source.name == "veo-video-get" && resource.is_some_and(|r| r.contains('/'))
+        {
+            api::bind_veo_resource(route.urls[0].clone(), resource)?
+        } else {
+            api::bind_resource(route.urls[0].clone(), resource)?
+        };
         if let Some(query) = &head.query {
             url = api::bind_query(
                 url,
@@ -344,6 +417,15 @@ impl PreparedGateway {
                 },
                 query,
             )?;
+        }
+        if portal_task_resource && let Some(RequestTicket::Portal(ticket)) = life.access.as_ref() {
+            ticket
+                .authorize_task_resource(
+                    route.authorization_model(model),
+                    resource.ok_or_else(|| Error::Invalid("missing task resource".into()))?,
+                    &url,
+                )
+                .await?;
         }
         let mut managed_video = self
             .prepare_video(index, &head, owner.bytes(), multipart, life)
@@ -407,6 +489,31 @@ impl PreparedGateway {
         if let Some(trace) = life.observation.as_ref().and_then(|o| o.report.trace) {
             request = request.header("traceparent", trace.header());
         }
+        if let Some(correlation) = life.access.as_ref().and_then(|t| t.correlation()) {
+            request = request.header("x-restai-request-id", correlation);
+        }
+        if let Some(RequestTicket::Portal(ticket)) = &mut life.access
+            && let Some(replay) = ticket
+                .prepare_task(route.urls[0].as_str(), &head.idempotency, owner.bytes())
+                .await?
+        {
+            let output = Bytes::from(crate::json::to_vec(&replay)?);
+            life._body_budget.resize(output.len())?;
+            life.ctx.state.advance(Phase::Connecting)?;
+            life.ctx.state.advance(Phase::Headers)?;
+            life.ctx.state.advance(Phase::Streaming)?;
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("x-restai-idempotent-replay", "true")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, output.len())
+                .body(json_body(
+                    output,
+                    None,
+                    slot.take().expect("task replay lifecycle"),
+                ))
+                .expect("task replay response"));
+        }
         life.ctx.state.advance(Phase::Connecting)?;
         if let Some(access) = &mut life.access {
             access.dispatched();
@@ -419,6 +526,9 @@ impl PreparedGateway {
         .map_err(|_| Error::Timeout("operation upstream headers"))?
         .map_err(|e| Error::http(e.without_url()))?;
         let response = transport::UpstreamResponse::new(response, pool_lease);
+        if let Some(ticket) = life.access.as_mut() {
+            ticket.upstream_headers(response.headers());
+        }
         drop(owner);
         drop(budget);
         life.ctx.state.advance(Phase::Headers)?;
@@ -476,7 +586,9 @@ impl PreparedGateway {
             return Err(Error::UpstreamLimit("operation response bytes"));
         }
         let observe_native = source.format == Format::Typesafe && life.wants_usage();
-        if source.format == target.format && !observe_native {
+        let portal_operation =
+            matches!(life.access.as_ref(),Some(RequestTicket::Portal(t)) if t.metered());
+        if source.format == target.format && !observe_native && !portal_operation {
             let content_type = response
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -544,7 +656,30 @@ impl PreparedGateway {
         })
         .await
         .map_err(|_| Error::Timeout("operation response body"))??;
-        if observe_native {
+        if portal_operation {
+            let content_type = native_content_type
+                .as_ref()
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            life._body_budget.resize(
+                bytes
+                    .data_mut()
+                    .len()
+                    .checked_mul(16)
+                    .ok_or(Error::Limit("operation evidence exposure"))?,
+            )?;
+            if let Some(RequestTicket::Portal(ticket)) = life.access.as_mut() {
+                ticket.bind_task_response(bytes.data_mut()).await?;
+                ticket.observe_operation(
+                    target.name,
+                    model,
+                    characters,
+                    bytes.data_mut(),
+                    content_type,
+                )?;
+            }
+        }
+        if observe_native || (portal_operation && source.format == target.format) {
             let content_type = native_content_type
                 .unwrap_or_else(|| http::HeaderValue::from_static("application/octet-stream"));
             let is_json = content_type.to_str().ok().is_some_and(|ct| {
@@ -554,41 +689,45 @@ impl PreparedGateway {
                     .trim()
                     .eq_ignore_ascii_case("application/json")
             });
-            let observed = if bytes.data_mut().len() >= c.json_offload_threshold_bytes {
-                let job = self
-                    .resources
-                    .json_jobs
-                    .clone()
-                    .acquire_owned()
+            if observe_native {
+                let observed = if bytes.data_mut().len() >= c.json_offload_threshold_bytes {
+                    let job = self
+                        .resources
+                        .json_jobs
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| Error::Busy)?;
+                    let activity = self
+                        .resources
+                        .tasks
+                        .enter(crate::integrations::tasks::Kind::Json);
+                    let adapter = route.upstream.clone();
+                    let budget =
+                        std::mem::replace(&mut life._body_budget, self.resources.bodies.lease());
+                    let (returned, budget, observed) = tokio::task::spawn_blocking(move || {
+                        let _job = job;
+                        let _activity = activity;
+                        let observed =
+                            observe_native_usage(adapter.as_ref(), bytes.data_mut(), is_json);
+                        (bytes, budget, observed)
+                    })
                     .await
-                    .map_err(|_| Error::Busy)?;
-                let activity = self
-                    .resources
-                    .tasks
-                    .enter(crate::integrations::tasks::Kind::Json);
-                let adapter = route.upstream.clone();
-                let budget =
-                    std::mem::replace(&mut life._body_budget, self.resources.bodies.lease());
-                let (returned, budget, observed) = tokio::task::spawn_blocking(move || {
-                    let _job = job;
-                    let _activity = activity;
-                    let observed =
-                        observe_native_usage(adapter.as_ref(), bytes.data_mut(), is_json);
-                    (bytes, budget, observed)
-                })
-                .await
-                .map_err(|_| Error::Protocol("operation usage observation job failed".into()))?;
-                bytes = returned;
-                life._body_budget = budget;
-                observed
-            } else {
-                observe_native_usage(route.upstream.as_ref(), bytes.data_mut(), is_json)
-            };
-            match observed {
-                Ok(trusted) => life.observe_usage(&trusted, true)?,
-                Err(_) => {
-                    if let Some(o) = &mut life.observation {
-                        o.report.error = Some("invalid_optional_usage");
+                    .map_err(|_| {
+                        Error::Protocol("operation usage observation job failed".into())
+                    })?;
+                    bytes = returned;
+                    life._body_budget = budget;
+                    observed
+                } else {
+                    observe_native_usage(route.upstream.as_ref(), bytes.data_mut(), is_json)
+                };
+                match observed {
+                    Ok(trusted) => life.observe_usage(&trusted, true)?,
+                    Err(_) => {
+                        if let Some(o) = &mut life.observation {
+                            o.report.error = Some("invalid_optional_usage");
+                        }
                     }
                 }
             }
@@ -609,6 +748,9 @@ impl PreparedGateway {
                     slot.take().expect("operation lifecycle"),
                 ))
                 .expect("observed native operation response"));
+        }
+        if portal_operation {
+            life.upstream_complete = true;
         }
         let original = request_json.take().expect("conversion request");
         let (output, content_type) = if bytes.data_mut().len() >= c.json_offload_threshold_bytes {
@@ -742,4 +884,39 @@ fn observe_native_usage(
     let mut trusted = crate::billing::BillingRecord::default();
     adapter.observe_usage(&mut trusted, bytes)?;
     Ok(trusted)
+}
+
+/// A Portal operation chooses a model using an unambiguous JSON/multipart scalar.
+/// This only chooses a candidate; authorization still uses the resolved ticket.
+pub(super) fn public_model(head: &RequestHead, bytes: &[u8]) -> Result<String> {
+    let content_type = head
+        .content_type
+        .as_ref()
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    let model = if content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("multipart/form-data")
+    {
+        let boundary = api::multipart::boundary(content_type)?;
+        let fields = api::multipart::parse(bytes, boundary)?;
+        let models: Vec<_> = fields.iter().filter(|p| p.name == "model").collect();
+        if models.len() != 1 || models[0].filename.is_some() {
+            return Err(Error::Invalid(
+                "multipart requires exactly one scalar model".into(),
+            ));
+        }
+        std::str::from_utf8(&bytes[models[0].data.clone()])
+            .map_err(|_| Error::Invalid("model must be UTF-8".into()))?
+            .to_owned()
+    } else {
+        crate::json::raw::scan(bytes, None)?.model.into_owned()
+    };
+    if model.is_empty() || model.len() > 256 {
+        return Err(Error::Invalid("model must have 1..=256 bytes".into()));
+    }
+    Ok(model)
 }

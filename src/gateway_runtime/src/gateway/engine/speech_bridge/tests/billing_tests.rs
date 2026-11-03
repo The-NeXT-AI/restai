@@ -200,6 +200,129 @@ async fn funded_asr_uses_final_post_input_supplier_duration_not_audio_bytes() {
     stop(&g).await;
 }
 #[tokio::test]
+async fn funded_asr_accepts_partial_and_heartbeat_usage_but_settles_only_final_evidence() {
+    for final_evidence in [false, true] {
+        let j = Journal::new();
+        let (url, vendor) = mock(move |mut ws| async move {
+            let id = start(&mut ws, true).await;
+            let _ = next(&mut ws).await;
+            let mut partial = event(&id, "result-generated");
+            partial["payload"] = json!({
+                "output":{"sentence":{"begin_time":0,"text":"","sentence_end":false}},
+                "usage":{"duration":1}
+            });
+            send(&mut ws, partial.clone()).await;
+            assert_eq!(json(&mut ws).await["header"]["action"], "finish-task");
+            let mut heartbeat = event(&id, "result-generated");
+            heartbeat["payload"] =
+                json!({"output":{"sentence":{"heartbeat":true}},"usage":{"duration":3}});
+            send(&mut ws, heartbeat).await;
+            partial["payload"]["usage"]["duration"] = json!(4);
+            send(&mut ws, partial.clone()).await;
+            if final_evidence {
+                partial["payload"]["output"]["sentence"]["text"] = json!("hello");
+                partial["payload"]["output"]["sentence"]["sentence_end"] = json!(true);
+                partial["payload"]["usage"]["duration"] = json!(5);
+                send(&mut ws, partial).await;
+            }
+            send(&mut ws, event(&id, "task-finished")).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        let g = build_funded(funded_config(&url, true, &j.0)).await;
+        let response = g.handle(asr_request()).await;
+        assert_eq!(response.status(), if final_evidence { 200 } else { 502 });
+        let value: Value = serde_json::from_slice(&body(response).await).unwrap();
+        let r = record(&g, &j).await;
+        if final_evidence {
+            assert_eq!(value, json!({"text":"hello"}));
+            assert_final(&r, 5);
+        } else {
+            assert_eq!(value["error"]["message"], "speech_missing_final_usage");
+            assert_eq!(r["outcome"], "unknown");
+            assert!(r["charge_peta"].is_null());
+            assert!(r["speech"]["usage"]["final_units"].is_null());
+        }
+        vendor.await.unwrap();
+        stop(&g).await;
+    }
+}
+#[tokio::test]
+async fn funded_asr_fractional_second_lower_bound_preserves_supplier_evidence_and_holds() {
+    for (bytes, duration, floor, succeeds) in [
+        (80000, 2, 2, true),  // 2.5s input, 2 supplier seconds
+        (64000, 1, 2, false), // exact 2s input cannot be covered by 1s
+        (80000, 1, 2, false), // 2.5s input cannot be covered by 1s
+    ] {
+        let j = Journal::new();
+        let (url, vendor) = mock(move |mut ws| async move {
+            let id = start(&mut ws, true).await;
+            let mut received = 0;
+            loop {
+                match next(&mut ws).await {
+                    Message::Binary(chunk) => received += chunk.len(),
+                    Message::Text(command) => {
+                        let value: Value = serde_json::from_str(&command).unwrap();
+                        assert_eq!(value["header"]["action"], "finish-task");
+                        break;
+                    }
+                    other => panic!("unexpected client frame: {other:?}"),
+                }
+            }
+            assert_eq!(received, bytes);
+            let mut result = event(&id, "result-generated");
+            result["payload"] = json!({
+                "output":{"sentence":{"begin_time":0,"text":"hello","sentence_end":true}},
+                "usage":{"duration":duration}
+            });
+            send(&mut ws, result).await;
+            send(&mut ws, event(&id, "task-finished")).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        let g = build_funded(funded_config(&url, true, &j.0)).await;
+        let response = g.handle(audio_request(bytes)).await;
+        assert_eq!(response.status(), if succeeds { 200 } else { 502 });
+        drop(body(response).await);
+        let r = record(&g, &j).await;
+        assert_eq!(r["speech"]["usage"]["coverage_floor"], floor);
+        assert_eq!(r["speech"]["usage"]["observed_units"], duration);
+        if succeeds {
+            assert_final(&r, duration);
+        } else {
+            assert_eq!(r["outcome"], "unknown");
+            assert!(r["charge_peta"].is_null());
+            assert!(r["reserved_quanta"].as_u64().unwrap() > 0);
+        }
+        vendor.await.unwrap();
+        stop(&g).await;
+    }
+}
+#[tokio::test]
+async fn fractional_input_still_uses_ceil_for_funded_admission_before_dialing() {
+    let j = Journal::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let mut c = funded_config(&url, true, &j.0);
+    Arc::make_mut(c.access.as_mut().unwrap())
+        .accounting
+        .as_mut()
+        .unwrap()
+        .speech_models[0]
+        .pricing
+        .max_units = 1;
+    let g = build_funded(c).await;
+    let response = g.handle(audio_request(32002)).await; // 1s + one sample
+    assert_eq!(response.status(), 413);
+    drop(body(response).await);
+    assert!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    stop(&g).await;
+}
+#[tokio::test]
 async fn missing_tts_terminal_usage_retains_unknown_hold_instead_of_zero_charge() {
     let j = Journal::new();
     let (url, vendor) = mock(|mut ws| async move {
@@ -216,7 +339,10 @@ async fn missing_tts_terminal_usage_retains_unknown_hold_instead_of_zero_charge(
     })
     .await;
     let g = build_funded(funded_config(&url, false, &j.0)).await;
-    assert_eq!(g.handle(authorized()).await.status(), 502);
+    let response = g.handle(authorized()).await;
+    assert_eq!(response.status(), 502);
+    let value: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(value["error"]["message"], "speech_missing_final_usage");
     let r = record(&g, &j).await;
     assert_eq!(r["outcome"], "unknown");
     assert!(r["charge_peta"].is_null());

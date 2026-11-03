@@ -102,7 +102,10 @@ impl StreamingSession {
     }
     pub fn coverage_floor(&self) -> u64 {
         if self.backend == Backend::Paraformer && self.rate != 0 {
-            self.audio_bytes.div_ceil(u64::from(self.rate) * 2).max(1)
+            // Integer supplier seconds can omit a fractional input second.
+            // This is a lower-bound cross-check, not a billable unit estimate;
+            // audio() still enforces the exact bounded input exposure.
+            (self.audio_bytes / (u64::from(self.rate) * 2)).max(1)
         } else {
             1
         }

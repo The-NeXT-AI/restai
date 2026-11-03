@@ -175,6 +175,8 @@ fn malformed_routes_and_unsafe_billing_modes_are_rejected() {
         id: "byok/x".into(),
         provider: "byok".into(),
         upstream_model: "x".into(),
+        upstream_protocol: None,
+        request_path: None,
         client_protocols: Vec::new(),
         routing: None,
     });

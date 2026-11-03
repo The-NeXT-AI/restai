@@ -41,7 +41,9 @@ mod transcode;
 
 pub use adapter::{ProtocolAdapter, RequestMetadata, StreamDecoder, StreamEncoder};
 pub use builtin::{BuiltinAdapter, WireProtocol, builtin_adapter};
-pub use metering::{MeteredRequest, MeteringCapabilities, inspect_metered, output_cap_field};
+pub use metering::{
+    MeteredRequest, MeteringCapabilities, inspect_metered, inspect_modalities, output_cap_field,
+};
 pub use model::media;
 pub use model::{
     Completion, Content, Delta, GenerateRequest, Media, MediaKind, MediaSource, Message,

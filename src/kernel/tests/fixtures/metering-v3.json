@@ -1,0 +1,932 @@
+[
+  {
+    "name": "per-asset",
+    "plan": {
+      "schema": 3,
+      "currency": "USD",
+      "components": [
+        {
+          "id": "video",
+          "meter": "video.output.duration",
+          "unit": "millisecond",
+          "rates": [
+            {
+              "when": {
+                "resolution": "1080p"
+              },
+              "amount": "0.5",
+              "per": "1000"
+            }
+          ],
+          "quantum": "1000",
+          "scope": "asset",
+          "minimum": "0",
+          "maximum": "10000",
+          "maxAssets": 2
+        }
+      ]
+    },
+    "measurements": [
+      {
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "quantity": "8200",
+        "asset": "a",
+        "dimensions": {
+          "resolution": "1080p"
+        },
+        "source": "provider",
+        "evidence": "fixture:final"
+      },
+      {
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "quantity": "8200",
+        "asset": "b",
+        "dimensions": {
+          "resolution": "1080p"
+        },
+        "source": "provider",
+        "evidence": "fixture:final"
+      }
+    ],
+    "amount": "9",
+    "upperBound": "10000000000000000",
+    "lines": [
+      {
+        "component": "video",
+        "asset": "a",
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "actualQuantity": "8200",
+        "billableQuantity": "9000",
+        "rate": "0.5",
+        "priceQuantity": "1000",
+        "amount": "4.5",
+        "dimensions": {
+          "resolution": "1080p"
+        }
+      },
+      {
+        "component": "video",
+        "asset": "b",
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "actualQuantity": "8200",
+        "billableQuantity": "9000",
+        "rate": "0.5",
+        "priceQuantity": "1000",
+        "amount": "4.5",
+        "dimensions": {
+          "resolution": "1080p"
+        }
+      }
+    ]
+  },
+  {
+    "name": "request-rounding",
+    "plan": {
+      "schema": 3,
+      "currency": "USD",
+      "components": [
+        {
+          "id": "video",
+          "meter": "video.output.duration",
+          "unit": "millisecond",
+          "rates": [
+            {
+              "when": {
+                "resolution": "1080p"
+              },
+              "amount": "0.5",
+              "per": "1000"
+            }
+          ],
+          "quantum": "1000",
+          "scope": "request",
+          "minimum": "0",
+          "maximum": "20000",
+          "maxAssets": 2
+        }
+      ]
+    },
+    "measurements": [
+      {
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "quantity": "8200",
+        "asset": "a",
+        "dimensions": {
+          "resolution": "1080p"
+        },
+        "source": "provider",
+        "evidence": "fixture:final"
+      },
+      {
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "quantity": "8200",
+        "asset": "b",
+        "dimensions": {
+          "resolution": "1080p"
+        },
+        "source": "provider",
+        "evidence": "fixture:final"
+      }
+    ],
+    "amount": "8.5",
+    "upperBound": "10000000000000000",
+    "lines": [
+      {
+        "component": "video",
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "actualQuantity": "16400",
+        "billableQuantity": "17000",
+        "rate": "0.5",
+        "priceQuantity": "1000",
+        "amount": "8.5",
+        "dimensions": {
+          "resolution": "1080p"
+        }
+      }
+    ]
+  },
+  {
+    "name": "minimum",
+    "plan": {
+      "schema": 3,
+      "currency": "USD",
+      "components": [
+        {
+          "id": "video",
+          "meter": "video.output.duration",
+          "unit": "millisecond",
+          "rates": [
+            {
+              "when": {
+                "resolution": "1080p"
+              },
+              "amount": "0.5",
+              "per": "1000"
+            }
+          ],
+          "quantum": "1000",
+          "scope": "asset",
+          "minimum": "9000",
+          "maximum": "10000",
+          "maxAssets": 2
+        }
+      ]
+    },
+    "measurements": [
+      {
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "quantity": "1",
+        "asset": "a",
+        "dimensions": {
+          "resolution": "1080p"
+        },
+        "source": "provider",
+        "evidence": "fixture:final"
+      }
+    ],
+    "amount": "4.5",
+    "upperBound": "10000000000000000",
+    "lines": [
+      {
+        "component": "video",
+        "asset": "a",
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "actualQuantity": "1",
+        "billableQuantity": "9000",
+        "rate": "0.5",
+        "priceQuantity": "1000",
+        "amount": "4.5",
+        "dimensions": {
+          "resolution": "1080p"
+        }
+      }
+    ]
+  },
+  {
+    "name": "peta-ceil",
+    "plan": {
+      "schema": 3,
+      "currency": "USD",
+      "components": [
+        {
+          "id": "video",
+          "meter": "video.output.duration",
+          "unit": "millisecond",
+          "rates": [
+            {
+              "when": {},
+              "amount": "0.000000000000001",
+              "per": "3"
+            }
+          ],
+          "quantum": "1",
+          "scope": "asset",
+          "minimum": "0",
+          "maximum": "10",
+          "maxAssets": 2
+        }
+      ]
+    },
+    "measurements": [
+      {
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "quantity": "1",
+        "asset": "a",
+        "dimensions": {
+          "resolution": "1080p"
+        },
+        "source": "provider",
+        "evidence": "fixture:final"
+      }
+    ],
+    "amount": "0.000000000000001",
+    "upperBound": "8",
+    "lines": [
+      {
+        "component": "video",
+        "asset": "a",
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "actualQuantity": "1",
+        "billableQuantity": "1",
+        "rate": "0.000000000000001",
+        "priceQuantity": "3",
+        "amount": "0.000000000000001",
+        "dimensions": {
+          "resolution": "1080p"
+        }
+      }
+    ]
+  },
+  {
+    "name": "wide-product",
+    "plan": {
+      "schema": 3,
+      "currency": "USD",
+      "components": [
+        {
+          "id": "video",
+          "meter": "video.output.duration",
+          "unit": "millisecond",
+          "rates": [
+            {
+              "when": {},
+              "amount": "99999999999999.999999999999999",
+              "per": "10000000000000000000000000000000000000"
+            }
+          ],
+          "quantum": "1",
+          "scope": "asset",
+          "minimum": "0",
+          "maximum": "10000000000000000000000000000000000000",
+          "maxAssets": 1
+        }
+      ]
+    },
+    "measurements": [
+      {
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "quantity": "9999999999999999999999999999999999999",
+        "asset": "a",
+        "dimensions": {
+          "resolution": "1080p"
+        },
+        "source": "provider",
+        "evidence": "fixture:final"
+      }
+    ],
+    "amount": "99999999999999.999999999999999",
+    "upperBound": "99999999999999999999999999999",
+    "lines": [
+      {
+        "component": "video",
+        "asset": "a",
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "actualQuantity": "9999999999999999999999999999999999999",
+        "billableQuantity": "9999999999999999999999999999999999999",
+        "rate": "99999999999999.999999999999999",
+        "priceQuantity": "10000000000000000000000000000000000000",
+        "amount": "99999999999999.999999999999999",
+        "dimensions": {
+          "resolution": "1080p"
+        }
+      }
+    ]
+  },
+  {
+    "name": "spec-conditions",
+    "plan": {
+      "schema": 3,
+      "currency": "USD",
+      "components": [
+        {
+          "id": "video",
+          "meter": "video.output.duration",
+          "unit": "millisecond",
+          "rates": [
+            {
+              "when": {
+                "resolution": "1080p"
+              },
+              "amount": "0.5",
+              "per": "1000"
+            },
+            {
+              "when": {
+                "resolution": "4k"
+              },
+              "amount": "0.75",
+              "per": "1000"
+            }
+          ],
+          "quantum": "1000",
+          "scope": "asset",
+          "minimum": "0",
+          "maximum": "10000",
+          "maxAssets": 2
+        }
+      ]
+    },
+    "measurements": [
+      {
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "quantity": "8200",
+        "asset": "a",
+        "dimensions": {
+          "resolution": "1080p"
+        },
+        "source": "provider",
+        "evidence": "fixture:final"
+      },
+      {
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "quantity": "8200",
+        "asset": "b",
+        "dimensions": {
+          "resolution": "4k"
+        },
+        "source": "provider",
+        "evidence": "fixture:final"
+      }
+    ],
+    "amount": "11.25",
+    "upperBound": "15000000000000000",
+    "lines": [
+      {
+        "component": "video",
+        "asset": "a",
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "actualQuantity": "8200",
+        "billableQuantity": "9000",
+        "rate": "0.5",
+        "priceQuantity": "1000",
+        "amount": "4.5",
+        "dimensions": {
+          "resolution": "1080p"
+        }
+      },
+      {
+        "component": "video",
+        "asset": "b",
+        "meter": "video.output.duration",
+        "unit": "millisecond",
+        "actualQuantity": "8200",
+        "billableQuantity": "9000",
+        "rate": "0.75",
+        "priceQuantity": "1000",
+        "amount": "6.75",
+        "dimensions": {
+          "resolution": "4k"
+        }
+      }
+    ]
+  },
+  {
+    "name": "zero-price",
+    "plan": {
+      "schema": 3,
+      "currency": "CNY",
+      "components": [
+        {
+          "id": "free",
+          "meter": "image.output.count",
+          "unit": "image",
+          "quantum": "1",
+          "scope": "request",
+          "minimum": "0",
+          "maximum": "8",
+          "maxAssets": 8,
+          "rates": [
+            {
+              "when": {},
+              "amount": "0",
+              "per": "1"
+            }
+          ]
+        }
+      ]
+    },
+    "measurements": [
+      {
+        "meter": "image.output.count",
+        "unit": "image",
+        "quantity": "3",
+        "asset": "a",
+        "dimensions": {
+          "resolution": "1080p"
+        },
+        "source": "provider",
+        "evidence": "fixture:final"
+      }
+    ],
+    "amount": "0",
+    "upperBound": "0",
+    "lines": [
+      {
+        "component": "free",
+        "meter": "image.output.count",
+        "unit": "image",
+        "actualQuantity": "3",
+        "billableQuantity": "3",
+        "rate": "0",
+        "priceQuantity": "1",
+        "amount": "0",
+        "dimensions": {}
+      }
+    ]
+  },
+  {
+    "name": "all-modalities-with-cache-subsets",
+    "plan": {
+      "schema": 3,
+      "currency": "USD",
+      "components": [
+        {
+          "id": "text.input.uncached_tokens",
+          "meter": "text.input.uncached_tokens",
+          "unit": "token",
+          "rates": [
+            {
+              "when": {},
+              "amount": "1",
+              "per": "1000000"
+            }
+          ],
+          "quantum": "1",
+          "scope": "request",
+          "minimum": "0",
+          "maximum": "1000",
+          "maxAssets": 1
+        },
+        {
+          "id": "text.input.cache_read_tokens",
+          "meter": "text.input.cache_read_tokens",
+          "unit": "token",
+          "rates": [
+            {
+              "when": {},
+              "amount": "0.125",
+              "per": "1000000"
+            }
+          ],
+          "quantum": "1",
+          "scope": "request",
+          "minimum": "0",
+          "maximum": "1000",
+          "maxAssets": 1
+        },
+        {
+          "id": "text.output.tokens",
+          "meter": "text.output.tokens",
+          "unit": "token",
+          "rates": [
+            {
+              "when": {},
+              "amount": "1",
+              "per": "1000000"
+            }
+          ],
+          "quantum": "1",
+          "scope": "request",
+          "minimum": "0",
+          "maximum": "1000",
+          "maxAssets": 1
+        },
+        {
+          "id": "audio.input.uncached_tokens",
+          "meter": "audio.input.uncached_tokens",
+          "unit": "token",
+          "rates": [
+            {
+              "when": {},
+              "amount": "2",
+              "per": "1000000"
+            }
+          ],
+          "quantum": "1",
+          "scope": "request",
+          "minimum": "0",
+          "maximum": "1000",
+          "maxAssets": 1
+        },
+        {
+          "id": "audio.input.cache_read_tokens",
+          "meter": "audio.input.cache_read_tokens",
+          "unit": "token",
+          "rates": [
+            {
+              "when": {},
+              "amount": "0.125",
+              "per": "1000000"
+            }
+          ],
+          "quantum": "1",
+          "scope": "request",
+          "minimum": "0",
+          "maximum": "1000",
+          "maxAssets": 1
+        },
+        {
+          "id": "audio.output.tokens",
+          "meter": "audio.output.tokens",
+          "unit": "token",
+          "rates": [
+            {
+              "when": {},
+              "amount": "2",
+              "per": "1000000"
+            }
+          ],
+          "quantum": "1",
+          "scope": "request",
+          "minimum": "0",
+          "maximum": "1000",
+          "maxAssets": 1
+        },
+        {
+          "id": "image.input.uncached_tokens",
+          "meter": "image.input.uncached_tokens",
+          "unit": "token",
+          "rates": [
+            {
+              "when": {},
+              "amount": "1",
+              "per": "1000000"
+            }
+          ],
+          "quantum": "1",
+          "scope": "request",
+          "minimum": "0",
+          "maximum": "1000",
+          "maxAssets": 1
+        },
+        {
+          "id": "image.input.cache_read_tokens",
+          "meter": "image.input.cache_read_tokens",
+          "unit": "token",
+          "rates": [
+            {
+              "when": {},
+              "amount": "0.125",
+              "per": "1000000"
+            }
+          ],
+          "quantum": "1",
+          "scope": "request",
+          "minimum": "0",
+          "maximum": "1000",
+          "maxAssets": 1
+        },
+        {
+          "id": "image.output.tokens",
+          "meter": "image.output.tokens",
+          "unit": "token",
+          "rates": [
+            {
+              "when": {},
+              "amount": "1",
+              "per": "1000000"
+            }
+          ],
+          "quantum": "1",
+          "scope": "request",
+          "minimum": "0",
+          "maximum": "1000",
+          "maxAssets": 1
+        },
+        {
+          "id": "video.input.uncached_tokens",
+          "meter": "video.input.uncached_tokens",
+          "unit": "token",
+          "rates": [
+            {
+              "when": {},
+              "amount": "1",
+              "per": "1000000"
+            }
+          ],
+          "quantum": "1",
+          "scope": "request",
+          "minimum": "0",
+          "maximum": "1000",
+          "maxAssets": 1
+        },
+        {
+          "id": "video.input.cache_read_tokens",
+          "meter": "video.input.cache_read_tokens",
+          "unit": "token",
+          "rates": [
+            {
+              "when": {},
+              "amount": "0.125",
+              "per": "1000000"
+            }
+          ],
+          "quantum": "1",
+          "scope": "request",
+          "minimum": "0",
+          "maximum": "1000",
+          "maxAssets": 1
+        },
+        {
+          "id": "video.output.tokens",
+          "meter": "video.output.tokens",
+          "unit": "token",
+          "rates": [
+            {
+              "when": {},
+              "amount": "1",
+              "per": "1000000"
+            }
+          ],
+          "quantum": "1",
+          "scope": "request",
+          "minimum": "0",
+          "maximum": "1000",
+          "maxAssets": 1
+        }
+      ]
+    },
+    "measurements": [
+      {
+        "meter": "text.input.uncached_tokens",
+        "quantity": "10",
+        "unit": "token",
+        "asset": "request",
+        "dimensions": {},
+        "source": "provider",
+        "evidence": "provider:golden-modalities"
+      },
+      {
+        "meter": "text.input.cache_read_tokens",
+        "quantity": "2",
+        "unit": "token",
+        "asset": "request",
+        "dimensions": {},
+        "source": "provider",
+        "evidence": "provider:golden-modalities"
+      },
+      {
+        "meter": "text.output.tokens",
+        "quantity": "3",
+        "unit": "token",
+        "asset": "request",
+        "dimensions": {},
+        "source": "provider",
+        "evidence": "provider:golden-modalities"
+      },
+      {
+        "meter": "audio.input.uncached_tokens",
+        "quantity": "20",
+        "unit": "token",
+        "asset": "request",
+        "dimensions": {},
+        "source": "provider",
+        "evidence": "provider:golden-modalities"
+      },
+      {
+        "meter": "audio.input.cache_read_tokens",
+        "quantity": "4",
+        "unit": "token",
+        "asset": "request",
+        "dimensions": {},
+        "source": "provider",
+        "evidence": "provider:golden-modalities"
+      },
+      {
+        "meter": "audio.output.tokens",
+        "quantity": "5",
+        "unit": "token",
+        "asset": "request",
+        "dimensions": {},
+        "source": "provider",
+        "evidence": "provider:golden-modalities"
+      },
+      {
+        "meter": "image.input.uncached_tokens",
+        "quantity": "30",
+        "unit": "token",
+        "asset": "request",
+        "dimensions": {},
+        "source": "provider",
+        "evidence": "provider:golden-modalities"
+      },
+      {
+        "meter": "image.input.cache_read_tokens",
+        "quantity": "6",
+        "unit": "token",
+        "asset": "request",
+        "dimensions": {},
+        "source": "provider",
+        "evidence": "provider:golden-modalities"
+      },
+      {
+        "meter": "image.output.tokens",
+        "quantity": "7",
+        "unit": "token",
+        "asset": "request",
+        "dimensions": {},
+        "source": "provider",
+        "evidence": "provider:golden-modalities"
+      },
+      {
+        "meter": "video.input.uncached_tokens",
+        "quantity": "40",
+        "unit": "token",
+        "asset": "request",
+        "dimensions": {},
+        "source": "provider",
+        "evidence": "provider:golden-modalities"
+      },
+      {
+        "meter": "video.input.cache_read_tokens",
+        "quantity": "8",
+        "unit": "token",
+        "asset": "request",
+        "dimensions": {},
+        "source": "provider",
+        "evidence": "provider:golden-modalities"
+      },
+      {
+        "meter": "video.output.tokens",
+        "quantity": "9",
+        "unit": "token",
+        "asset": "request",
+        "dimensions": {},
+        "source": "provider",
+        "evidence": "provider:golden-modalities"
+      }
+    ],
+    "amount": "0.0001515",
+    "upperBound": "10500000000000",
+    "lines": [
+      {
+        "component": "text.input.uncached_tokens",
+        "meter": "text.input.uncached_tokens",
+        "unit": "token",
+        "actualQuantity": "10",
+        "billableQuantity": "10",
+        "rate": "1",
+        "priceQuantity": "1000000",
+        "amount": "0.00001",
+        "dimensions": {}
+      },
+      {
+        "component": "text.input.cache_read_tokens",
+        "meter": "text.input.cache_read_tokens",
+        "unit": "token",
+        "actualQuantity": "2",
+        "billableQuantity": "2",
+        "rate": "0.125",
+        "priceQuantity": "1000000",
+        "amount": "0.00000025",
+        "dimensions": {}
+      },
+      {
+        "component": "text.output.tokens",
+        "meter": "text.output.tokens",
+        "unit": "token",
+        "actualQuantity": "3",
+        "billableQuantity": "3",
+        "rate": "1",
+        "priceQuantity": "1000000",
+        "amount": "0.000003",
+        "dimensions": {}
+      },
+      {
+        "component": "audio.input.uncached_tokens",
+        "meter": "audio.input.uncached_tokens",
+        "unit": "token",
+        "actualQuantity": "20",
+        "billableQuantity": "20",
+        "rate": "2",
+        "priceQuantity": "1000000",
+        "amount": "0.00004",
+        "dimensions": {}
+      },
+      {
+        "component": "audio.input.cache_read_tokens",
+        "meter": "audio.input.cache_read_tokens",
+        "unit": "token",
+        "actualQuantity": "4",
+        "billableQuantity": "4",
+        "rate": "0.125",
+        "priceQuantity": "1000000",
+        "amount": "0.0000005",
+        "dimensions": {}
+      },
+      {
+        "component": "audio.output.tokens",
+        "meter": "audio.output.tokens",
+        "unit": "token",
+        "actualQuantity": "5",
+        "billableQuantity": "5",
+        "rate": "2",
+        "priceQuantity": "1000000",
+        "amount": "0.00001",
+        "dimensions": {}
+      },
+      {
+        "component": "image.input.uncached_tokens",
+        "meter": "image.input.uncached_tokens",
+        "unit": "token",
+        "actualQuantity": "30",
+        "billableQuantity": "30",
+        "rate": "1",
+        "priceQuantity": "1000000",
+        "amount": "0.00003",
+        "dimensions": {}
+      },
+      {
+        "component": "image.input.cache_read_tokens",
+        "meter": "image.input.cache_read_tokens",
+        "unit": "token",
+        "actualQuantity": "6",
+        "billableQuantity": "6",
+        "rate": "0.125",
+        "priceQuantity": "1000000",
+        "amount": "0.00000075",
+        "dimensions": {}
+      },
+      {
+        "component": "image.output.tokens",
+        "meter": "image.output.tokens",
+        "unit": "token",
+        "actualQuantity": "7",
+        "billableQuantity": "7",
+        "rate": "1",
+        "priceQuantity": "1000000",
+        "amount": "0.000007",
+        "dimensions": {}
+      },
+      {
+        "component": "video.input.uncached_tokens",
+        "meter": "video.input.uncached_tokens",
+        "unit": "token",
+        "actualQuantity": "40",
+        "billableQuantity": "40",
+        "rate": "1",
+        "priceQuantity": "1000000",
+        "amount": "0.00004",
+        "dimensions": {}
+      },
+      {
+        "component": "video.input.cache_read_tokens",
+        "meter": "video.input.cache_read_tokens",
+        "unit": "token",
+        "actualQuantity": "8",
+        "billableQuantity": "8",
+        "rate": "0.125",
+        "priceQuantity": "1000000",
+        "amount": "0.000001",
+        "dimensions": {}
+      },
+      {
+        "component": "video.output.tokens",
+        "meter": "video.output.tokens",
+        "unit": "token",
+        "actualQuantity": "9",
+        "billableQuantity": "9",
+        "rate": "1",
+        "priceQuantity": "1000000",
+        "amount": "0.000009",
+        "dimensions": {}
+      }
+    ]
+  }
+]

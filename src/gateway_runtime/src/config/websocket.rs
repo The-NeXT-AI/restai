@@ -25,7 +25,7 @@ impl Default for WebSocketConfig {
         }
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelPolicy {
     pub model: String,
@@ -36,6 +36,8 @@ pub struct ModelPolicy {
     pub max_output_tokens: u64,
     pub max_responses: usize,
     pub pricing: Pricing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metered_plan: Option<crate::kernel::billing::metering::Plan>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,6 +94,9 @@ impl WebSocketConfig {
             {
                 return Err(fail("invalid/duplicate WebSocket model policy"));
             }
+            if p.metered_plan.is_some() {
+                return Err(fail("v3 WebSocket plans require Portal funding"));
+            }
             p.pricing.validate()?;
             p.pricing
                 .upper_bound(p.max_input_tokens, p.max_output_tokens)?;
@@ -111,6 +116,9 @@ impl WebSocketConfig {
             ));
         }
         for r in &c.routes {
+            if r.portal_models && super::catalog_protocols::is_pending(&r.upstream_url) {
+                continue;
+            }
             let dual = self.responses_paths.contains(&r.path);
             let Some(protocol) =
                 Protocol::parse(&r.client_protocol).or(dual.then_some(Protocol::OpenaiResponsesWs))
@@ -128,12 +136,10 @@ impl WebSocketConfig {
             }
             if r.upstream_model.is_none()
                 || r.stream.is_some()
-                || c.routing.models.iter().any(|m| m.path == r.path)
-                || r.byok
-                || c.portal.is_some()
+                || (!r.portal_models && c.routing.models.iter().any(|m| m.path == r.path))
             {
                 return Err(fail(
-                    "WebSocket requires a fixed model, no stream override/fallback/BYOK/Portal",
+                    "WebSocket requires a pinned model, no stream override or local model fallback",
                 ));
             }
             if c.upstream_ca_file.is_some() {
@@ -242,5 +248,19 @@ impl WebSocketConfig {
             }
         }
         Ok(())
+    }
+}
+
+impl ModelPolicy {
+    pub(crate) fn metered_cost(&self, usage: &Usage) -> Result<u128> {
+        if let Some(plan) = &self.metered_plan {
+            Ok(plan
+                .rate(&crate::kernel::billing::metering::modality_measurements(
+                    usage,
+                )?)?
+                .0)
+        } else {
+            self.pricing.cost(usage)
+        }
     }
 }

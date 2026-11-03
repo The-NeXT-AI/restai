@@ -32,7 +32,13 @@ pub(crate) fn client_credential<'a>(
         return value.to_str().ok().and_then(|s| s.strip_prefix("Bearer "));
     }
     let native = match client_protocol {
-        "gemini" | "gemini-interactions" => "x-goog-api-key",
+        "gemini"
+        | "gemini-interactions"
+        | "gemini-live"
+        | "gemini-images"
+        | "gemini-speech"
+        | "imagen-images"
+        | "veo-videos" => "x-goog-api-key",
         "anthropic" => "x-api-key",
         _ => return None,
     };

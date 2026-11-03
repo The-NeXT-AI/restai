@@ -104,7 +104,6 @@ pub struct Meter {
     unit: Unit,
     usage: Usage,
     tokens: Option<(u64, u64, u64)>,
-    streaming: bool,
 }
 impl Meter {
     pub fn new(unit: Unit) -> Self {
@@ -112,16 +111,12 @@ impl Meter {
             unit,
             usage: Usage::default(),
             tokens: None,
-            streaming: false,
         }
     }
-    /// Live task snapshots may include progress usage, but only a final sentence
-    /// after input or an authoritative task-finished snapshot can settle it.
+    /// HTTP bridges and live tasks share the same cumulative snapshot rules:
+    /// progress is observable, but only post-input final evidence can settle.
     pub fn streaming(unit: Unit) -> Self {
-        Self {
-            streaming: true,
-            ..Self::new(unit)
-        }
+        Self::new(unit)
     }
     pub fn require_coverage(&mut self, units: u64) {
         self.usage.coverage_floor = units;
@@ -191,14 +186,13 @@ impl Meter {
         if usage.get(other).is_some() {
             return Err(Error::Protocol("unexpected speech usage unit".into()));
         }
-        let allowed = match self.unit {
+        let final_boundary = match self.unit {
             Unit::Seconds => {
                 finished
                     || result
-                        && (self.streaming
-                            || v.pointer("/payload/output/sentence/sentence_end")
-                                .and_then(Value::as_bool)
-                                == Some(true))
+                        && v.pointer("/payload/output/sentence/sentence_end")
+                            .and_then(Value::as_bool)
+                            == Some(true)
                         && v.pointer("/payload/output/sentence/heartbeat")
                             .and_then(Value::as_bool)
                             != Some(true)
@@ -211,7 +205,11 @@ impl Meter {
             }
         };
         if let Some(value) = usage.get(key) {
-            if !allowed {
+            // ASR providers may attach cumulative duration to partial results
+            // or heartbeats. Validate and replace that progress snapshot, but
+            // never promote it to final evidence, even after input has ended.
+            // TTS keeps its explicit sentence-end/terminal usage contract.
+            if !final_boundary && self.unit != Unit::Seconds {
                 return Err(Error::Protocol(
                     "speech usage at unsupported event boundary".into(),
                 ));
@@ -223,12 +221,7 @@ impl Meter {
                 return Err(Error::Protocol("speech usage regressed".into()));
             }
             self.usage.observed_units = Some(units);
-            self.usage.observed_after_input = input_finished
-                && (finished
-                    || self.unit == Unit::Characters
-                    || v.pointer("/payload/output/sentence/sentence_end")
-                        .and_then(Value::as_bool)
-                        == Some(true));
+            self.usage.observed_after_input = input_finished && final_boundary;
         }
         if finished && input_finished {
             // Accept authoritative terminal usage, or the legacy ASR post-input

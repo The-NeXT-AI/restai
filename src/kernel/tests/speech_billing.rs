@@ -139,18 +139,101 @@ fn negative_fractional_string_null_and_regressed_usage_fail_closed() {
     );
 }
 #[test]
-fn wrong_unit_and_usage_at_partial_or_heartbeat_boundary_are_rejected() {
+fn wrong_unit_and_tts_usage_at_partial_boundary_are_rejected() {
     let mut m = Meter::new(Unit::Seconds);
     assert!(
         m.observe(&tts("task-finished", Some(json!(3))), true)
             .is_err()
     );
-    let mut v = asr(Some(json!(3)));
-    v["payload"]["output"]["sentence"]["sentence_end"] = json!(false);
+    let mut v = tts("result-generated", Some(json!(3)));
+    v["payload"]["output"]["type"] = json!("sentence-begin");
+    let mut m = Meter::new(Unit::Characters);
     assert!(m.observe(&v, true).is_err());
-    let mut v = asr(Some(json!(3)));
-    v["payload"]["output"]["sentence"]["heartbeat"] = json!(true);
-    assert!(m.observe(&v, true).is_err());
+}
+#[test]
+fn asr_partial_and_heartbeat_snapshots_are_progress_not_final_evidence() {
+    for heartbeat in [false, true] {
+        for input_finished in [false, true] {
+            let mut m = Meter::new(Unit::Seconds);
+            m.require_coverage(3);
+            let mut v = asr(Some(json!(3)));
+            v["payload"]["output"]["sentence"]["sentence_end"] = json!(heartbeat);
+            if heartbeat {
+                v["payload"]["output"]["sentence"]["heartbeat"] = json!(true);
+            }
+            m.observe(&v, input_finished).unwrap();
+            assert_eq!(m.usage().observed_units, Some(3));
+            assert!(!m.usage().observed_after_input);
+            assert!(!m.usage().complete);
+            m.observe(&event("task-finished"), true).unwrap();
+            assert!(!m.usage().complete);
+            assert!(m.usage().final_units.is_none());
+            assert!(m.usage().final_cost(&price(Unit::Seconds)).is_err());
+        }
+    }
+}
+#[test]
+fn asr_progress_is_cumulative_and_can_finish_with_trusted_final_usage() {
+    for terminal_usage in [false, true] {
+        let mut m = Meter::new(Unit::Seconds);
+        m.require_coverage(5);
+        for (duration, heartbeat) in [(1, false), (2, true), (2, false), (3, true)] {
+            let mut v = asr(Some(json!(duration)));
+            v["payload"]["output"]["sentence"]["sentence_end"] = json!(false);
+            v["payload"]["output"]["sentence"]["heartbeat"] = json!(heartbeat);
+            m.observe(&v, true).unwrap();
+            assert!(!m.usage().complete);
+        }
+        let mut terminal = event("task-finished");
+        if terminal_usage {
+            terminal["payload"]["usage"] = json!({"duration":5});
+        } else {
+            m.observe(&asr(Some(json!(5))), true).unwrap();
+        }
+        m.observe(&terminal, true).unwrap();
+        assert_eq!(m.usage().observed_units, Some(5));
+        assert_eq!(m.usage().final_units, Some(5));
+        assert!(m.usage().complete);
+        assert_eq!(
+            m.usage().final_cost(&price(Unit::Seconds)).unwrap(),
+            price(Unit::Seconds).cost(5).unwrap()
+        );
+    }
+}
+#[test]
+fn asr_progress_after_a_final_sentence_invalidates_stale_terminal_evidence() {
+    for heartbeat in [false, true] {
+        let mut m = Meter::new(Unit::Seconds);
+        m.observe(&asr(Some(json!(5))), true).unwrap();
+        assert!(m.usage().observed_after_input);
+        let mut progress = asr(Some(json!(6)));
+        progress["payload"]["output"]["sentence"]["sentence_end"] = json!(heartbeat);
+        progress["payload"]["output"]["sentence"]["heartbeat"] = json!(heartbeat);
+        m.observe(&progress, true).unwrap();
+        assert!(!m.usage().observed_after_input);
+        m.observe(&event("task-finished"), true).unwrap();
+        assert!(!m.usage().complete);
+        assert!(m.usage().final_units.is_none());
+    }
+}
+#[test]
+fn malformed_or_regressed_asr_progress_is_still_rejected() {
+    for heartbeat in [false, true] {
+        let progress = |duration: Value| {
+            let mut v = asr(Some(duration));
+            v["payload"]["output"]["sentence"]["sentence_end"] = json!(false);
+            v["payload"]["output"]["sentence"]["heartbeat"] = json!(heartbeat);
+            v
+        };
+        for units in [json!(-1), json!(1.5), json!("3"), json!(null)] {
+            let mut m = Meter::new(Unit::Seconds);
+            assert!(m.observe(&progress(units), true).is_err());
+        }
+        let mut m = Meter::new(Unit::Seconds);
+        m.observe(&progress(json!(5)), false).unwrap();
+        assert!(m.observe(&progress(json!(4)), true).is_err());
+        assert!(!m.usage().complete);
+    }
 }
 #[test]
 fn escaped_duplicate_usage_cannot_override_supplier_evidence() {

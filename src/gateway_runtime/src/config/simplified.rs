@@ -116,14 +116,12 @@ pub(super) fn expand(value: &mut Value) -> Result<()> {
                     "portal_models entries require JSON model selection; Gemini client URL routes must use explicit routing",
                 ));
             }
-            route.insert(
-                "upstream_protocol".into(),
-                json!(super::catalog::PENDING_UPSTREAM_URL_PLACEHOLDER_PROTOCOL),
-            );
+            route.insert("upstream_protocol".into(), json!(client));
             route.insert(
                 "upstream_url".into(),
-                json!(super::catalog::PENDING_UPSTREAM_URL),
+                json!(super::catalog_protocols::pending(&client)),
             );
+            route.insert("upstream_model".into(), json!("__portal_pending__"));
             continue;
         }
         let Some(models) = route.remove("models") else {

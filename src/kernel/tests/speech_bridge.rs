@@ -59,13 +59,33 @@ fn tts_parameters_map_to_explicit_pcm_task() {
     assert_eq!(r.continue_task("id")["payload"]["input"]["text"], "你好");
 }
 #[test]
-fn tts_rejects_unmapped_fields_stream_and_implicit_codecs() {
+fn tts_unmapped_optional_fields_are_ignored_without_reaching_provider_commands() {
+    let baseline = tts(input()).unwrap();
+    for speed in [0.5, 1.0, 1.5] {
+        let mut v = input();
+        v["speed"] = json!(speed);
+        v["instructions"] = json!("Speak cheerfully");
+        v["temperature"] = json!(0.7);
+        v["metadata"] = json!({"nested":[true, null, {"voice":"do-not-forward"}]});
+        v["parameters"] = json!({"model":"do-not-forward","format":"mp3"});
+        let r = tts(v).unwrap();
+        assert_eq!(r.output, baseline.output);
+        assert_eq!(r.run_task("id", "fixed"), baseline.run_task("id", "fixed"));
+        assert_eq!(r.continue_task("id"), baseline.continue_task("id"));
+    }
+}
+#[test]
+fn tts_rejects_invalid_mapped_fields_stream_and_implicit_codecs() {
     for (key, value) in [
-        ("instructions", json!("whisper")),
         ("stream", json!(true)),
         ("response_format", json!("mp3")),
-        ("speed", json!(1.5)),
+        ("speed", json!("fast")),
+        ("speed", json!(0)),
+        ("speed", json!(-1)),
+        ("speed", json!(null)),
         ("voice", json!("")),
+        ("voice", json!({"id":"v"})),
+        ("input", json!(null)),
         ("model", json!(null)),
         ("sample_rate", json!(12345)),
     ] {
@@ -79,8 +99,21 @@ fn tts_rejects_unmapped_fields_stream_and_implicit_codecs() {
 }
 #[test]
 fn duplicate_json_fields_are_rejected() {
-    let b = Bytes::from_static(br#"{"input":"a","input":"b","voice":"v","response_format":"pcm"}"#);
-    assert!(SpeechRequest::parse(Backend::Cosyvoice, b, "application/json", 1, 100).is_err());
+    for b in [
+        &br#"{"input":"a","input":"b","voice":"v","response_format":"pcm"}"#[..],
+        &br#"{"input":"a","voice":"v","response_format":"pcm","instructions":"a","instructions":"b"}"#[..],
+    ] {
+        assert!(
+            SpeechRequest::parse(
+                Backend::Cosyvoice,
+                Bytes::from_static(b),
+                "application/json",
+                1,
+                100
+            )
+            .is_err()
+        );
+    }
 }
 #[test]
 fn tts_text_limit_is_enforced_before_dispatch() {
@@ -136,18 +169,45 @@ fn raw_pcm_requires_explicit_format_rate_alignment_and_duration() {
     );
 }
 #[test]
-fn asr_unknown_and_duplicate_fields_are_not_silently_dropped() {
+fn asr_unmapped_optional_controls_are_ignored_without_changing_audio_or_task() {
+    let base = [("audio_format", "pcm"), ("sample_rate", "16000")];
+    let baseline = asr(&[0, 0], &base).unwrap();
+    let mut fields = base.to_vec();
+    fields.extend([
+        ("prompt", "hint"),
+        ("temperature", "0.7"),
+        ("timestamp_granularities[]", "word"),
+        ("vendor_option", "unused"),
+        ("language", "unmapped-language"),
+    ]);
+    let r = asr(&[0, 0], &fields).unwrap();
+    assert_eq!(r.audio, baseline.audio);
+    assert_eq!(r.output, baseline.output);
+    assert_eq!(r.run_task("id", "fixed"), baseline.run_task("id", "fixed"));
+}
+#[test]
+fn asr_invalid_formats_and_duplicate_fields_are_not_silently_dropped() {
     let base = [("audio_format", "pcm"), ("sample_rate", "16000")];
     for pair in [
-        ("prompt", "x"),
         ("response_format", "srt"),
-        ("language", "invalid"),
         ("sample_rate", "16000"),
+        ("stream", "true"),
+        ("model", ""),
     ] {
         let mut fields = base.to_vec();
         fields.push(pair);
         assert!(asr(&[0, 0], &fields).is_err());
     }
+    assert!(
+        asr(
+            &[0, 0],
+            &[("audio_format", "mp3"), ("sample_rate", "16000")]
+        )
+        .is_err()
+    );
+    let mut fields = base.to_vec();
+    fields.extend([("prompt", "a"), ("prompt", "b")]);
+    assert!(asr(&[0, 0], &fields).is_err());
 }
 #[test]
 fn hypotheses_replace_and_final_duplicates_do_not_duplicate_text() {
@@ -246,7 +306,7 @@ fn transport_bridge_is_not_a_canonical_json_conversion() {
             let expected = matches!(
                 (source.name, target.name),
                 ("openai-transcriptions", "dashscope-asr-ws")
-                    | ("openai-speech", "dashscope-tts-ws")
+                    | ("openai-speech" | "gemini-speech", "dashscope-tts-ws")
             );
             assert_eq!(source.can_bridge_speech(target), expected);
             if expected {
@@ -280,4 +340,125 @@ fn pcm_payload_limit_excludes_wav_container_bytes() {
     s.input_finished().unwrap();
     s.server(&event("task-finished")).unwrap();
     assert_eq!(s.response(OutputFormat::Wav, 24000).unwrap().1.len(), 46);
+}
+
+#[cfg(feature = "protocol-gemini")]
+fn gemini_input() -> Value {
+    json!({
+        "contents":[{"role":"user","parts":[{"text":"你好"}]}],
+        "generationConfig":{
+            "responseModalities":["AUDIO"],
+            "speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"provider-voice"}}}
+        }
+    })
+}
+#[cfg(feature = "protocol-gemini")]
+fn gemini(body: Bytes) -> restai_kernel::Result<SpeechRequest> {
+    let source = restai_kernel::protocol::operations::specs()
+        .into_iter()
+        .find(|s| s.name == "gemini-speech")
+        .unwrap();
+    SpeechRequest::parse_client(
+        source,
+        Backend::Cosyvoice,
+        body,
+        "application/json",
+        300,
+        16000,
+    )
+}
+#[cfg(feature = "protocol-gemini")]
+#[test]
+fn gemini_tts_normalizes_text_and_voice_without_changing_the_upstream_model() {
+    let mut v = gemini_input();
+    v["model"] = json!("public/model");
+    let r = gemini(serde_json::to_vec(&v).unwrap().into()).unwrap();
+    assert_eq!(r.text, "你好");
+    assert_eq!(r.voice, "provider-voice");
+    assert_eq!(r.sample_rate, 24000);
+    assert_eq!(r.output, OutputFormat::Gemini);
+    assert_eq!(r.run_task("id", "fixed")["payload"]["model"], "fixed");
+    assert_eq!(
+        r.run_task("id", "fixed")["payload"]["parameters"]["voice"],
+        "provider-voice"
+    );
+}
+#[cfg(feature = "protocol-gemini")]
+#[test]
+fn gemini_tts_ignores_unmapped_options_without_changing_provider_commands() {
+    let baseline = gemini(serde_json::to_vec(&gemini_input()).unwrap().into()).unwrap();
+    let mut v = gemini_input();
+    v["systemInstruction"] = json!({"parts":[{"text":"Speak cheerfully"}]});
+    v["metadata"] = json!({"unused":true});
+    v["generationConfig"]["temperature"] = json!(0.7);
+    v["generationConfig"]["topP"] = json!(0.9);
+    v["generationConfig"]["speechConfig"]["multiSpeakerVoiceConfig"] = json!({});
+    v["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["unused"] =
+        json!({"nested":true});
+    let r = gemini(serde_json::to_vec(&v).unwrap().into()).unwrap();
+    assert_eq!(r.run_task("id", "fixed"), baseline.run_task("id", "fixed"));
+    assert_eq!(r.continue_task("id"), baseline.continue_task("id"));
+}
+#[cfg(feature = "protocol-gemini")]
+#[test]
+fn gemini_tts_rejects_incompatible_content_and_duplicate_nested_fields() {
+    for pointer in [
+        "/contents/0/parts/0/inlineData",
+        "/generationConfig/speechConfig/voiceConfig/prebuiltVoiceConfig/voiceName",
+    ] {
+        let mut v = gemini_input();
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        v.pointer_mut(parent).unwrap()[key] = json!({});
+        assert!(
+            gemini(serde_json::to_vec(&v).unwrap().into()).is_err(),
+            "{pointer}"
+        );
+    }
+    for (key, value) in [
+        ("model", json!(null)),
+        ("stream", json!(true)),
+        (
+            "generationConfig",
+            json!({"responseModalities":["TEXT","AUDIO"]}),
+        ),
+        (
+            "contents",
+            json!([{"parts":[{"text":"a"}]},{"parts":[{"text":"b"}]}]),
+        ),
+        ("contents", json!([{"parts":[{"text":"a".repeat(16001)}]}])),
+    ] {
+        let mut v = gemini_input();
+        v[key] = value;
+        assert!(
+            gemini(serde_json::to_vec(&v).unwrap().into()).is_err(),
+            "{key}"
+        );
+    }
+    assert!(
+        gemini(Bytes::from_static(
+            br#"{"contents":[{"parts":[{"text":"a","text":"b"}]}],"generationConfig":{}}"#
+        ))
+        .is_err()
+    );
+}
+#[test]
+fn gemini_tts_response_encodes_pcm_and_bounds_the_complete_json_body() {
+    let response = |limit| {
+        let mut s = Session::new(Backend::Cosyvoice, "id".into(), limit);
+        s.server(&event("task-started")).unwrap();
+        s.binary(&[1, 2, 3, 4]).unwrap();
+        s.input_finished().unwrap();
+        s.server(&event("task-finished")).unwrap();
+        s.response(OutputFormat::Gemini, 24000)
+    };
+    let (ct, bytes) = response(4096).unwrap();
+    assert_eq!(ct, "application/json");
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["candidates"][0]["finishReason"], "STOP");
+    assert_eq!(
+        restai_kernel::protocol::operations::speech_bytes(&v, 4, false).unwrap(),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(response(bytes.len()).unwrap().1, bytes);
+    assert!(response(bytes.len() - 1).is_err());
 }

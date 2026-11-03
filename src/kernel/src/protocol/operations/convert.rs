@@ -159,24 +159,17 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
             })
         }
         Operation::Speech => {
+            if v.get("stream").is_some_and(|v| v != false) {
+                return Err(unsupported("speech conversion is non-streaming"));
+            }
+            // Construct the target request solely from mapped fields. Optional
+            // controls without an equivalent are ignored, not forwarded.
             let (input, voice) = if source.format == Format::Openai {
-                fields(
-                    v,
-                    &[
-                        "model",
-                        "input",
-                        "voice",
-                        "response_format",
-                        "instructions",
-                        "speed",
-                    ],
-                )?;
-                if v.get("speed").is_some_and(|v| v.as_f64() != Some(1.0)) {
-                    return Err(unsupported("cross-provider speech speed"));
-                }
-                if v.get("instructions").is_some() {
-                    return Err(unsupported(
-                        "speech instructions have no equivalent guaranteed mapping",
+                if v.get("speed")
+                    .is_some_and(|v| v.as_f64().is_none_or(|n| !n.is_finite() || n <= 0.0))
+                {
+                    return Err(Error::Invalid(
+                        "speech speed must be a positive number".into(),
                     ));
                 }
                 let format = v["response_format"].as_str().unwrap_or("mp3");
@@ -187,21 +180,10 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
                 }
                 (text(v, "input")?, text(v, "voice")?)
             } else {
-                fields(v, &["contents", "generationConfig"])?;
                 let config = &v["generationConfig"];
-                fields(config, &["responseModalities", "speechConfig"])?;
                 if config["responseModalities"] != json!(["AUDIO"]) {
                     return Err(unsupported("speech conversion requires AUDIO only"));
                 }
-                fields(&config["speechConfig"], &["voiceConfig"])?;
-                fields(
-                    &config["speechConfig"]["voiceConfig"],
-                    &["prebuiltVoiceConfig"],
-                )?;
-                fields(
-                    &config["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"],
-                    &["voiceName"],
-                )?;
                 (
                     prompt(v, Format::Gemini)?,
                     text(

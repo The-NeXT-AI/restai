@@ -145,9 +145,10 @@ impl Spec {
     pub fn can_bridge_speech(self, target: Self) -> bool {
         matches!(
             (self.name, target.name),
-            ("openai-transcriptions", "dashscope-asr-ws") | ("openai-speech", "dashscope-tts-ws")
+            ("openai-transcriptions", "dashscope-asr-ws")
+                | ("openai-speech" | "gemini-speech", "dashscope-tts-ws")
         ) && self.operation == target.operation
-            && self.format == Format::Openai
+            && matches!(self.format, Format::Openai | Format::Gemini)
             && target.format == Format::Dashscope
             && target.speech_websocket().is_some()
     }
@@ -446,5 +447,42 @@ pub fn bind_query(mut url: url::Url, operation: Operation, query: &str) -> Resul
         }
         url.query_pairs_mut().append_pair(&name, &value);
     }
+    Ok(url)
+}
+
+/// Veo operation names, not arbitrary path parameters. All other APIs retain single-segment IDs.
+pub fn veo_resource_id<'a>(template: &str, path: &'a str) -> Option<Option<&'a str>> {
+    let (prefix, suffix) = template.split_once("{id}")?;
+    let resource = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    safe_veo_resource(resource).then_some(Some(resource))
+}
+fn safe_veo_resource(resource: &str) -> bool {
+    let parts: Vec<_> = resource.split('/').collect();
+    let segment = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 256
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            && s != "."
+            && s != ".."
+    };
+    match parts.as_slice() {
+        ["models", model, "operations", id] => segment(model) && segment(id) && !id.contains('.'),
+        ["operations", id] => segment(id) && !id.contains('.'),
+        _ => false,
+    }
+}
+pub fn bind_veo_resource(mut url: url::Url, resource: Option<&str>) -> Result<url::Url> {
+    let resource = resource
+        .filter(|r| safe_veo_resource(r))
+        .ok_or_else(|| Error::Invalid("invalid Veo operation".into()))?;
+    if !url.path().contains("{id}") && !url.path().contains("%7Bid%7D") {
+        return Err(Error::Invalid("Veo operation placeholder missing".into()));
+    }
+    url.set_path(
+        &url.path()
+            .replace("{id}", resource)
+            .replace("%7Bid%7D", resource),
+    );
     Ok(url)
 }

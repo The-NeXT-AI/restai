@@ -1,5 +1,6 @@
 //! Usage snapshots, exact pricing and a bounded host-owned display ledger.
 mod ledger;
+pub mod metering;
 mod pricing;
 mod usage;
 pub use ledger::BillingLedger;

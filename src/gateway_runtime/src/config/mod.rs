@@ -350,11 +350,11 @@ impl Config {
                         "portal_models entries require a [portal] section".into(),
                     ));
                 }
-                if route.upstream_url != catalog::PENDING_UPSTREAM_URL {
+                if !catalog_protocols::is_pending(&route.upstream_url) {
                     // Post-merge shape: entry upstream comes from the catalog.
                     continue;
                 }
-            } else if route.upstream_url == catalog::PENDING_UPSTREAM_URL {
+            } else if catalog_protocols::is_pending(&route.upstream_url) {
                 return Err(Error::Config(
                     "portal-models placeholder URL is reserved".into(),
                 ));
@@ -463,6 +463,9 @@ impl Config {
             registry
                 .adapter(&r.client_protocol)?
                 .validate_client_path(&r.path)?;
+            if r.portal_models && catalog_protocols::is_pending(&r.upstream_url) {
+                continue;
+            }
             let upstream = registry.adapter(&r.upstream_protocol)?;
             let client = registry.adapter(&r.client_protocol)?;
             if let Some(source) = client.websocket_protocol() {
@@ -494,7 +497,8 @@ impl Config {
                     if r.upstream_model.is_none()
                         || r.stream.is_some()
                         || !r.filters.is_empty()
-                        || self.routing.models.iter().any(|m| m.path == r.path)
+                        || (!r.portal_models
+                            && self.routing.models.iter().any(|m| m.path == r.path))
                     {
                         return Err(Error::Config("operation routes require fixed model, no chat filters/stream override/model fallback".into()));
                     }
@@ -613,6 +617,7 @@ pub(crate) fn secret(name: &str) -> Result<String> {
 
 mod byok;
 mod catalog;
+pub(crate) mod catalog_protocols;
 mod simplified;
 pub use byok::{ByokConfig, ByokPrice};
 pub use catalog::{Catalog, CatalogModel, CatalogProvider, CatalogRouting, CatalogUpstream};

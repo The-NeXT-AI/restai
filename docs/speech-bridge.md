@@ -10,6 +10,7 @@
 | --- | --- | --- | --- |
 | `openai-transcriptions` | `dashscope-asr-ws` | DashScope Paraformer `recognition` | 上传完整音频，聚合识别结果，返回 JSON/text |
 | `openai-speech` | `dashscope-tts-ws` | DashScope CosyVoice `SpeechSynthesizer` | 一次提交文本，聚合 PCM，返回 PCM/WAV |
+| `gemini-speech` | `dashscope-tts-ws` | DashScope CosyVoice `SpeechSynthesizer` | 单条用户文本/单音色，聚合 24kHz PCM，返回 Gemini `inlineData` |
 
 协议按显式标识选择，模型、地域端点、凭据由管理员配置，不从模型名称猜协议。这里没有实现其他供应商、Realtime/Live → 独立 ASR/TTS、WS 客户端 → HTTP 上游、流式 HTTP 输出或连接复用。
 
@@ -36,7 +37,7 @@ curl http://127.0.0.1:8080/v1/audio/transcriptions \
 - 文件只接受 **单声道 PCM16LE WAV**，采样率 8/16/24/48 kHz。校验 RIFF 长度、fmt/data、字节率、对齐、重复 chunk 及奇数字节 padding；不把 WAV 头当作音频发送上游。
 - 无容器 PCM 必须同时传 `audio_format=pcm`、`sample_rate=16000` 等明确格式。不会根据文件扩展名猜 MP3/Opus 或采样率。
 - `response_format` 缺省为 `json`，可选 `text`。可传 `model`（固定路由模型覆盖它）、已支持的 `language`（zh/en/ja/yue/ko/de/fr/ru）和 `stream=false`。WAV 也可显式声明 `audio_format=wav`；如额外声明 sample_rate，必须与头部一致。
-- 不支持 prompt、temperature、SRT、详细/词级时间戳及其他没有映射的参数；重复字段或未知字段明确失败。
+- prompt、temperature、时间戳选项及其他没有上游映射的可选参数直接忽略，不发送给供应商；无映射的 language hint 也忽略。重复字段、无效 model、音频格式/采样率和输出格式错误仍拒绝；不会把请求的 SRT 悄悄改为 JSON。
 - 音频以至多 100ms、按实际样本数限速的二进制块发送，同时接收结果。供应商对具体模型采样率的约束仍需管理员核对，不承诺所有配置模型接受所有列出的格式。
 
 ### TTS：WAV / PCM
@@ -51,14 +52,25 @@ curl http://127.0.0.1:8080/v1/audio/speech \
 - **必须显式传 `response_format=pcm` 或 `wav`**，不会把 OpenAI 默认的 MP3 请求悄悄改为 PCM。两者均请求供应商返回 PCM16LE mono；WAV 在本地封装一次完整头部。
 - `voice` 是供应商真实音色 ID，不做 OpenAI 音色名称的猜测转换。
 - sample_rate 缺省为 24000 Hz，可显式设置 8000/16000/22050/24000/44100/48000；仍需目标模型支持。
-- `speed` 仅允许缺省或 1，`stream` 仅允许缺省或 false；instructions、SSML、MP3/Opus、复刻任务管理、流式响应等未实现参数明确拒绝。重复 JSON 字段同样拒绝。
+- instructions、SSML 选项、metadata 及其他没有上游映射的可选参数直接丢弃，不进入供应商命令；合法数值的 `speed` 暂无映射时忽略，使用供应商默认语速。必要字段及已映射参数的类型、重复 JSON 字段仍校验。`stream` 仅允许缺省或 false，MP3/Opus、复刻任务管理和流式响应仍未实现；不把响应格式或任务类型不兼容伪装成成功。
 - `input` 必须非空，受 `max_text_bytes` 限制，单次还受供应商协议的 20000 字符上限限制。
 - PCM 返回 `application/octet-stream`，WAV 返回 `audio/wav`，ASR JSON 返回 `application/json`；响应均带 `Content-Length`、`x-request-id` 和 `Cache-Control: private, no-store`。
+
+### Gemini TTS 客户端 → DashScope TTS WS
+
+节点将入口显式配置为 `client_protocol = "gemini-speech"`，上游仍为 `dashscope-tts-ws`，与 OpenAI TTS 共用同一个有界任务执行器及最终字符用量结算。请求接受一条 user 消息的纯文本 parts、`generationConfig.responseModalities = ["AUDIO"]` 和 `speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName`。音色值须使用上游实际支持的 DashScope ID，不猜测 Gemini 音色别名，也不把提示文本中的“说话风格”当成另一个可映射控制字段。
+
+响应为 `application/json`：单 candidate / model role / `finishReason: "STOP"`，音频在 `inlineData.data`（base64）中，`mimeType: "audio/pcm;rate=24000"`。JSON 封装及 base64 扩容一并受响应和内存预算限制；无可信任务终态不返回部分音频成功。没有映射的顶层/生成/音色配置选项（例如 systemInstruction、temperature）忽略；仍须提供受支持的单音色配置。重复嵌套 JSON 字段、非音频模态、多轮、非文本 parts 或缺少有效音色在拨号前拒绝。
+
+OpenAI Speech ↔ Gemini Speech 的 HTTP 跨协议转换采用相同的可选参数丢弃策略；同协议原生请求仍保留供应商字段，不套用跨协议过滤。该策略不会修改输入文本、猜测音色别名、启用 SSML 或透传客户端指定的上游地址。
+
+Portal 动态入口可在 JSON 顶层增加 `model: "<provider>/<upstream_model>"` 选择公开模型；该字段只用于节点路由，不改变上游固定模型。静态路由可省略它。该入口 URL 仍由节点配置，不会由目录自动生成，也不支持将 Realtime / Gemini Live 会话转换为普通单向 TTS 或将识别冒充翻译。
 
 配置网关鉴权时还须添加对应 `Authorization: Bearer ...`；它不等于供应商密钥，也不会原样转发。
 
 ## 任务、资源与失败边界
 
+- HTTP 错误只公开本地白名单中的语音失败分类（例如 `speech_upstream_task_failed`、`speech_missing_final_usage`、`speech_upstream_usage_invalid`），不透传供应商错误正文。关联 `x-request-id` 的服务端诊断记录握手/事件/终态用量阶段及计量数值，不记录音频、识别文本、URL 或密钥。未知协议错误仍使用通用脱敏信息。缺失可信最终用量仍保持 UNKNOWN 和原有冻结，不因错误信息细化而退款或重试。
 - 先校验整个 HTTP 输入及所有命令，再拨号。`run-task` 后等 `task-started` 才发送音频/文本，输入结束后发送 `finish-task`，只认对应 task ID 的 `task-finished` 为任务成功。
 - 每请求生成随机 UUID，独立会话。ASR 中间假设优先按 sentence_id（缺失时按 begin_time）替换，最终句子去重并按 begin_time 排序；最终句子冲突或终态仍有非空未完成假设明确失败。TTS 跨帧保留字节，终态 PCM 必须为完整样本，空音频不视为成功。
 - EOF、Close、未知控制事件、错 task ID、无终态、格式异常、超时、超限不会变成部分成功；没有返回 200 前的错误使用现有 HTTP 错误映射。供应商错误正文不泄漏给客户端。
@@ -114,7 +126,7 @@ cargo run --locked -p restai --no-default-features --features protocols -- \
 
 ### 可信用量与异常冻结
 
-- ASR：使用 Paraformer 最终句 `result-generated.payload.usage.duration` 的当前任务累计计费秒数。中间句、心跳不是计费终态。支持 `task-finished` 携带最终累计 duration；兼容终态 usage 为 null 的旧格式，此时要求**输入全部提交后收到的最终句累计快照，再收到匹配 task ID 的 `task-finished`**；快照还须覆盖向上取整的输入时长，这只是交叉校验。
+- ASR：使用 Paraformer 最终句 `result-generated.payload.usage.duration` 的当前任务累计计费秒数。中间句、心跳不是计费终态。支持 `task-finished` 携带最终累计 duration；兼容终态 usage 为 null 的旧格式，此时要求**输入全部提交后收到的最终句累计快照，再收到匹配 task ID 的 `task-finished`**。整数秒用量的覆盖下界是 PCM 输入包含的完整秒数（最少 1 秒），而不是向上取整的准入时长；例如 26.5 秒输入可由供应商最终报告的 26 秒覆盖，整 27 秒输入仍要求至少 27 秒。准入/最大敞口继续向上取整；实际结算只使用供应商报告，绝不把下界或准入估算充当用量。缺失终态、零用量无法覆盖非空输入、明显少报或倒退仍失败关闭。
 - TTS：使用 CosyVoice `task-finished.payload.usage.characters` 的任务累计字符数；`sentence-end` 快照只作审计和递增校验，不能替代终态字段。累计快照替换而非累加，同一数量重复上报不重复收费。
 - 有可信最终证据：按配置价格结算实际费用并归还冻结差额。终态一经验证即保留已知费用，不因随后响应编码失败或客户端丢弃音频而撤销。
 - 在发送 `run-task` 前握手失败：`Unsent`，可归还本次冻结。已尝试发送任务后发生断线、取消、超时、无终态、字段缺失/非法、用量倒退或超上限：`Unknown`，保留冻结，不伪造零用量或按音频字节数结算。
@@ -139,8 +151,23 @@ cargo test --locked -p restai --no-default-features --features protocols --test 
 
 桥接初始验证见 [`speech-bridge-validation.json`](speech-bridge-validation.json)，增加计费后的回归见 [`speech-billing-validation.json`](speech-billing-validation.json)。扩大到 Embed 全量回归时，现有 `provider_http_failures_are_sanitized_and_never_retried` 测试失败；在临时副本中移除全部桥接接入改动仍复现相同失败，未修改这项已有错误处理/测试冲突。其余 Embed 用例通过显式跳过该已知失败另行验证，不能据此声称完整 Embed 套件全部通过。
 
-通用用量解析允许并验证 ASR 的 input_tokens/output_tokens/total_tokens 元数据，不以它们替代已配置的秒数/字符数计费。
+通用用量解析允许并验证 ASR 的 input_tokens/output_tokens/total_tokens 元数据，不以它们替代已配置的秒数/字符数计费。HTTP 桥接和原生 WS 均允许部分识别结果或心跳携带累计 `usage.duration`：这些快照只校验并替换过程用量，不能成为最终证据；输入结束后的非心跳最终句或权威 `task-finished` 用量仍为结算前提。中间快照不累加、不代替终态；负数、分数、字符串、用量倒退、未知单位仍失败关闭，TTS 的终态字符要求不变。
 
 这些测试使用本机 WS mock，覆盖协议样本、HTTP→网关→WS 双跳、鉴权头隔离、文本修正、奇数分片、终态、限额、超时、取消、shutdown 与响应生命周期。没有调用真实付费模型，不是供应商生产兼容、音质/识别率或真实账单认证。上线前需用授权账户验证目标模型、音色、实际音频及供应商账单。
 
 官方资料核对日期：2026-10-24；页面来源与抓取字节 SHA256 见 [`speech-bridge-protocol-sources.json`](speech-bridge-protocol-sources.json)。
+
+
+## Portal 动态媒体与 WS（2026-10-29）
+
+本节更新上文旧实现阶段的范围限制；历史验证记录不变。媒体和 WS 已接入 Portal 动态目录、Key 路由/模型权限、渠道选择、供应商静态密钥、独立请求头 BYOK，以及原有 grant / 精确 kernel 计价 / WAL。节点入口仍由 TOML 声明，不由目录创建。示例为 `src/core/examples/portal-multimodal.toml`。旧网关须先升级，不能仅换门户配置。
+
+- 原生 WS 用 `?model=<provider/model>` 选择公开模型，凭据不能放在 query 中。先鉴权再拨号，固定所选渠道和上游裸模型，禁止会话内换模型。WS 只与审计过的 WS 协议互转，不转 HTTP 聊天。
+- Portal Key 用于身份与 allowlist；BYOK 使用另外的 `X-Restai-Upstream-Key`，不申请平台 grant，不把未知成本算成零。上游不接收 Portal Key 或浏览器 Cookie。
+- Responses WS、Realtime 和 Gemini Live 的平台销售价采用显式 Token 计划，统一对各模态应用输入/输出/缓存读价；不是推测供应商分模态成本。Token 上界覆盖整段会话。Responses / Realtime 最多 4096 个响应；Gemini Live 为避免累计用量歧义限单轮。
+- DashScope ASR/TTS 与 HTTP→WS 桥接按最终秒数/字符证明结算；语音单位不冒充 Token，有 Token 限额而无可证明上界时失败关闭。
+- 媒体预付费限唯一 `default` 档：图片张数、TTS 字符或 PCM/WAV 时长、ASR 时长、嵌入 Token。原生 ASR 上传需要有界 PCM WAV；分数/缺失时长无最终证明时保持 UNKNOWN。预付费 operation SSE、重排序和不明确的复杂价格档在发送前拒绝。
+- 视频创建须启用 `portal.durable_request = true`，并显式限制时长、数量、分辨率。立即返回可信完成证据可落 FINAL；排队/缺少完成证据时保留完整预留并落 UNKNOWN。没有自动轮询、跨请求资源归属库、共享凭据下的资源 get/delete 或 TTL 退款。需管理员基于真实供应商证据追加裁决。
+- 断开或缺失终态证据不会自动结为零。没有已完成响应时，UNKNOWN Token 保持 null；资金及历史记录沿用原有不可变、幂等与恢复规则。
+
+可运行 `python3 scripts/test_portal_multimodal.py --gateway /absolute/path/to/restai` 验证真实 CLI 与本机 Portal / HTTP / WS 模拟服务（不调用付费上游）。

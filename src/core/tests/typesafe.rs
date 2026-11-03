@@ -140,9 +140,12 @@ fn typesafe_byok_preserves_existing_configuration_guards() {
     {
         c.routes[0].client_protocol = "openai-images".into();
         c.routes[0].upstream_protocol = "openai-images".into();
+        c.validate(&registry)
+            .expect("audited native media now supports explicit BYOK independently of Jev");
+        c.routes[0].upstream_protocol = "typesafe-systemone".into();
         assert!(
             c.validate(&registry).is_err(),
-            "other operations must not inherit Jev BYOK"
+            "different operations must not inherit Jev BYOK"
         );
     }
 }

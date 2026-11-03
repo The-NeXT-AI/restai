@@ -12,6 +12,7 @@ use tokio_tungstenite::{
 static TEMP: AtomicUsize = AtomicUsize::new(0);
 fn policy(protocol: Protocol) -> ModelPolicy {
     ModelPolicy {
+        metered_plan: None,
         model: "model".into(),
         protocol,
         price_version: 1,
@@ -875,3 +876,48 @@ async fn multiple_connections_cannot_duplicate_a_shared_wallet_hold() {
 
 #[path = "cross_tests.rs"]
 mod cross;
+
+#[test]
+fn v3_session_uses_disjoint_modality_plan_and_retains_unknown_on_interruption() {
+    use crate::kernel::billing::metering::{Plan, modality_measurements};
+    let meters = ["text", "audio", "image", "video"]
+        .into_iter()
+        .flat_map(|m| {
+            [
+                "input.uncached_tokens",
+                "input.cache_read_tokens",
+                "output.tokens",
+            ]
+            .into_iter()
+            .map(move |s| format!("{m}.{s}"))
+        })
+        .collect::<Vec<_>>();
+    let plan:Plan=serde_json::from_value(json!({"schema":3,"currency":"USD","components":meters.iter().map(|meter|json!({"id":meter,"meter":meter,"unit":"token","rates":[{"when":{},"amount":if meter.starts_with("audio.") {"2"} else {"1"},"per":"1000000"}],"quantum":"1","scope":"request","minimum":"0","maximum":"1000","maxAssets":1})).collect::<Vec<_>>()})).unwrap();
+    let mut p = policy(Protocol::OpenaiRealtime);
+    p.metered_plan = Some(plan.clone());
+    let mut meter = Meter::new(Protocol::OpenaiRealtime, "model", Some(p), true, true);
+    meter
+        .client(&mut json!({"type":"response.create"}))
+        .unwrap();
+    assert!(!meter.complete());
+    let terminal = json!({"type":"response.done","response":{"id":"r1","usage":realtime_usage()}});
+    meter.server(&terminal).unwrap();
+    meter.server(&terminal).unwrap();
+    assert_eq!(meter.completed, 1);
+    assert!(meter.complete());
+    let normalized = modality_measurements(&meter.usage).unwrap();
+    assert_eq!(
+        normalized
+            .iter()
+            .find(|m| m.meter == "audio.input.uncached_tokens")
+            .unwrap()
+            .quantity
+            .as_deref(),
+        Some("19")
+    );
+    assert_eq!(plan.rate(&normalized).unwrap().0, 61_000_000_000);
+    meter
+        .client(&mut json!({"type":"input_audio_buffer.append","audio":"AAAA"}))
+        .unwrap();
+    assert!(!meter.complete()); // completed response != completed session
+}

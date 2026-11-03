@@ -16,6 +16,75 @@ mod tests;
 fn ws_error() -> Error {
     Error::Protocol("speech WebSocket upstream/transport failure".into())
 }
+/// Only fixed, locally defined reasons may cross the public error boundary.
+/// Never return a provider body, transport error string, transcript or URL.
+pub(super) fn public_error(error: &Error) -> Option<&'static str> {
+    let Error::Protocol(reason) = error else {
+        return None;
+    };
+    Some(match reason.as_str() {
+        "speech WebSocket upstream/transport failure" => "speech_upstream_transport_failure",
+        "speech upstream task failed" => "speech_upstream_task_failed",
+        "speech task lacks final supplier usage" => "speech_missing_final_usage",
+        "speech upstream closed before task-finished" => "speech_upstream_closed_before_finish",
+        "speech upstream task ID mismatch" => "speech_upstream_task_id_mismatch",
+        "invalid or ambiguous speech upstream JSON"
+        | "invalid speech upstream field"
+        | "speech upstream field must be scalar"
+        | "unknown or out-of-order speech upstream event"
+        | "unexpected speech binary frame"
+        | "speech input finished out of order"
+        | "ASR sentence begin_time"
+        | "ASR sentence_id"
+        | "ASR sentence text"
+        | "ASR sentence_end"
+        | "ASR final sentence changed"
+        | "ASR task ended with unfinished hypothesis"
+        | "unsupported TTS result event"
+        | "TTS output is empty or incomplete PCM16"
+        | "speech task has no trusted terminal event" => "speech_upstream_event_invalid",
+        "invalid speech usage object"
+        | "speech usage must be object/null"
+        | "unknown speech billing unit"
+        | "invalid speech token metadata"
+        | "inconsistent/regressed speech token metadata"
+        | "unexpected speech usage unit"
+        | "speech usage at unsupported event boundary"
+        | "speech usage must be a nonnegative integer"
+        | "speech usage regressed"
+        | "speech usage below coverage"
+        | "supplier exceeded speech unit exposure" => "speech_upstream_usage_invalid",
+        _ => return None,
+    })
+}
+fn diagnostic<T>(
+    result: Result<T>,
+    stage: &'static str,
+    request_id: u64,
+    usage: Option<&crate::billing::speech::Usage>,
+) -> Result<T> {
+    result.inspect_err(|error| {
+        // The exact local reason is useful for schema mismatches, but only
+        // after the full-string allowlist check above. Never log unknown text.
+        let detail = match error {
+            Error::Protocol(reason) if public_error(error).is_some() => reason.as_str(),
+            _ => "unclassified",
+        };
+        tracing::warn!(
+            request_id,
+            stage,
+            failure = public_error(error).unwrap_or("speech_gateway_failure"),
+            detail,
+            status = error.status().as_u16(),
+            coverage_floor = ?usage.map(|u| u.coverage_floor),
+            observed_units = ?usage.and_then(|u| u.observed_units),
+            final_units = ?usage.and_then(|u| u.final_units),
+            observed_after_input = ?usage.map(|u| u.observed_after_input),
+            usage_complete = ?usage.map(|u| u.complete),
+            "speech bridge failed"
+        );
+    })
+}
 struct Traffic {
     messages: AtomicU64,
     bytes: AtomicU64,
@@ -83,6 +152,7 @@ impl PreparedGateway {
             .operation()
             .and_then(|s| s.speech_websocket())
             .expect("validated speech backend");
+        let source = route.client.operation().expect("validated speech client");
         let model = route
             .effective_model
             .as_deref()
@@ -96,7 +166,13 @@ impl PreparedGateway {
             owner
                 .bytes()
                 .len()
-                .checked_mul(3)
+                .checked_mul(
+                    if source.format == crate::protocol::operations::Format::Gemini {
+                        8
+                    } else {
+                        3
+                    },
+                )
                 .ok_or(Error::Limit("speech request exposure"))?,
         )?;
         let frame_exposure = c
@@ -127,7 +203,8 @@ impl PreparedGateway {
             let (input, returned_budget) = tokio::task::spawn_blocking(move || {
                 let _job = job;
                 let _activity = activity;
-                let input = SpeechRequest::parse(
+                let input = SpeechRequest::parse_client(
+                    source,
                     backend,
                     bytes,
                     &content_type,
@@ -141,7 +218,8 @@ impl PreparedGateway {
             request_budget = returned_budget;
             input
         } else {
-            SpeechRequest::parse(
+            SpeechRequest::parse_client(
+                source,
                 backend,
                 owner.bytes().clone(),
                 content_type,
@@ -159,14 +237,22 @@ impl PreparedGateway {
         if c.max_event_bytes < 2 {
             return Err(Error::Limit("speech frame needs at least one PCM16 sample"));
         }
-        life._scopes
-            .push(route.upstream_admission.acquire(self.upstream_limit)?);
-        life.ctx.client_model = model.into();
+        if life.deployment.is_none() {
+            life._scopes
+                .push(route.upstream_admission.acquire(self.upstream_limit)?);
+        }
+        if life.ctx.client_model.is_empty() {
+            life.ctx.client_model = model.into();
+        }
         life.ctx.state.advance(Phase::Routing)?;
         let pricing = c.speech_model(&route.config.path);
         let coverage_floor = match backend {
             Backend::Paraformer => {
-                (input.audio.len() as u64 / 2).div_ceil(u64::from(input.sample_rate))
+                // Supplier duration is reported in whole seconds. Only the
+                // complete input seconds form a lower-bound cross-check;
+                // ceil below remains the conservative admission/exposure cap.
+                // Neither bound substitutes for reported settlement usage.
+                (input.audio.len() as u64 / 2 / u64::from(input.sample_rate)).max(1)
             }
             Backend::Cosyvoice => 1,
         };
@@ -182,7 +268,17 @@ impl PreparedGateway {
             }
         }
         if let Some(access) = &mut life.access {
-            access.admit_speech(model, pricing, &task, coverage_floor)?;
+            access
+                .admit_speech(
+                    model,
+                    route.metering_model.as_deref(),
+                    route.upstream.name(),
+                    route.byok,
+                    pricing,
+                    &task,
+                    coverage_floor,
+                )
+                .await?;
         }
         if let Some(o) = &mut life.observation {
             o.report.client_model = Some(model.into());
@@ -193,7 +289,10 @@ impl PreparedGateway {
             .as_str()
             .into_client_request()
             .map_err(|_| ws_error())?;
-        for (key, value) in &route.headers {
+        for (key, value) in route
+            .request_headers(route.byok.then_some(life.byok.as_ref()).flatten())?
+            .iter()
+        {
             request.headers_mut().insert(key.clone(), value.clone());
         }
         let ws_config = WebSocketConfig::default()
@@ -227,7 +326,8 @@ impl PreparedGateway {
             c.max_response_bytes
         };
         let mut session = Session::new(backend, task, output_limit);
-        if pricing.is_some() {
+        let funded = pricing.is_some() || life.access.as_ref().is_some_and(|t| t.metered());
+        if funded {
             session.require_billing_coverage(coverage_floor);
         }
         let finished_input = AtomicBool::new(false);
@@ -239,7 +339,22 @@ impl PreparedGateway {
             )
             .await
             .map_err(|_| Error::Timeout("speech upstream handshake"))?
-            .map_err(|_| ws_error())?;
+            .map_err(|error| {
+                let upstream_status = match &error {
+                    tokio_tungstenite::tungstenite::Error::Http(response) => {
+                        Some(response.status().as_u16())
+                    }
+                    _ => None,
+                };
+                tracing::warn!(
+                    request_id = id,
+                    stage = "handshake",
+                    failure = "speech_upstream_transport_failure",
+                    ?upstream_status,
+                    "speech bridge failed"
+                );
+                ws_error()
+            })?;
             life.ctx.state.advance(Phase::Headers)?;
             traffic.add(run.len())?;
             if let Some(access) = &mut life.access {
@@ -312,11 +427,16 @@ impl PreparedGateway {
                     } else {
                         start_deadline
                     };
-                    let message = tokio::time::timeout_at(deadline, stream.next())
-                        .await
-                        .map_err(|_| Error::Timeout("speech upstream event"))?
-                        .ok_or_else(ws_error)?
-                        .map_err(|_| ws_error())?;
+                    let message = diagnostic(
+                        tokio::time::timeout_at(deadline, stream.next())
+                            .await
+                            .map_err(|_| Error::Timeout("speech upstream event"))
+                            .and_then(|message| message.ok_or_else(ws_error))
+                            .and_then(|message| message.map_err(|_| ws_error())),
+                        "upstream_receive",
+                        id,
+                        Some(session.billing_usage()),
+                    )?;
                     traffic.add(message.len())?;
                     let exposure = session
                         .retained_bytes()
@@ -331,15 +451,30 @@ impl PreparedGateway {
                     }
                     match message {
                         Message::Text(text) => {
-                            let event = session.server_json(text.as_bytes())?;
-                            if pricing.is_some() {
+                            let event = diagnostic(
+                                session.server_json(text.as_bytes()),
+                                "upstream_event",
+                                id,
+                                Some(session.billing_usage()),
+                            )?;
+                            if funded {
                                 if event == Event::Finished && !session.billing_usage().complete {
-                                    return Err(Error::Protocol(
-                                        "speech task lacks final supplier usage".into(),
-                                    ));
+                                    return diagnostic(
+                                        Err(Error::Protocol(
+                                            "speech task lacks final supplier usage".into(),
+                                        )),
+                                        "final_usage",
+                                        id,
+                                        Some(session.billing_usage()),
+                                    );
                                 }
                                 if let Some(access) = &mut life.access {
-                                    access.speech_usage(session.billing_usage())?;
+                                    diagnostic(
+                                        access.speech_usage(session.billing_usage()),
+                                        "funded_usage",
+                                        id,
+                                        Some(session.billing_usage()),
+                                    )?;
                                 }
                             }
                             match event {
@@ -358,12 +493,22 @@ impl PreparedGateway {
                                 Event::Progress => {}
                             }
                         }
-                        Message::Binary(bytes) => session.binary(&bytes)?,
+                        Message::Binary(bytes) => diagnostic(
+                            session.binary(&bytes),
+                            "upstream_audio",
+                            id,
+                            Some(session.billing_usage()),
+                        )?,
                         Message::Ping(_) | Message::Pong(_) => {} // tungstenite handles control replies
                         Message::Close(_) => {
-                            return Err(Error::Protocol(
-                                "speech upstream closed before task-finished".into(),
-                            ));
+                            return diagnostic(
+                                Err(Error::Protocol(
+                                    "speech upstream closed before task-finished".into(),
+                                )),
+                                "upstream_close",
+                                id,
+                                Some(session.billing_usage()),
+                            );
                         }
                         _ => return Err(ws_error()),
                     }

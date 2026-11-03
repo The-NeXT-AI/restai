@@ -78,7 +78,7 @@ impl Journal {
                 .map_err(|_| Error::Config("corrupt portal WAL".into()))?
             {
                 WalRecord::Intent { delivery } | WalRecord::Pending { delivery } => {
-                    if !matches!(delivery.path.as_str(), "settle" | "returns")
+                    if !matches!(delivery.path.as_str(), "settle" | "returns" | "tasks/bind")
                         || delivery.body["node_id"].as_str() != Some(config.node_id.as_str())
                     {
                         return Err(Error::Config(

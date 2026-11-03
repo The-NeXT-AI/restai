@@ -21,9 +21,14 @@ use std::{
 
 mod config;
 pub mod control;
+mod delegation;
 pub use config::PortalConfig;
 use config::{decimal, parse_money};
+mod image_evidence;
 mod journal;
+mod metering;
+mod multimodal;
+use crate::kernel::billing::metering::{Measurement, Plan as MeteredPlan};
 #[cfg(test)]
 use journal::Journal;
 use journal::writer;
@@ -70,6 +75,14 @@ fn denied() -> Error {
 #[derive(Clone, Deserialize, Serialize)]
 struct Model {
     model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metered_plan: Option<MeteredPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metering_profile: Option<String>,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    unit: String,
     /// BYOK entries authorize the model but carry no price snapshot: the
     /// caller pays their own provider, so grants/settle never apply.
     #[serde(default)]
@@ -110,6 +123,48 @@ impl Model {
         if self.byok {
             return Ok(());
         }
+        if let Some(plan) = &self.metered_plan {
+            plan.validate()?;
+            if self.unit != "multi_meter"
+                || self
+                    .pricing
+                    .as_ref()
+                    .is_none_or(|p| p.currency != plan.currency)
+            {
+                return Err(unavailable());
+            }
+            metering::validate_profile(self)?;
+            self.media = !matches!(
+                self.metering_profile.as_deref(),
+                Some("text-tokens-v1" | "modality-tokens-v1" | "realtime-tokens-v1")
+            );
+            self.max_input_tokens = Some(
+                plan.components
+                    .iter()
+                    .filter(|c| c.unit == "token" && c.meter.contains(".input."))
+                    .try_fold(0u64, |s, c| {
+                        s.checked_add(c.maximum.parse::<u64>().map_err(|_| unavailable())?)
+                            .ok_or_else(unavailable)
+                    })?,
+            );
+            self.max_output_tokens = Some(
+                plan.components
+                    .iter()
+                    .filter(|c| c.unit == "token" && c.meter.contains(".output."))
+                    .try_fold(0u64, |s, c| {
+                        s.checked_add(c.maximum.parse::<u64>().map_err(|_| unavailable())?)
+                            .ok_or_else(unavailable)
+                    })?,
+            );
+            self.media_budget_units = plan
+                .components
+                .first()
+                .map(|c| c.maximum.parse())
+                .transpose()
+                .map_err(|_| unavailable())?
+                .unwrap_or(0);
+            return Ok(());
+        }
         let Some(pricing) = self.pricing.as_mut() else {
             return Err(unavailable());
         };
@@ -146,6 +201,8 @@ impl Model {
 }
 #[derive(Deserialize)]
 struct Binding {
+    #[serde(default)]
+    delegation: Option<delegation::Policy>,
     key_id: String,
     tenant_id: String,
     account_id: String,
@@ -171,6 +228,8 @@ struct GrantWire {
     tokens: String,
     expires_at_ms: u64,
     models: Vec<Model>,
+    #[serde(default)]
+    meter_budget: Option<Vec<crate::kernel::billing::metering::Budget>>,
 }
 struct Credit {
     money: u128,
@@ -198,6 +257,8 @@ struct Record {
     charge_peta: Option<String>,
     reserved_peta: String,
     reserved_tokens: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    measurements: Option<Vec<Measurement>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     units: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -320,7 +381,9 @@ async fn request(
             401 => policy(http::StatusCode::UNAUTHORIZED, "invalid_credentials"),
             402 => policy(http::StatusCode::PAYMENT_REQUIRED, "insufficient_balance"),
             403 => denied(),
-            400 | 409 | 422 => policy(http::StatusCode::CONFLICT, "portal_contract_rejected"),
+            404 => policy(http::StatusCode::NOT_FOUND, "resource_not_found"),
+            400 => policy(http::StatusCode::BAD_REQUEST, "portal_contract_rejected"),
+            409 | 422 => policy(http::StatusCode::CONFLICT, "portal_contract_rejected"),
             429 => policy(http::StatusCode::TOO_MANY_REQUESTS, "spend_budget_exceeded"),
             _ => unavailable(),
         });
@@ -407,6 +470,20 @@ impl Portal {
                 last_sync_ms: 0,
                 last_applied_ms: 0,
                 capabilities: vec![
+                    "billing-v3".into(),
+                    "metering-typed-budget-v1".into(),
+                    "metering-text-tokens-v1".into(),
+                    "metering-image-count-v1".into(),
+                    "metering-tts-characters-v1".into(),
+                    "metering-asr-duration-v1".into(),
+                    "metering-video-duration-v1".into(),
+                    "metering-image-pixels-v1".into(),
+                    "metering-modality-tokens-v1".into(),
+                    "metering-realtime-tokens-v1".into(),
+                    "metering-veo-duration-v1".into(),
+                    "metering-tts-characters-ws-v1".into(),
+                    "metering-asr-duration-ws-v1".into(),
+                    "delegation-v1".into(),
                     "runtime_limits".into(),
                     "provider_quotas".into(),
                     "model_capabilities".into(),
@@ -515,6 +592,9 @@ impl Portal {
         let digest = cache_digest(&self.shared.fingerprint, raw, client_ip.as_deref());
         let shard = digest[0] as usize % 16;
         let cached = || {
+            if raw.starts_with("rd_") || raw.starts_with("rds_") {
+                return None;
+            }
             self.shared.cache[shard].lock().ok().and_then(|c| {
                 c.get(&digest)
                     .filter(|v| v.expires > Instant::now())
@@ -554,7 +634,61 @@ impl Portal {
                     lookup["environment"] = serde_json::json!(self.shared.config.environment);
                     lookup["node_group"] = serde_json::json!(self.shared.config.node_group);
                 }
-                let value = request(&self.client, &self.shared, "resolve", Some(&lookup)).await;
+                lookup["billing_schema"] = serde_json::json!(3);
+                lookup["delegation_schema"] = serde_json::json!(1);
+                lookup["node_id"] = serde_json::json!(self.shared.config.node_id);
+                lookup["boot"] = serde_json::json!(self.shared.boot);
+                lookup["metering_profiles"] = serde_json::json!([
+                    "text-tokens-v1",
+                    "image-count-v1",
+                    "tts-characters-v1",
+                    "asr-duration-v1",
+                    "video-duration-v1",
+                    "image-pixels-v1",
+                    "modality-tokens-v1",
+                    "realtime-tokens-v1",
+                    "veo-duration-v1",
+                    "tts-characters-ws-v1",
+                    "asr-duration-ws-v1"
+                ]);
+                let mut value = request(&self.client, &self.shared, "resolve", Some(&lookup)).await;
+                if matches!(&value, Err(Error::Policy{status,..}) if *status==http::StatusCode::BAD_REQUEST)
+                {
+                    lookup
+                        .as_object_mut()
+                        .ok_or_else(unavailable)?
+                        .remove("delegation_schema");
+                    lookup
+                        .as_object_mut()
+                        .ok_or_else(unavailable)?
+                        .remove("boot");
+                    if self.last_catalog().is_none_or(|c| c.control.is_none())
+                        && self.shared.config.environment == "default"
+                        && self.shared.config.node_group == "default"
+                    {
+                        lookup
+                            .as_object_mut()
+                            .ok_or_else(unavailable)?
+                            .remove("node_id");
+                    }
+                    value = request(&self.client, &self.shared, "resolve", Some(&lookup)).await;
+                }
+                if matches!(&value, Err(Error::Policy{status,..}) if *status==http::StatusCode::BAD_REQUEST)
+                {
+                    lookup
+                        .as_object_mut()
+                        .ok_or_else(unavailable)?
+                        .remove("metering_profiles");
+                    value = request(&self.client, &self.shared, "resolve", Some(&lookup)).await;
+                }
+                if matches!(&value, Err(Error::Policy{status,..}) if *status==http::StatusCode::BAD_REQUEST)
+                {
+                    lookup
+                        .as_object_mut()
+                        .ok_or_else(unavailable)?
+                        .remove("billing_schema");
+                    value = request(&self.client, &self.shared, "resolve", Some(&lookup)).await;
+                }
                 let value = match value {
                     Ok(v) => v,
                     Err(error) => {
@@ -680,15 +814,33 @@ impl Portal {
         } else {
             None
         };
+        let admission = if binding.delegation.is_some() && path.is_some() {
+            Some(
+                self.admission(
+                    raw,
+                    path.ok_or_else(denied)?,
+                    client_protocol.ok_or_else(denied)?,
+                    client_ip.as_deref(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         Ok(Ticket {
+            admission,
             runtime_scopes,
             identity_permit,
             runtime_channel: None,
             runtime_permit: None,
             runtime_bounds: None,
+            task_delivery: None,
+            task_id: None,
+            measurements: None,
             portal: self.clone(),
             binding,
             authorization: raw.to_string(),
+            client_ip,
             reservation: None,
             usage: BillingRecord::default(),
             complete: false,
@@ -704,13 +856,28 @@ impl Portal {
         raw: &str,
         minimum: u128,
         tokens: u64,
+        quoted: &Model,
+        admission: Option<&delegation::Admission>,
     ) -> Result<Arc<Grant>> {
+        let metered = quoted.metered_plan.is_some();
+        let single = metered || admission.is_some();
+        let request_key = if let Some(a) = admission {
+            format!("admission:{}", a.id)
+        } else if metered {
+            format!(
+                "{}:{}:{}",
+                binding.key_id, quoted.model, quoted.price_version
+            )
+        } else {
+            binding.key_id.clone()
+        };
         let find = || {
             self.shared.grants.lock().ok().and_then(|g| {
                 g.get(&binding.key_id).and_then(|list| {
                     list.iter()
                         .find(|g| {
-                            g.wire.expires_at_ms > millis()
+                            !single
+                                && g.wire.expires_at_ms > millis()
                                 && !g.returning.load(Acquire)
                                 && !g.retire.load(Acquire)
                                 && g.credit
@@ -746,15 +913,27 @@ impl Portal {
         {
             let grants = self.shared.grants.lock().map_err(|_| unavailable())?;
             if let Some(list) = grants.get(&binding.key_id) {
-                for grant in list {
-                    grant.retire.store(true, Release);
+                if !single {
+                    for grant in list {
+                        grant.retire.store(true, Release);
+                    }
                 }
-                if list.len() >= 16 {
+                if list.len()
+                    >= if single {
+                        self.shared.config.max_grants
+                    } else {
+                        16
+                    }
+                {
                     return Err(unavailable());
                 }
             }
         }
-        let amount = parse_money(&self.shared.config.grant_amount)?.max(minimum);
+        let amount = if single {
+            minimum
+        } else {
+            parse_money(&self.shared.config.grant_amount)?.max(minimum)
+        };
         let mut body = {
             let mut requests = self
                 .shared
@@ -762,11 +941,11 @@ impl Portal {
                 .lock()
                 .map_err(|_| unavailable())?;
             if requests.len() >= self.shared.config.cache_capacity
-                && !requests.contains_key(&binding.key_id)
+                && !requests.contains_key(&request_key)
             {
                 return Err(unavailable());
             }
-            requests.entry(binding.key_id.clone()).or_insert(serde_json::json!({"node_id":self.shared.config.node_id,"boot":self.shared.boot,"request_id":uuid()?,"amount":decimal(amount),"tokens":self.shared.config.grant_tokens.max(tokens).to_string(),"minimum_amount":decimal(minimum),"minimum_tokens":tokens.to_string(),"event_id_format":"grant-v1"})).clone()
+            requests.entry(request_key.clone()).or_insert(serde_json::json!({"node_id":self.shared.config.node_id,"boot":self.shared.boot,"request_id":uuid()?,"amount":decimal(amount),"tokens":(if single {tokens} else {self.shared.config.grant_tokens.max(tokens)}).to_string(),"minimum_amount":decimal(minimum),"minimum_tokens":tokens.to_string(),"event_id_format":"grant-v1"})).clone()
         };
         self.shared
             .grant_slots
@@ -782,6 +961,15 @@ impl Portal {
         body.as_object_mut()
             .ok_or_else(unavailable)?
             .insert("key".into(), serde_json::Value::String(raw.into()));
+        if let Some(a) = admission {
+            body["admission_id"] = serde_json::json!(a.id);
+            body["request_model"] =
+                serde_json::json!({"model":quoted.model,"price_version":quoted.price_version});
+        }
+        if metered {
+            body["metered_model"] =
+                serde_json::json!({"model":quoted.model,"price_version":quoted.price_version});
+        }
         let value = request(&self.client, &self.shared, "grants", Some(&body)).await?;
         let weight = serde_json::to_vec(&value)
             .map_err(|_| unavailable())?
@@ -804,7 +992,7 @@ impl Portal {
             .grant_requests
             .lock()
             .map_err(|_| unavailable())?
-            .remove(&binding.key_id);
+            .remove(&request_key);
         if wire.account_id != binding.account_id
             || wire.key_id != binding.key_id
             || wire.models.len() > 256
@@ -819,6 +1007,18 @@ impl Portal {
             {
                 return Err(unavailable());
             }
+        }
+        if metered
+            && (wire.models.len() != 1
+                || wire.models[0].metered_plan.as_ref().is_none_or(|p| {
+                    p.budget().ok() != wire.meter_budget
+                        || p.upper_bound().ok().map(|n| n.to_string()).as_deref()
+                            != Some(wire.money_peta.as_str())
+                        || p.token_bound().ok().map(|n| n.to_string()).as_deref()
+                            != Some(wire.tokens.as_str())
+                }))
+        {
+            return Err(unavailable());
         }
         let credit = Credit {
             money: wire.money_peta.parse().map_err(|_| unavailable())?,
@@ -878,6 +1078,7 @@ struct Reservation {
     occurred: u64,
 }
 pub(crate) struct Ticket {
+    admission: Option<Arc<delegation::Admission>>,
     runtime_scopes: Vec<control::Scope>,
     identity_permit: Option<Arc<Mutex<control::Permit>>>,
     runtime_channel: Option<Arc<control::Channel>>,
@@ -886,8 +1087,12 @@ pub(crate) struct Ticket {
     portal: Arc<Portal>,
     binding: Arc<Binding>,
     authorization: String,
+    client_ip: Option<String>,
     reservation: Option<Reservation>,
     usage: BillingRecord,
+    measurements: Option<Vec<Measurement>>,
+    task_delivery: Option<Delivery>,
+    task_id: Option<String>,
     complete: bool,
     dispatched: bool,
     supplier_id: Option<String>,
@@ -895,8 +1100,11 @@ pub(crate) struct Ticket {
     upstream_request_id: Option<String>,
 }
 impl Ticket {
+    pub(crate) fn delegation_stop(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.admission.as_ref().map(|a| a.stop.clone())
+    }
     pub(crate) fn durable(&self) -> bool {
-        self.portal.shared.config.durable_request
+        self.portal.shared.config.durable_request || self.admission.is_some()
     }
     pub(crate) fn bind_supplier(&mut self, url: &str, model: &str) {
         self.supplier_id = self
@@ -972,6 +1180,7 @@ impl Ticket {
     }
     pub(crate) fn new_attempt(&self) -> Self {
         Self {
+            admission: self.admission.clone(),
             runtime_scopes: self.runtime_scopes.clone(),
             identity_permit: self.identity_permit.clone(),
             runtime_channel: self.runtime_channel.clone(),
@@ -980,6 +1189,10 @@ impl Ticket {
             portal: self.portal.clone(),
             binding: self.binding.clone(),
             authorization: self.authorization.clone(),
+            client_ip: self.client_ip.clone(),
+            task_delivery: None,
+            task_id: None,
+            measurements: None,
             reservation: None,
             usage: BillingRecord::default(),
             complete: false,
@@ -995,7 +1208,7 @@ impl Ticket {
         effective: &str,
         metering: Option<&str>,
         adapter: &dyn crate::protocol::ProtocolAdapter,
-        client: &str,
+        _client: &str,
         stream: bool,
     ) -> Result<()> {
         if self.reservation.is_some() {
@@ -1012,12 +1225,50 @@ impl Ticket {
             return Err(denied());
         }
         let facts = crate::access::inspect_chain(chain, |v| {
-            adapter.inspect_metered_request(v, stream, effective)
+            metering::inspect_request(
+                self.binding.models.iter().find(|m| m.model == name),
+                adapter,
+                v,
+                stream,
+                effective,
+            )
         })?;
         if !facts.model_matches {
             return Err(policy(
                 http::StatusCode::BAD_REQUEST,
                 "unsupported_funded_request",
+            ));
+        }
+        if let Some(model) = self.binding.models.iter().find(|m| m.model == name)
+            && model.metered_plan.is_some()
+        {
+            match model.metering_profile.as_deref() {
+                Some("text-tokens-v1") => {}
+                Some("modality-tokens-v1") if matches!(adapter.name(), "openai" | "gemini") => {}
+                _ => return Err(denied()),
+            }
+        }
+        self.reserve_model(name, false, facts.output_cap).await
+    }
+    async fn reserve_model(
+        &mut self,
+        name: &str,
+        media: bool,
+        requested_cap: Option<u64>,
+    ) -> Result<()> {
+        if self.reservation.is_some() || !self.allows_channel(name, false) {
+            return Err(denied());
+        }
+        // One financial attempt per central permit. Do not retry/fail over a
+        // delegated dispatch or silently create a second task under one grant.
+        if self
+            .admission
+            .as_ref()
+            .is_some_and(|a| a.used.swap(true, AcqRel))
+        {
+            return Err(policy(
+                http::StatusCode::CONFLICT,
+                "delegation_single_attempt",
             ));
         }
         let quoted = self
@@ -1026,49 +1277,17 @@ impl Ticket {
             .iter()
             .find(|m| m.model == name)
             .ok_or_else(denied)?;
-        if quoted.media {
-            // Media plans meter units on task engines; the synchronous token
-            // request path must never bill them as tokens.
-            return Err(policy(
-                http::StatusCode::BAD_REQUEST,
-                "media_requests_require_task_billing",
-            ));
-        }
-        let (Some(max_input), Some(max_output)) =
-            (quoted.max_input_tokens, quoted.max_output_tokens)
-        else {
-            // Token price plans always declare limits; without one there is no
-            // verified bound to fall back to, so the caller must send a cap.
-            if facts.output_cap.is_none() {
-                return Err(Error::Invalid(format!(
-                    "metered {} requests require {} or a model price with an output limit",
-                    client,
-                    crate::protocol::output_cap_field(client)
-                )));
-            }
-            return Err(unavailable());
-        };
-        // The cap is optional for callers: the verified model output limit
-        // bounds the charge when the request declares none.
-        let output_cap = facts.output_cap.unwrap_or(max_output);
-        if output_cap == 0 || output_cap > max_output {
-            return Err(policy(
-                http::StatusCode::BAD_REQUEST,
-                "unsupported_funded_request",
-            ));
-        }
-        let initial = quoted
-            .compiled
-            .as_ref()
-            .ok_or_else(unavailable)?
-            .upper_bound(max_input, output_cap)?;
-        let tokens = max_input
-            .checked_add(output_cap)
-            .ok_or_else(unavailable)?;
-        let raw = self.authorization.as_str();
+        let (initial, tokens, _) = quoted.reservation_bound(media, requested_cap)?;
         let grant = self
             .portal
-            .grant(&self.binding, raw, initial, tokens)
+            .grant(
+                &self.binding,
+                &self.authorization,
+                initial,
+                tokens,
+                quoted,
+                self.admission.as_deref(),
+            )
             .await?;
         let model = grant
             .wire
@@ -1077,25 +1296,7 @@ impl Ticket {
             .find(|m| m.model == name)
             .cloned()
             .ok_or_else(denied)?;
-        let (Some(model_max_input), Some(model_max_output)) =
-            (model.max_input_tokens, model.max_output_tokens)
-        else {
-            return Err(unavailable());
-        };
-        if output_cap > model_max_output {
-            return Err(policy(
-                http::StatusCode::BAD_REQUEST,
-                "unsupported_funded_request",
-            ));
-        }
-        let money = model
-            .compiled
-            .as_ref()
-            .ok_or_else(unavailable)?
-            .upper_bound(model_max_input, output_cap)?;
-        let tokens = model_max_input
-            .checked_add(output_cap)
-            .ok_or_else(unavailable)?;
+        let (money, tokens, output_cap) = model.reservation_bound(media, requested_cap)?;
         let s = &self.portal.shared;
         if !s.healthy.load(Acquire) || s.stop.load(Acquire) {
             return Err(unavailable());
@@ -1133,6 +1334,9 @@ impl Ticket {
                     return Err(unavailable());
                 }
             };
+            if model.metered_plan.is_some() || self.admission.is_some() {
+                grant.retire.store(true, Release);
+            }
             credit.money -= money;
             credit.tokens -= tokens;
             grant.active.fetch_add(1, AcqRel);
@@ -1147,7 +1351,14 @@ impl Ticket {
             sequence,
             occurred: millis(),
         });
-        if self.durable() {
+        if self.durable()
+            && self.reservation.as_ref().is_none_or(|r| {
+                !matches!(
+                    r.model.metering_profile.as_deref(),
+                    Some("video-duration-v1" | "veo-duration-v1")
+                )
+            })
+        {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let r = self.reservation.as_ref().ok_or_else(unavailable)?;
             let delivery = self.delivery(r, true)?.0;
@@ -1187,6 +1398,56 @@ impl Ticket {
         let Some(r) = &self.reservation else {
             return Ok(());
         };
+        if r.model.metered_plan.is_some() {
+            if [
+                (self.usage.input_tokens, record.input_tokens),
+                (self.usage.output_tokens, record.output_tokens),
+                (self.usage.cached_input_tokens, record.cached_input_tokens),
+                (
+                    self.usage.cache_creation_input_tokens,
+                    record.cache_creation_input_tokens,
+                ),
+            ]
+            .iter()
+            .any(|(a, b)| matches!((a,b),(Some(a),Some(b)) if b<a))
+            {
+                self.complete = false;
+                return Err(denied());
+            }
+            if record
+                .input_tokens
+                .is_some_and(|n| n > r.model.max_input_tokens.unwrap_or(0))
+                || record.output_tokens.is_some_and(|n| n > r.output_cap)
+            {
+                self.complete = false;
+                return Err(denied());
+            }
+            self.usage = record.clone();
+            if complete
+                && matches!(
+                    r.model.metering_profile.as_deref(),
+                    Some("text-tokens-v1" | "modality-tokens-v1")
+                )
+            {
+                self.measurements =
+                    if r.model.metering_profile.as_deref() == Some("modality-tokens-v1") {
+                        record
+                            .modality_usage
+                            .as_ref()
+                            .map(crate::kernel::billing::metering::modality_measurements)
+                            .transpose()?
+                    } else {
+                        metering::text_measurements(record)?
+                    };
+                self.complete = self.measurements.as_ref().is_some_and(|v| {
+                    r.model
+                        .metered_plan
+                        .as_ref()
+                        .is_some_and(|p| p.rate(v).is_ok_and(|(cost, _)| cost <= r.money))
+                });
+            }
+            return Ok(());
+        }
         let previous = [
             self.usage.input_tokens,
             self.usage.output_tokens,
@@ -1240,10 +1501,16 @@ impl Ticket {
     }
     fn delivery(&self, r: &Reservation, recovering: bool) -> Result<(Delivery, u128, u64)> {
         let cost = if self.complete && !recovering {
-            r.model
-                .compiled
-                .as_ref()
-                .and_then(|p| p.cost(&self.usage).ok().flatten())
+            if let Some(plan) = &r.model.metered_plan {
+                self.measurements
+                    .as_ref()
+                    .and_then(|v| plan.rate(v).ok().map(|r| r.0))
+            } else {
+                r.model
+                    .compiled
+                    .as_ref()
+                    .and_then(|p| p.cost(&self.usage).ok().flatten())
+            }
         } else {
             None
         };
@@ -1260,8 +1527,14 @@ impl Ticket {
             "UNSENT" => (r.money, r.tokens),
             "FINAL" => (
                 r.money - cost.unwrap_or(0),
-                r.tokens
-                    .saturating_sub(self.usage.total_tokens().unwrap_or(r.tokens)),
+                if r.model.media {
+                    // max_units occupied the generic reservation-bound slot,
+                    // but authoritative media settlement never spends tokens.
+                    r.tokens
+                } else {
+                    r.tokens
+                        .saturating_sub(self.usage.total_tokens().unwrap_or(r.tokens))
+                },
             ),
             _ => (0, 0),
         };
@@ -1271,24 +1544,52 @@ impl Ticket {
             price_version: r.model.price_version.clone(),
             outcome: outcome.into(),
             occurred_at_ms: r.occurred,
-            input_tokens: self.usage.input_tokens.map(|n| n.to_string()),
-            output_tokens: self.usage.output_tokens.map(|n| n.to_string()),
-            cached_tokens: self.usage.cached_input_tokens.map(|n| n.to_string()),
-            cache_write_tokens: self
-                .usage
-                .cache_creation_input_tokens
-                .map(|n| n.to_string()),
-            units: self.usage.units.map(|n| n.to_string()),
-            tier: self.usage.tier.clone(),
-            cache_writes: self.usage.cache_write_ttls.as_ref().map(|writes| {
-                writes
-                    .iter()
-                    .map(|w| CacheWriteWire {
-                        ttl_seconds: w.ttl_seconds,
-                        tokens: w.tokens.to_string(),
-                    })
-                    .collect()
-            }),
+            measurements: self.measurements.clone(),
+            input_tokens: if r.model.metered_plan.is_some() {
+                None
+            } else {
+                self.usage.input_tokens.map(|n| n.to_string())
+            },
+            output_tokens: if r.model.metered_plan.is_some() {
+                None
+            } else {
+                self.usage.output_tokens.map(|n| n.to_string())
+            },
+            cached_tokens: if r.model.metered_plan.is_some() {
+                None
+            } else {
+                self.usage.cached_input_tokens.map(|n| n.to_string())
+            },
+            cache_write_tokens: if r.model.metered_plan.is_some() {
+                None
+            } else {
+                self.usage
+                    .cache_creation_input_tokens
+                    .map(|n| n.to_string())
+            },
+            units: if r.model.metered_plan.is_some() {
+                None
+            } else {
+                self.usage.units.map(|n| n.to_string())
+            },
+            tier: if r.model.metered_plan.is_some() {
+                None
+            } else {
+                self.usage.tier.clone()
+            },
+            cache_writes: if r.model.metered_plan.is_some() {
+                None
+            } else {
+                self.usage.cache_write_ttls.as_ref().map(|writes| {
+                    writes
+                        .iter()
+                        .map(|w| CacheWriteWire {
+                            ttl_seconds: w.ttl_seconds,
+                            tokens: w.tokens.to_string(),
+                        })
+                        .collect()
+                })
+            },
             charge_peta: if outcome == "FINAL" {
                 cost.map(|n| n.to_string())
             } else {
@@ -1322,7 +1623,12 @@ impl Ticket {
         let Some(r) = self.reservation.take() else {
             return;
         };
-        let Ok((delivery, money, tokens)) = self.delivery(&r, false) else {
+        let final_delivery = if let Some(delivery) = &self.task_delivery {
+            Ok((delivery.clone(), 0, 0))
+        } else {
+            self.delivery(&r, false)
+        };
+        let Ok((delivery, money, tokens)) = final_delivery else {
             self.portal.shared.healthy.store(false, Release);
             return;
         };
@@ -1352,6 +1658,111 @@ impl Drop for Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn billing_schema_negotiation_falls_back_to_a_strict_legacy_portal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let negotiated = Arc::new(AtomicUsize::new(0));
+        let legacy = Arc::new(AtomicUsize::new(0));
+        let (n, l) = (negotiated.clone(), legacy.clone());
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (n, l) = (n.clone(), l.clone());
+                tokio::spawn(async move {
+                    let mut bytes = Vec::new();
+                    let mut buffer = [0; 4096];
+                    let header_end = loop {
+                        let count = stream.read(&mut buffer).await.unwrap();
+                        if count == 0 {
+                            return;
+                        }
+                        bytes.extend_from_slice(&buffer[..count]);
+                        assert!(bytes.len() < 65536);
+                        if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                    };
+                    let header = String::from_utf8_lossy(&bytes[..header_end]).to_string();
+                    let length = header
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    while bytes.len() < header_end + length {
+                        let count = stream.read(&mut buffer).await.unwrap();
+                        if count == 0 {
+                            return;
+                        }
+                        bytes.extend_from_slice(&buffer[..count]);
+                    }
+                    let (status, body) = if header.starts_with("POST /api/billing/gateway/resolve ")
+                    {
+                        let input: serde_json::Value =
+                            serde_json::from_slice(&bytes[header_end..header_end + length])
+                                .unwrap();
+                        if input.get("billing_schema").is_some() {
+                            n.fetch_add(1, Relaxed);
+                            (
+                                "400 Bad Request",
+                                serde_json::json!({"message":"unknown field billing_schema"}),
+                            )
+                        } else {
+                            l.fetch_add(1, Relaxed);
+                            (
+                                "200 OK",
+                                serde_json::json!({"key_id":"1","tenant_id":"1","account_id":"account","currency":"USD","version":1,"routes":[],"models":[],"valid_for_ms":1000}),
+                            )
+                        }
+                    } else if header.contains("/catalog?") {
+                        (
+                            "200 OK",
+                            serde_json::json!({"version":"12345678","providers":[],"models":[]}),
+                        )
+                    } else {
+                        ("200 OK", serde_json::json!({"cursor":"0","events":[]}))
+                    };
+                    let body = body.to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let (mut config, directory) = config_at_temp();
+        config.url = format!("http://{address}");
+        let portal = Portal::prepare(&config, "x".repeat(32), &Mutex::new(None)).unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            "Bearer legacy-test-key-long-enough".parse().unwrap(),
+        );
+        let ticket = portal
+            .authenticate(&headers, "openai", "/v1/chat/completions", None)
+            .await
+            .unwrap();
+        assert_eq!(ticket.identity(), (1, 1));
+        assert_eq!(negotiated.load(Relaxed), 3);
+        assert_eq!(legacy.load(Relaxed), 1);
+        drop(ticket);
+        portal.stop();
+        for _ in 0..100 {
+            if portal.shared.closed.load(Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(portal.shared.closed.load(Acquire));
+        server.abort();
+        drop(portal);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     fn config_at_temp() -> (PortalConfig, PathBuf) {
         let directory =
             std::env::temp_dir().join(format!("restai-portal-{}", random_hex().unwrap()));

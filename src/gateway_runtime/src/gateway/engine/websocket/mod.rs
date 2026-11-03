@@ -56,52 +56,98 @@ impl PreparedGateway {
         B: HttpBody<Data = Bytes> + Send + 'static,
         B::Error: Send,
     {
-        let route = &self.routes[index];
-        let protocol = route
-            .client
-            .websocket_protocol()
-            .unwrap_or(Protocol::OpenaiResponsesWs);
-        let upstream_protocol = route
-            .upstream
-            .websocket_protocol()
-            .unwrap_or(Protocol::OpenaiResponsesWs);
+        let entry = &self.routes[index];
+        if entry.config.portal_models
+            && crate::config::catalog_protocols::is_pending(&entry.config.upstream_url)
+        {
+            return Err(Error::Policy {
+                status: StatusCode::NOT_FOUND,
+                reason: "route_not_found",
+                retry_after: None,
+            });
+        }
         if req.method() != http::Method::GET {
             return Ok(Response::builder()
                 .status(StatusCode::METHOD_NOT_ALLOWED)
                 .header(header::ALLOW, "GET")
                 .body(full(Bytes::new()))
-                .expect("static response"));
+                .expect("method"));
         }
-        let mut response = handshake(&req, &self.config, protocol == Protocol::OpenaiRealtime)?;
-        let model = route.effective_model.as_deref().expect("fixed WS model");
-        if let Some(query) = req.uri().query() {
-            let u = reqwest::Url::parse(&format!("http://localhost/?{query}"))
-                .map_err(|_| Error::Invalid("invalid WebSocket model query".into()))?;
-            let pairs: Vec<_> = u.query_pairs().collect();
-            if pairs.len() != 1 || pairs[0].0 != "model" || pairs[0].1 != model {
-                return Err(Error::Invalid(
-                    "WebSocket query may only select the route's fixed model; no query credentials"
-                        .into(),
-                ));
-            }
-        }
-        let mut ticket = if let Some(access) = &self.access {
-            access
-                .admit_peer(req.extensions().get::<crate::access::TransportPeer>())
-                .map_err(crate::access::Rejection::error)?;
-            let key = access
-                .authenticate_index(req.headers(), route.access_route_id)
-                .map_err(crate::access::Rejection::error)?;
-            let mut ticket = access.begin(key).map_err(crate::access::Rejection::error)?;
-            ticket.admit_websocket(
-                model,
-                self.config.websocket.policy(upstream_protocol, model),
-            )?;
-            ticket.end_reading();
-            Some(ticket)
+        let protocol = entry
+            .client
+            .websocket_protocol()
+            .unwrap_or(Protocol::OpenaiResponsesWs);
+        let ticket_model = self.transport_model(&req, index)?;
+        let browser = if let Some(portal) = &self.portal {
+            portal
+                .exchange_browser_ticket(&mut req, &entry.config.path, &ticket_model)
+                .await?
         } else {
-            None
+            false
         };
+        let mut response = handshake(&req, &self.config, protocol == Protocol::OpenaiRealtime)?;
+        if browser {
+            response.headers_mut().insert(
+                "sec-websocket-protocol",
+                http::HeaderValue::from_static("restai"),
+            );
+        }
+        let public_model = self.transport_model(&req, index)?;
+        let mut ticket = self
+            .authenticate_transport(
+                req.headers(),
+                req.extensions()
+                    .get::<crate::access::TransportPeer>()
+                    .copied(),
+                index,
+            )
+            .await?;
+        let credential = self.transport_credential(&req, index, &public_model)?;
+        let identity = self.routing.request_identity(
+            ticket.as_ref().map(|t| t.identity()),
+            req.extensions().get::<crate::RoutingIdentity>(),
+            credential.as_ref().map(|c| c.key()),
+        );
+        let manual = self.transport_manual(&req)?;
+        let (selected, mut deployment, origin_scope) = self
+            .select_transport(
+                index,
+                &public_model,
+                ticket.as_ref(),
+                credential.as_ref(),
+                identity,
+                manual.as_deref(),
+            )
+            .await?;
+        let route = &self.routes[selected];
+        let upstream_protocol = route
+            .upstream
+            .websocket_protocol()
+            .unwrap_or(Protocol::OpenaiResponsesWs);
+        let model = route
+            .effective_model
+            .as_deref()
+            .ok_or_else(|| Error::Invalid("WebSocket model is unavailable".into()))?;
+        let local_policy = self
+            .config
+            .websocket
+            .policy(upstream_protocol, model)
+            .cloned();
+        let mut policy = local_policy.clone();
+        if let Some(t) = ticket.as_mut() {
+            t.bind_runtime_channel(route.portal_channel.clone());
+            t.bind_supplier(route.urls[0].as_str(), model);
+            policy = t
+                .admit_websocket_route(
+                    model,
+                    route.metering_model.as_deref(),
+                    upstream_protocol,
+                    local_policy.as_ref(),
+                    route.byok,
+                )
+                .await?;
+            t.end_reading()?;
+        }
         if let Some(key) = &self.gateway_key {
             let supplied =
                 single(req.headers(), "authorization")?.and_then(|s| s.strip_prefix("Bearer "));
@@ -109,18 +155,13 @@ impl PreparedGateway {
                 return Err(crate::access::Rejection::Unauthorized.error());
             }
         }
-        let strict = ticket.as_ref().is_some_and(|t| t.requires_metering());
-        let policy = self
-            .config
-            .websocket
-            .policy(upstream_protocol, model)
-            .cloned();
+        let strict = !route.byok && ticket.as_ref().is_some_and(|t| t.requires_metering());
         let meter = Meter::new(
             upstream_protocol,
             model,
             policy,
             strict,
-            self.access.is_some(),
+            self.access.is_some() || self.portal.is_some(),
         );
         let mut bridge = RealtimeBridge::new(
             protocol,
@@ -141,7 +182,10 @@ impl PreparedGateway {
             .map_err(|_| Error::Busy)?;
         let scopes = (
             route.admission.acquire(self.route_limit)?,
-            route.upstream_admission.acquire(self.upstream_limit)?,
+            match origin_scope {
+                Some(scope) => scope,
+                None => route.upstream_admission.acquire(self.upstream_limit)?,
+            },
         );
         let max = self.config.max_event_bytes;
         let mut budget = self.resources.bodies.lease();
@@ -170,13 +214,22 @@ impl PreparedGateway {
             url.query_pairs_mut().append_pair("model", model);
         }
         let mut upstream_request = url.as_str().into_client_request().map_err(|_| ws_error())?;
-        for (key, value) in &route.headers {
+        for (key, value) in route
+            .request_headers(route.byok.then_some(credential.as_ref()).flatten())?
+            .iter()
+        {
             upstream_request
                 .headers_mut()
                 .insert(key.clone(), value.clone());
         }
+        if let Some(correlation) = ticket.as_ref().and_then(|t| t.correlation()) {
+            upstream_request.headers_mut().insert(
+                "x-restai-request-id",
+                correlation.parse().map_err(|_| ws_error())?,
+            );
+        }
         let mut context = RequestContext::new(id, route.config.path.clone());
-        context.client_model = model.into();
+        context.client_model = public_model.clone();
         for phase in [Phase::Reading, Phase::Routing, Phase::Connecting] {
             context.state.advance(phase)?;
         }
@@ -189,21 +242,40 @@ impl PreparedGateway {
                 model: model.into(),
             },
         );
-        timeout(
-            Duration::from_secs(self.config.upstream_header_timeout_secs),
-            hooks.open(),
-        )
-        .await
-        .map_err(|_| Error::Timeout("WebSocket open hooks"))??;
-        let (upstream, _) = timeout(
-            Duration::from_secs(
-                self.config.connect_timeout_secs + self.config.upstream_header_timeout_secs,
-            ),
-            tokio_tungstenite::connect_async_with_config(upstream_request, Some(ws_config), true),
-        )
-        .await
-        .map_err(|_| Error::Timeout("WebSocket upstream handshake"))?
-        .map_err(|_| ws_error())?;
+        let delegated = ticket
+            .as_ref()
+            .and_then(RequestTicket::delegation_stop)
+            .unwrap_or_default();
+        let opening = async {
+            timeout(
+                Duration::from_secs(self.config.upstream_header_timeout_secs),
+                hooks.open(),
+            )
+            .await
+            .map_err(|_| Error::Timeout("WebSocket open hooks"))??;
+            let connected = timeout(
+                Duration::from_secs(
+                    self.config.connect_timeout_secs + self.config.upstream_header_timeout_secs,
+                ),
+                tokio_tungstenite::connect_async_with_config(
+                    upstream_request,
+                    Some(ws_config),
+                    true,
+                ),
+            )
+            .await
+            .map_err(|_| Error::Timeout("WebSocket upstream handshake"))?
+            .map_err(|_| ws_error())?;
+            Ok::<_, Error>(connected)
+        };
+        let (upstream, upstream_response) = tokio::select! {
+            biased;
+            _=delegated.cancelled()=>return Err(Error::Protocol("delegation expired or revoked".into())),
+            result=opening=>result?,
+        };
+        if let Some(ticket) = ticket.as_mut() {
+            ticket.upstream_headers(upstream_response.headers());
+        }
         let upgrade = hyper::upgrade::on(&mut req);
         let owner = req
             .extensions()
@@ -224,7 +296,9 @@ impl PreparedGateway {
             .enter(crate::integrations::tasks::Kind::Request);
         if let Some(o) = &mut observation {
             o.report.status = 101;
-            o.report.client_model = Some(model.into());
+            o.report.client_model = Some(public_model.as_str().into());
+            o.report.metering_model = route.metering_model.clone();
+            o.report.byok = route.byok;
             o.report.upstream_model = Some(model.into());
             if let Some(t) = &ticket {
                 let (tenant, key) = t.identity();
@@ -237,11 +311,18 @@ impl PreparedGateway {
         response
             .headers_mut()
             .insert("x-request-id", id.to_string().parse().expect("numeric ID"));
+        if let Some(d) = deployment.as_mut() {
+            d.dispatched();
+        }
+        let delegated = ticket
+            .as_ref()
+            .and_then(RequestTicket::delegation_stop)
+            .unwrap_or_default();
         tokio::spawn(async move {
             let (_permit, _scopes, _budget, _activity, _owner, _connection) =
                 (permit, scopes, budget, activity, owner, connection);
             let mut meter = meter;
-            let result = async {
+            let operation = async {
                 let upgraded = timeout(
                     Duration::from_secs(self.config.header_timeout_secs),
                     upgrade,
@@ -263,10 +344,11 @@ impl PreparedGateway {
                     &stop,
                     &mut bridge,
                     &mut hooks,
+                    &public_model,
                 )
                 .await
-            }
-            .await;
+            };
+            let result = tokio::select! {biased;_=delegated.cancelled()=>{meter.poison();Err(Error::Protocol("delegation expired or revoked".into()))},result=operation=>result};
             let complete = meter.complete();
             if let (Some(ticket), Some(policy)) = (&mut ticket, &meter.policy)
                 && ticket.requires_metering()
@@ -305,7 +387,19 @@ impl PreparedGateway {
                     observer.on_finish(&hooks.ctx)
                 }));
             }
-            // Dropping the ticket queues the durable final/unknown record. No content or credentials in logs.
+            if let Some(d) = deployment.as_mut() {
+                d.finish(if result.is_ok() && complete {
+                    Phase::Completed
+                } else {
+                    Phase::Failed
+                });
+            }
+            if let Some(t) = ticket.as_mut()
+                && let Err(error) = t.finish().await
+            {
+                tracing::warn!(request_id=id,status=?error.status(),"WebSocket durable completion failed");
+            }
+            drop(deployment);
             drop(ticket);
             tracing::info!(
                 request_id = id,
@@ -322,10 +416,11 @@ impl PreparedGateway {
         mut down: WebSocketStream<D>,
         mut up: WebSocketStream<U>,
         meter: &mut Meter,
-        ticket: &mut Option<crate::access::Ticket>,
+        ticket: &mut Option<RequestTicket>,
         stop: &tokio_util::sync::CancellationToken,
         bridge: &mut RealtimeBridge,
         hooks: &mut Hooks,
+        public_model: &str,
     ) -> Result<bool>
     where
         D: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -379,12 +474,13 @@ impl PreparedGateway {
                 }
                 let text = match &message { Message::Text(t) => t.as_bytes(), Message::Binary(b) if !client => b.as_ref(),
                     _ => return Err(Error::Invalid("vendor WebSocket events must contain JSON, audio is base64 inside events".into())) };
-                let value: Value = match crate::json::from_slice(text) {
+                let mut value: Value = match crate::json::from_slice(text) {
                     Ok(value) => value,
                     Err(error) => { if !client { meter.poison(); } return Err(error); }
                 };
                 let mut exchange=Duplex::default();
                 if client {
+                    alias_model(&mut value,public_model,meter.model_name())?;
                     let filtered=tokio::select! {
                         biased;
                         _=stop.cancelled()=>return Ok(false),
@@ -530,4 +626,26 @@ pub(super) fn handshake<B>(
         );
     }
     Ok(response)
+}
+
+fn alias_model(value: &mut Value, public: &str, upstream: &str) -> Result<()> {
+    for pointer in ["/model", "/session/model", "/setup/model"] {
+        if let Some(field) = value.pointer_mut(pointer) {
+            let name = field
+                .as_str()
+                .ok_or_else(|| Error::Invalid("WebSocket model must be a string".into()))?;
+            let trimmed = name.strip_prefix("models/").unwrap_or(name);
+            if trimmed != public && trimmed != upstream {
+                return Err(Error::Invalid(
+                    "WebSocket cannot switch the authorized model".into(),
+                ));
+            }
+            *field = Value::String(if pointer == "/setup/model" {
+                format!("models/{upstream}")
+            } else {
+                upstream.into()
+            });
+        }
+    }
+    Ok(())
 }

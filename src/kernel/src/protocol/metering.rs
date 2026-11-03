@@ -65,7 +65,9 @@ fn text(v: Ref<'_>) -> Result<()> {
     }
     for part in v
         .as_array()
-        .ok_or_else(|| invalid("metered requests require content to be a string or an array of parts"))?
+        .ok_or_else(|| {
+            invalid("metered requests require content to be a string or an array of parts")
+        })?
         .iter()
     {
         fields(part, &["type", "text"])?;
@@ -253,7 +255,9 @@ pub fn inspect_metered(
                 .or(v.at("max_completion_tokens").as_u64());
             model_matches = v.at("model").as_str() == Some(effective_model);
             if v.get("n").is_some() && v.at("n").as_u64() != Some(1) {
-                return Err(invalid("metered chat completions requests require \"n\" to be 1"));
+                return Err(invalid(
+                    "metered chat completions requests require \"n\" to be 1",
+                ));
             }
             if let Some(opts) = v.get("stream_options") {
                 fields(opts, &["include_usage"])?;
@@ -320,7 +324,9 @@ pub fn inspect_metered(
                     }
                     for call in calls
                         .as_array()
-                        .ok_or_else(|| invalid("metered chat completions \"tool_calls\" must be an array"))?
+                        .ok_or_else(|| {
+                            invalid("metered chat completions \"tool_calls\" must be an array")
+                        })?
                         .iter()
                     {
                         fields(call, &["id", "type", "function"])?;
@@ -484,14 +490,18 @@ pub fn inspect_metered(
             super::reasoning::decode(g, "gemini", &["thinkingConfig"])?;
             cap = g.at("maxOutputTokens").as_u64();
             if g.get("candidateCount").is_some() && g.at("candidateCount").as_u64() != Some(1) {
-                return Err(invalid("metered Gemini requests require \"candidateCount\" to be 1"));
+                return Err(invalid(
+                    "metered Gemini requests require \"candidateCount\" to be 1",
+                ));
             }
             if let Some(s) = v.get("systemInstruction") {
                 fields(s, &["parts", "role"])?;
                 for p in s
                     .at("parts")
                     .as_array()
-                    .ok_or_else(|| invalid("metered Gemini \"systemInstruction.parts\" must be an array"))?
+                    .ok_or_else(|| {
+                        invalid("metered Gemini \"systemInstruction.parts\" must be an array")
+                    })?
                     .iter()
                 {
                     fields(p, &["text"])?;
@@ -516,7 +526,9 @@ pub fn inspect_metered(
                     for f in group
                         .at("functionDeclarations")
                         .as_array()
-                        .ok_or_else(|| invalid("metered Gemini \"functionDeclarations\" must be an array"))?
+                        .ok_or_else(|| {
+                            invalid("metered Gemini \"functionDeclarations\" must be an array")
+                        })?
                         .iter()
                     {
                         fields(f, &["name", "description", "parameters"])?;
@@ -552,4 +564,174 @@ pub fn inspect_metered(
         model_matches,
         output_cap: cap,
     })
+}
+
+/// Explicit v3-only eligibility proof. Reuse the text/tool safety rules after replacing
+/// verified inline media with inert placeholders in a private validation copy.
+/// This does not transform the real request or estimate tokens from media bytes.
+pub fn inspect_modalities(
+    protocol: &str,
+    v: Ref<'_>,
+    stream: bool,
+    model: &str,
+) -> Result<MeteredRequest> {
+    use serde_json::{Value, json};
+    let mut copy = serde_json::to_value(v)?;
+    let bad = || invalid("unsupported v3 modality request");
+    let inline = |v: &Value| {
+        v.as_str().is_some_and(|s| {
+            !s.is_empty()
+                && s.len().is_multiple_of(4)
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+        })
+    };
+    match protocol {
+        "openai" => {
+            if let Some(modes) = copy.get("modalities") {
+                let modes = modes.as_array().ok_or_else(bad)?;
+                if modes.is_empty()
+                    || modes.len() > 2
+                    || modes
+                        .iter()
+                        .any(|m| !matches!(m.as_str(), Some("text" | "audio")))
+                {
+                    return Err(bad());
+                }
+            }
+            if let Some(audio) = copy.get("audio") {
+                fields(Ref::Compat(audio), &["voice", "format"])?;
+                if audio["voice"].as_str().is_none_or(|s| {
+                    s.is_empty()
+                        || s.len() > 64
+                        || !s
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                }) || !matches!(
+                    audio["format"].as_str(),
+                    Some("wav" | "mp3" | "flac" | "opus" | "pcm16" | "aac")
+                ) {
+                    return Err(bad());
+                }
+            }
+            let object = copy.as_object_mut().ok_or_else(bad)?;
+            object.remove("modalities");
+            object.remove("audio");
+            for message in object
+                .get_mut("messages")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(bad)?
+            {
+                if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
+                    for part in parts {
+                        match part["type"].as_str() {
+                            Some("input_audio") => {
+                                fields(Ref::Compat(part), &["type", "input_audio"])?;
+                                fields(Ref::Compat(&part["input_audio"]), &["data", "format"])?;
+                                if !inline(&part["input_audio"]["data"])
+                                    || !matches!(
+                                        part["input_audio"]["format"].as_str(),
+                                        Some("wav" | "mp3")
+                                    )
+                                {
+                                    return Err(bad());
+                                }
+                                *part = json!({"type":"text","text":"[inline audio]"});
+                            }
+                            Some("image_url") => {
+                                return Err(invalid(
+                                    "OpenAI Chat does not provide disjoint image token evidence; use Gemini or the image API",
+                                ));
+                            }
+                            _ => {} // The original text/tool inspector validates everything else.
+                        }
+                    }
+                }
+            }
+        }
+        "gemini" => {
+            let contents = copy
+                .get_mut("contents")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(bad)?;
+            for content in contents {
+                let parts = content
+                    .get_mut("parts")
+                    .and_then(Value::as_array_mut)
+                    .ok_or_else(bad)?;
+                for part in parts {
+                    if part.get("inlineData").is_some() {
+                        fields(Ref::Compat(part), &["inlineData"])?;
+                        let data = &part["inlineData"];
+                        fields(Ref::Compat(data), &["mimeType", "data"])?;
+                        if !inline(&data["data"])
+                            || !matches!(
+                                data["mimeType"].as_str(),
+                                Some(
+                                    "image/png"
+                                        | "image/jpeg"
+                                        | "image/webp"
+                                        | "audio/wav"
+                                        | "audio/mpeg"
+                                        | "audio/pcm"
+                                        | "audio/flac"
+                                        | "video/mp4"
+                                        | "video/webm"
+                                )
+                            )
+                        {
+                            return Err(bad());
+                        }
+                        *part = json!({"text":"[inline media]"});
+                    }
+                }
+            }
+            if let Some(config) = copy
+                .get_mut("generationConfig")
+                .and_then(Value::as_object_mut)
+            {
+                if let Some(modes) = config.remove("responseModalities") {
+                    let modes = modes.as_array().ok_or_else(bad)?;
+                    if modes.is_empty()
+                        || modes.len() > 3
+                        || modes
+                            .iter()
+                            .any(|m| !matches!(m.as_str(), Some("TEXT" | "AUDIO" | "IMAGE")))
+                    {
+                        return Err(bad());
+                    }
+                }
+                if let Some(speech) = config.remove("speechConfig") {
+                    fields(Ref::Compat(&speech), &["voiceConfig"])?;
+                    fields(
+                        Ref::Compat(&speech["voiceConfig"]),
+                        &["prebuiltVoiceConfig"],
+                    )?;
+                    fields(
+                        Ref::Compat(&speech["voiceConfig"]["prebuiltVoiceConfig"]),
+                        &["voiceName"],
+                    )?;
+                    name(
+                        Ref::Compat(&speech["voiceConfig"]["prebuiltVoiceConfig"]),
+                        "voiceName",
+                    )?;
+                }
+                if let Some(image) = config.remove("imageConfig") {
+                    fields(Ref::Compat(&image), &["aspectRatio", "imageSize"])?;
+                    for (k, v) in image.as_object().ok_or_else(bad)? {
+                        let s = v.as_str().ok_or_else(bad)?;
+                        if s.is_empty()
+                            || s.len() > 16
+                            || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':')
+                            || (k == "imageSize" && !["512", "1K", "2K", "4K"].contains(&s))
+                        {
+                            return Err(bad());
+                        }
+                    }
+                }
+            }
+        }
+        _ => return Err(bad()),
+    }
+    inspect_metered(protocol, Ref::Compat(&copy), stream, model)
 }

@@ -7,26 +7,105 @@ pub(super) enum RequestTicket {
     Portal(Box<crate::portal::Ticket>),
 }
 impl RequestTicket {
-    pub(super) fn admit_speech(
+    pub(super) fn delegation_stop(&self) -> Option<tokio_util::sync::CancellationToken> {
+        match self {
+            Self::Portal(t) => t.delegation_stop(),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn admit_speech(
         &mut self,
         model: &str,
+        metering: Option<&str>,
+        protocol: &str,
+        byok: bool,
         policy: Option<(usize, &crate::access::SpeechModelConfig)>,
         task_id: &str,
         coverage_floor: u64,
     ) -> Result<()> {
+        self.authorize_channel(metering.unwrap_or(model), byok)?;
         match self {
             Self::Local(t) => t.admit_speech(model, policy, task_id, coverage_floor),
-            Self::Portal(_) => Err(Error::Unsupported(
-                "Portal speech-unit billing is not supported".into(),
-            )),
+            Self::Portal(t) => {
+                let name = metering.unwrap_or(model);
+                t.admit_transport_runtime(protocol, name, true)?;
+                if byok {
+                    Ok(())
+                } else {
+                    t.admit_operation(name, protocol).await
+                }
+            }
+        }
+    }
+    pub(super) fn speech_coverage(&mut self, units: u64) -> Result<()> {
+        match self {
+            Self::Local(t) => t.speech_coverage(units),
+            Self::Portal(_) => Ok(()),
+        }
+    }
+    pub(super) fn speech_unit_bound(&self, name: &str) -> Option<u64> {
+        match self {
+            Self::Portal(t) => t.speech_unit_bound(name),
+            _ => None,
+        }
+    }
+    pub(super) fn admit_speech_connection(
+        &mut self,
+        model: &str,
+        metering: Option<&str>,
+        byok: bool,
+    ) -> Result<()> {
+        self.authorize_channel(metering.unwrap_or(model), byok)?;
+        match self {
+            Self::Local(t) => t.admit_speech_connection(model),
+            Self::Portal(_) => Ok(()),
+        }
+    }
+    pub(super) async fn admit_websocket_route(
+        &mut self,
+        model: &str,
+        metering: Option<&str>,
+        protocol: crate::protocol::realtime::Protocol,
+        local: Option<&crate::websocket::ModelPolicy>,
+        byok: bool,
+    ) -> Result<Option<crate::websocket::ModelPolicy>> {
+        let name = metering.unwrap_or(model);
+        self.authorize_channel(name, byok)?;
+        match self {
+            Self::Local(t) => {
+                t.admit_websocket(model, local)?;
+                Ok(local.cloned())
+            }
+            Self::Portal(t) => {
+                t.admit_transport_runtime(protocol.name(), name, true)?;
+                if byok {
+                    Ok(None)
+                } else {
+                    let mut policy = t.admit_websocket(name, protocol).await?;
+                    policy.model = model.into();
+                    Ok(Some(policy))
+                }
+            }
+        }
+    }
+    pub(super) fn websocket_usage(
+        &mut self,
+        policy: &crate::websocket::ModelPolicy,
+        usage: &crate::kernel::billing::realtime::Usage,
+        completed: usize,
+        complete: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Local(t) => t.websocket_usage(policy, usage, completed, complete),
+            Self::Portal(t) => t.websocket_usage(usage, completed, complete),
         }
     }
     pub(super) fn speech_usage(&mut self, usage: &crate::billing::speech::Usage) -> Result<()> {
         match self {
             Self::Local(t) => t.speech_usage(usage),
-            Self::Portal(_) => Err(Error::Unsupported(
-                "Portal speech-unit billing is not supported".into(),
-            )),
+            Self::Portal(t) => t.speech_usage(usage),
         }
     }
     pub(super) fn durable(&self) -> bool {
@@ -96,7 +175,7 @@ impl RequestTicket {
     pub(super) fn requires_metering(&self) -> bool {
         match self {
             Self::Local(t) => t.requires_metering(),
-            Self::Portal(_) => true,
+            Self::Portal(t) => !t.byok_session(),
         }
     }
     pub(super) fn usage(&self) -> &crate::billing::BillingRecord {
@@ -160,6 +239,7 @@ impl RequestTicket {
             Self::Portal(_) => Ok(()),
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn admit_with_adapter(
         &mut self,
         chain: &crate::buffer::BufferChain,
@@ -172,6 +252,20 @@ impl RequestTicket {
     ) -> Result<()> {
         self.authorize_channel(metering.unwrap_or(model), byok)?;
         if let Self::Portal(t) = self {
+            if adapter.operation().is_some() {
+                let name = metering.unwrap_or(model);
+                t.admit_transport_runtime(adapter.name(), name, stream)?;
+                if stream && !byok {
+                    return Err(Error::Unsupported(
+                        "funded operation SSE needs explicit final unit evidence".into(),
+                    ));
+                }
+                return if byok {
+                    Ok(())
+                } else {
+                    t.admit_operation(name, adapter.name()).await
+                };
+            }
             t.admit_runtime(chain, model, metering, adapter, stream)?;
         }
         match self {
@@ -179,7 +273,10 @@ impl RequestTicket {
                 .admit_with_adapter(chain, model, metering, adapter, stream)
                 .map_err(crate::access::Rejection::error),
             Self::Portal(_) if byok => Ok(()),
-            Self::Portal(t) => t.admit(chain, model, metering, adapter, client, stream).await,
+            Self::Portal(t) => {
+                t.admit(chain, model, metering, adapter, client, stream)
+                    .await
+            }
         }
     }
     pub(super) async fn admit_tool_attempt(
@@ -200,7 +297,10 @@ impl RequestTicket {
                 .admit_tool_attempt(chain, model, metering, adapter)
                 .map_err(crate::access::Rejection::error),
             Self::Portal(_) if byok => Ok(()),
-            Self::Portal(t) => t.admit(chain, model, metering, adapter, client, false).await,
+            Self::Portal(t) => {
+                t.admit(chain, model, metering, adapter, client, false)
+                    .await
+            }
         }
     }
 }

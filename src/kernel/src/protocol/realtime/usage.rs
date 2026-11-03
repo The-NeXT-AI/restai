@@ -179,3 +179,75 @@ pub fn gemini_usage(v: &Value) -> Result<Usage> {
     usage.validate()?;
     Ok(usage)
 }
+
+/// GenerateContent and Live use different output-detail names, but the same disjoint totals.
+pub fn gemini_http_usage(v: &Value) -> Result<Usage> {
+    let mut adapted = v.clone();
+    adapted["responseTokenCount"] = v.get("candidatesTokenCount").cloned().ok_or_else(invalid)?;
+    adapted["responseTokensDetails"] = v
+        .get("candidatesTokensDetails")
+        .cloned()
+        .unwrap_or(Value::Null);
+    gemini_usage(&adapted)
+}
+/// Detailed OpenAI-compatible chat usage. Unexplained residuals are not labelled text.
+pub fn openai_chat_usage(v: &Value) -> Result<Usage> {
+    // The v3 chat inspector admits text/audio only. Image/video inputs require
+    // a provider API with authoritative per-modality details (e.g. GenerateContent).
+    let input = required(v, "prompt_tokens")?;
+    let output = required(v, "completion_tokens")?;
+    let mut i = v
+        .get("prompt_tokens_details")
+        .cloned()
+        .ok_or_else(invalid)?;
+    let mut o = v
+        .get("completion_tokens_details")
+        .cloned()
+        .ok_or_else(invalid)?;
+    if optional(&i, "image_tokens")? != 0 || optional(&o, "image_tokens")? != 0 {
+        return Err(invalid());
+    }
+    let ia = optional(&i, "audio_tokens")?;
+    let oa = optional(&o, "audio_tokens")?;
+    let it = input.checked_sub(ia).ok_or_else(invalid)?;
+    let ot = output.checked_sub(oa).ok_or_else(invalid)?;
+    for (details, text) in [(&mut i, it), (&mut o, ot)] {
+        if details
+            .get("text_tokens")
+            .is_some_and(|v| v.as_u64() != Some(text))
+        {
+            return Err(invalid());
+        }
+        details["text_tokens"] = Value::from(text);
+    }
+    let reasoning = optional(&o, "reasoning_tokens")?;
+    if reasoning > ot {
+        return Err(invalid());
+    }
+    o.as_object_mut()
+        .ok_or_else(invalid)?
+        .remove("reasoning_tokens");
+    let cached = optional(&i, "cached_tokens")?;
+    if cached > 0 && ia == 0 && i.get("cached_tokens_details").is_none() {
+        i["cached_tokens_details"] = serde_json::json!({"text_tokens":cached});
+    }
+    openai_realtime_usage(
+        &serde_json::json!({"input_tokens":input,"output_tokens":output,"total_tokens":v["total_tokens"],"input_token_details":i,"output_token_details":o}),
+    )
+}
+/// The image API reports text/image input tokens; its output token total is image generation.
+pub fn openai_image_usage(v: &Value) -> Result<Usage> {
+    let i = v.get("input_tokens_details").cloned().ok_or_else(invalid)?;
+    let output = required(v, "output_tokens")?;
+    let o = v
+        .get("output_tokens_details")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({"image_tokens":output}));
+    let usage = openai_realtime_usage(
+        &serde_json::json!({"input_tokens":v["input_tokens"],"output_tokens":output,"total_tokens":v["total_tokens"],"input_token_details":i,"output_token_details":o}),
+    )?;
+    if usage.input.audio != 0 || usage.output.audio != 0 {
+        return Err(invalid());
+    }
+    Ok(usage)
+}

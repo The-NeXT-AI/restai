@@ -60,39 +60,85 @@ impl PreparedGateway {
         B: HttpBody<Data = Bytes> + Send + 'static,
         B::Error: Send,
     {
-        let route = &self.routes[index];
+        let entry = &self.routes[index];
         let c = &self.config;
+        if entry.config.portal_models
+            && crate::config::catalog_protocols::is_pending(&entry.config.upstream_url)
+        {
+            return Err(Error::Policy {
+                status: StatusCode::NOT_FOUND,
+                reason: "route_not_found",
+                retry_after: None,
+            });
+        }
         if req.method() != http::Method::GET {
             return Ok(Response::builder()
                 .status(StatusCode::METHOD_NOT_ALLOWED)
                 .header(header::ALLOW, "GET")
                 .body(full(Bytes::new()))
-                .expect("static response"));
+                .expect("method"));
         }
+        let ticket_model = self.transport_model(&req, index)?;
+        let browser = if let Some(portal) = &self.portal {
+            portal
+                .exchange_browser_ticket(&mut req, &entry.config.path, &ticket_model)
+                .await?
+        } else {
+            false
+        };
         let mut response = websocket::handshake(&req, c, false)?;
-        if req.uri().query().is_some() || req.headers().contains_key("idempotency-key") {
+        if browser {
+            response.headers_mut().insert(
+                "sec-websocket-protocol",
+                http::HeaderValue::from_static("restai"),
+            );
+        }
+        if (!self.routing.has_path(index) && req.uri().query().is_some())
+            || req.headers().contains_key("idempotency-key")
+        {
             return Err(Error::Invalid(
-                "speech WS does not accept query parameters or idempotency keys".into(),
+                "speech WS only permits the Portal model selector and no idempotency key".into(),
             ));
         }
+        let public_model = self.transport_model(&req, index)?;
+        let mut ticket = self
+            .authenticate_transport(
+                req.headers(),
+                req.extensions()
+                    .get::<crate::access::TransportPeer>()
+                    .copied(),
+                index,
+            )
+            .await?;
+        let credential = self.transport_credential(&req, index, &public_model)?;
+        let identity = self.routing.request_identity(
+            ticket.as_ref().map(|t| t.identity()),
+            req.extensions().get::<crate::RoutingIdentity>(),
+            credential.as_ref().map(|c| c.key()),
+        );
+        let manual = self.transport_manual(&req)?;
+        let (selected, mut deployment, origin_scope) = self
+            .select_transport(
+                index,
+                &public_model,
+                ticket.as_ref(),
+                credential.as_ref(),
+                identity,
+                manual.as_deref(),
+            )
+            .await?;
+        let index = selected;
+        let route = &self.routes[index];
         let model = route
             .effective_model
             .as_deref()
-            .expect("fixed speech model");
-        let mut ticket = if let Some(access) = &self.access {
-            access
-                .admit_peer(req.extensions().get::<crate::access::TransportPeer>())
-                .map_err(crate::access::Rejection::error)?;
-            let key = access
-                .authenticate_index(req.headers(), route.access_route_id)
-                .map_err(crate::access::Rejection::error)?;
-            let mut ticket = access.begin(key).map_err(crate::access::Rejection::error)?;
-            ticket.admit_speech_connection(model)?;
-            ticket.end_reading();
-            Some(ticket)
-        } else {
-            None
-        };
+            .ok_or_else(|| Error::Invalid("speech model is unavailable".into()))?;
+        if let Some(t) = ticket.as_mut() {
+            t.bind_runtime_channel(route.portal_channel.clone());
+            t.bind_supplier(route.urls[0].as_str(), model);
+            t.admit_speech_connection(model, route.metering_model.as_deref(), route.byok)?;
+            t.end_reading()?;
+        }
         if let Some(key) = &self.gateway_key {
             let supplied = websocket::single(req.headers(), "authorization")?
                 .and_then(|v| v.strip_prefix("Bearer "));
@@ -108,7 +154,10 @@ impl PreparedGateway {
             .map_err(|_| Error::Busy)?;
         let scopes = (
             route.admission.acquire(self.route_limit)?,
-            route.upstream_admission.acquire(self.upstream_limit)?,
+            match origin_scope {
+                Some(scope) => scope,
+                None => route.upstream_admission.acquire(self.upstream_limit)?,
+            },
         );
         let mut budget = self.resources.bodies.lease();
         budget.resize(
@@ -126,7 +175,10 @@ impl PreparedGateway {
             .as_str()
             .into_client_request()
             .map_err(|_| failure())?;
-        for (key, value) in &route.headers {
+        for (key, value) in route
+            .request_headers(route.byok.then_some(credential.as_ref()).flatten())?
+            .iter()
+        {
             upstream_request
                 .headers_mut()
                 .insert(key.clone(), value.clone());
@@ -140,8 +192,13 @@ impl PreparedGateway {
             Duration::from_secs(c.connect_timeout_secs + c.upstream_header_timeout_secs),
             tokio_tungstenite::connect_async_with_config(upstream_request, Some(ws_config), true),
         );
+        let delegated = ticket
+            .as_ref()
+            .and_then(RequestTicket::delegation_stop)
+            .unwrap_or_default();
         let (upstream, _) = tokio::select! {
             biased;
+            _ = delegated.cancelled() => return Err(Error::Protocol("delegation expired or revoked".into())),
             _ = self.resources.tasks.stop.cancelled() => return Err(Error::Busy),
             _ = stop.cancelled() => return Err(Error::Busy),
             result = dialing => result.map_err(|_| Error::Timeout("speech WS upstream handshake"))?
@@ -161,7 +218,7 @@ impl PreparedGateway {
             .tasks
             .enter(crate::integrations::tasks::Kind::Request);
         let mut context = RequestContext::new(id, route.config.path.clone());
-        context.client_model = model.into();
+        context.client_model = public_model.clone();
         for phase in [
             Phase::Reading,
             Phase::Routing,
@@ -173,7 +230,9 @@ impl PreparedGateway {
         }
         if let Some(o) = &mut observation {
             o.report.status = 101;
-            o.report.client_model = Some(model.into());
+            o.report.client_model = Some(public_model.as_str().into());
+            o.report.metering_model = route.metering_model.clone();
+            o.report.byok = route.byok;
             o.report.upstream_model = Some(model.into());
             if let Some(t) = &ticket {
                 let (tenant, key) = t.identity();
@@ -184,6 +243,13 @@ impl PreparedGateway {
         response
             .headers_mut()
             .insert("x-request-id", id.to_string().parse().expect("numeric ID"));
+        if let Some(d) = deployment.as_mut() {
+            d.dispatched();
+        }
+        let delegated = ticket
+            .as_ref()
+            .and_then(RequestTicket::delegation_stop)
+            .unwrap_or_default();
         tokio::spawn(async move {
             let (_permit, _scopes, _budget, _activity, _owner, _connection) =
                 (permit, scopes, budget, activity, owner, connection);
@@ -208,6 +274,7 @@ impl PreparedGateway {
                 biased;
                 _ = self.resources.tasks.stop.cancelled() => Err(Error::Busy),
                 _ = stop.cancelled() => Err(Error::Busy),
+                _ = delegated.cancelled() => Err(Error::Protocol("delegation expired or revoked".into())),
                 result = timeout(Duration::from_secs(self.config.max_stream_secs), result) =>
                     result.map_err(|_| Error::Timeout("speech WS lifetime")).and_then(|r| r),
             };
@@ -228,7 +295,16 @@ impl PreparedGateway {
                     observer.on_finish(&context)
                 }));
             }
-            drop(ticket); // Known final evidence settles; a dispatched incomplete task remains Unknown.
+            if let Some(d) = deployment.as_mut() {
+                d.finish(phase);
+            }
+            if let Some(t) = ticket.as_mut()
+                && let Err(error) = t.finish().await
+            {
+                tracing::warn!(request_id=id,status=?error.status(),"speech WS durable completion failed");
+            }
+            drop(deployment);
+            drop(ticket); // Known final evidence settles; incomplete dispatched tasks remain UNKNOWN.
             tracing::info!(
                 request_id = id,
                 complete = result.is_ok(),
@@ -242,7 +318,7 @@ impl PreparedGateway {
         index: usize,
         mut down: WebSocketStream<D>,
         mut up: WebSocketStream<U>,
-        ticket: &mut Option<crate::access::Ticket>,
+        ticket: &mut Option<RequestTicket>,
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<()>
     where
@@ -266,7 +342,11 @@ impl PreparedGateway {
             c.speech_bridge.max_audio_seconds,
             c.speech_bridge.max_text_bytes,
             c.max_response_bytes,
-            pricing.map(|(_, p)| p.pricing.max_units),
+            pricing.map(|(_, p)| p.pricing.max_units).or_else(|| {
+                ticket
+                    .as_ref()
+                    .and_then(|t| t.speech_unit_bound(route.authorization_model(model)))
+            }),
         );
         let mut traffic = Traffic {
             messages: 0,
@@ -315,7 +395,7 @@ impl PreparedGateway {
                             let starting = session.waiting_run();
                             session.client(&mut value, model)?;
                             if starting {
-                                if let Some(t) = ticket.as_mut() { t.admit_speech(model, pricing, session.task_id().expect("task ID"), 1)?; }
+                                if let Some(t) = ticket.as_mut() { t.admit_speech(model,route.metering_model.as_deref(),route.upstream.name(),route.byok,pricing,session.task_id().expect("task ID"),1).await?; }
                                 starting_deadline = Some(Instant::now() + Duration::from_secs(c.upstream_header_timeout_secs));
                             }
                             if value["header"]["action"] == "finish-task"
@@ -330,7 +410,7 @@ impl PreparedGateway {
                         } else {
                             let event = session.server(&value)?;
                             if event == Event::Started { starting_deadline = None; }
-                            if pricing.is_some() && event == Event::Finished && !session.billing_usage().complete {
+                            if (pricing.is_some() || ticket.as_ref().is_some_and(|t|t.metered())) && event == Event::Finished && !session.billing_usage().complete {
                                 return Err(Error::Protocol("speech task lacks final supplier usage".into()));
                             }
                             if let Some(t) = ticket.as_mut() { t.speech_usage(session.billing_usage())?; }

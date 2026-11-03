@@ -32,6 +32,9 @@ fn reject<T>(reason: &str) -> Result<T> {
     Err(Error::Unsupported(reason.into()))
 }
 impl Meter {
+    pub(super) fn model_name(&self) -> &str {
+        &self.model
+    }
     pub(super) fn new(
         protocol: Protocol,
         model: &str,
@@ -530,17 +533,25 @@ impl Meter {
                 if let Some(usage) = v.get("usageMetadata") {
                     let snapshot = realtime::gemini_usage(usage)?;
                     if let Some(old) = &self.google_snapshot {
+                        if self.google_ended && self.completed > 0 && snapshot != *old {
+                            self.poison();
+                            return Err(Error::Protocol(
+                                "conflicting Gemini terminal usage".into(),
+                            ));
+                        }
                         for (a, b) in old
                             .input
                             .entries()
                             .into_iter()
                             .chain(old.output.entries())
+                            .chain(old.cached.entries())
                             .zip(
                                 snapshot
                                     .input
                                     .entries()
                                     .into_iter()
-                                    .chain(snapshot.output.entries()),
+                                    .chain(snapshot.output.entries())
+                                    .chain(snapshot.cached.entries()),
                             )
                         {
                             if b.1 < a.1 {
@@ -583,7 +594,7 @@ impl Meter {
                 self.uncertain = true;
                 return Err(Error::Limit("WebSocket session token exposure"));
             }
-            p.pricing.cost(&self.usage)?;
+            p.metered_cost(&self.usage)?;
         }
         Ok(())
     }

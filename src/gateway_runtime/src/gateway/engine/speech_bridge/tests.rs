@@ -123,6 +123,62 @@ fn request() -> Request<Full<Bytes>> {
 async fn body(r: Response<crate::GatewayBody>) -> Bytes {
     r.into_body().collect().await.unwrap().to_bytes()
 }
+#[test]
+fn speech_public_errors_are_allowlisted_not_raw_protocol_messages() {
+    for (reason, expected) in [
+        ("speech upstream task failed", "speech_upstream_task_failed"),
+        (
+            "speech task lacks final supplier usage",
+            "speech_missing_final_usage",
+        ),
+        ("speech usage regressed", "speech_upstream_usage_invalid"),
+        ("ASR sentence text", "speech_upstream_event_invalid"),
+    ] {
+        let error = Error::Protocol(reason.into());
+        assert_eq!(public_error(&error), Some(expected));
+    }
+    for reason in [
+        "Bearer private-provider-secret",
+        "speech upstream task failed: private-provider-secret",
+        "https://vendor.example/?api_key=private-provider-secret",
+        "private recognized transcript",
+    ] {
+        let error = Error::Protocol(reason.into());
+        assert_eq!(public_error(&error), None);
+    }
+}
+#[tokio::test]
+async fn task_failure_has_a_fixed_public_reason_without_vendor_message() {
+    let (url, vendor) = mock(|mut ws| async move {
+        let run = json(&mut ws).await;
+        let id = run["header"]["task_id"].as_str().unwrap();
+        let mut failed = event(id, "task-failed");
+        failed["header"]["error_message"] = json!("Bearer PRIVATE upstream text");
+        failed["header"]["error_code"] = json!("PRIVATE");
+        send(&mut ws, failed).await;
+        let _ = ws.next().await;
+    })
+    .await;
+    let g = build(config(&url, false)).await;
+    let response = g.handle(request()).await;
+    assert_eq!(response.status(), 502);
+    assert!(response.headers().contains_key("x-request-id"));
+    let bytes = body(response).await;
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["error"]["message"], "speech_upstream_task_failed");
+    assert!(!String::from_utf8_lossy(&bytes).contains("PRIVATE"));
+    vendor.await.unwrap();
+}
+#[tokio::test]
+async fn unrecognized_protocol_errors_keep_the_generic_public_message() {
+    let error = Error::Protocol("speech provider detail with PRIVATE content".into());
+    let response = error_response(&error, None);
+    assert_eq!(response.status(), 502);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["error"]["message"], "upstream or gateway failure");
+    assert!(!String::from_utf8_lossy(&bytes).contains("PRIVATE"));
+}
 #[tokio::test]
 async fn tts_ws_audio_returns_http_wav_and_keeps_output_lease() {
     let (url, vendor) = mock(|mut ws| async move {
@@ -152,6 +208,123 @@ async fn tts_ws_audio_returns_http_wav_and_keeps_output_lease() {
     assert_eq!(&bytes[..4], b"RIFF");
     assert_eq!(&bytes[44..], &[1, 2, 3, 4]);
     assert_eq!(g.control().status().tasks.requests, 0);
+    vendor.await.unwrap();
+}
+#[tokio::test]
+async fn tts_unmapped_optional_controls_are_dropped_before_ws_dispatch() {
+    for threshold in [usize::MAX, 1] {
+        let (url, vendor) = mock(|mut ws| async move {
+            let run = json(&mut ws).await;
+            assert_eq!(run["payload"]["model"], "fixed-vendor-model");
+            assert_eq!(
+                run["payload"]["parameters"],
+                json!({
+                    "format":"pcm","sample_rate":24000,"voice":"longanyang",
+                    "text_type":"PlainText","enable_ssml":false
+                })
+            );
+            let id = run["header"]["task_id"].as_str().unwrap().to_owned();
+            send(&mut ws, event(&id, "task-started")).await;
+            tts_input(&mut ws, &id).await;
+            ws.send(Message::Binary(Bytes::from_static(&[1, 2])))
+                .await
+                .unwrap();
+            send(&mut ws, event(&id, "task-finished")).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        let mut c = config(&url, false);
+        c.json_offload_threshold_bytes = threshold;
+        let g = build(c).await;
+        let r = request().map(|_| {
+            Full::new(Bytes::from_static(
+                br#"{
+                    "model":"alias","input":"hello","voice":"longanyang","response_format":"wav",
+                    "instructions":"Speak cheerfully","speed":1.5,
+                    "metadata":{"nested":[true,null]},"parameters":{"format":"mp3"}
+                }"#,
+            ))
+        });
+        let out = g.handle(r).await;
+        assert_eq!(out.status(), 200);
+        assert_eq!(out.headers()["content-type"], "audio/wav");
+        assert_eq!(&body(out).await[44..], &[1, 2]);
+        vendor.await.unwrap();
+    }
+}
+#[cfg(feature = "protocol-gemini")]
+fn gemini_request() -> Request<Full<Bytes>> {
+    Request::post("/speech")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer client-secret")
+        .header("cookie", "client-cookie")
+        .body(Full::new(Bytes::from_static(
+            br#"{
+            "model":"public/alias",
+            "contents":[{"role":"user","parts":[{"text":"hello"}]}],
+            "generationConfig":{"responseModalities":["AUDIO"],"temperature":0.7,"speechConfig":{
+                "voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"longanyang"}}
+            }}
+        }"#,
+        )))
+        .unwrap()
+}
+#[cfg(feature = "protocol-gemini")]
+#[tokio::test]
+async fn gemini_tts_bridges_ws_audio_with_bounded_inline_and_offloaded_encoding() {
+    for threshold in [usize::MAX, 1] {
+        let (url, vendor) = mock(|mut ws| async move {
+            let run = json(&mut ws).await;
+            assert_eq!(run["payload"]["model"], "fixed-vendor-model");
+            assert_eq!(run["payload"]["parameters"]["voice"], "longanyang");
+            assert_eq!(run["payload"]["parameters"]["sample_rate"], 24000);
+            let id = run["header"]["task_id"].as_str().unwrap().to_owned();
+            send(&mut ws, event(&id, "task-started")).await;
+            tts_input(&mut ws, &id).await;
+            ws.send(Message::Binary(Bytes::from_static(&[1])))
+                .await
+                .unwrap();
+            ws.send(Message::Binary(Bytes::from_static(&[2, 3, 4])))
+                .await
+                .unwrap();
+            send(&mut ws, event(&id, "task-finished")).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        let mut c = config(&url, false);
+        c.routes[0].client_protocol = "gemini-speech".into();
+        c.json_offload_threshold_bytes = threshold;
+        let g = build(c).await;
+        let out = g.handle(gemini_request()).await;
+        assert_eq!(out.status(), 200);
+        assert_eq!(out.headers()["content-type"], "application/json");
+        assert_eq!(out.headers()["cache-control"], "private, no-store");
+        let bytes = body(out).await;
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            crate::protocol::operations::speech_bytes(&value, 4, false).unwrap(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(g.control().status().tasks.requests, 0);
+        vendor.await.unwrap();
+    }
+}
+#[cfg(feature = "protocol-gemini")]
+#[tokio::test]
+async fn gemini_tts_does_not_return_partial_audio_without_a_terminal_event() {
+    let (url, vendor) = mock(|mut ws| async move {
+        let id = start(&mut ws, false).await;
+        tts_input(&mut ws, &id).await;
+        ws.send(Message::Binary(Bytes::from_static(&[0, 0])))
+            .await
+            .unwrap();
+        ws.close(None).await.unwrap();
+    })
+    .await;
+    let mut c = config(&url, false);
+    c.routes[0].client_protocol = "gemini-speech".into();
+    let g = build(c).await;
+    assert_eq!(g.handle(gemini_request()).await.status(), 502);
     vendor.await.unwrap();
 }
 #[tokio::test]
@@ -185,7 +358,11 @@ async fn asr_wav_upload_uses_binary_audio_and_replaces_partial_results() {
         b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.wav\"\r\n\r\n"
             .to_vec();
     b.extend_from_slice(&wav);
-    b.extend_from_slice(b"\r\n--b--\r\n");
+    b.extend_from_slice(
+        b"\r\n--b\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhint\
+        \r\n--b\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0.7\
+        \r\n--b--\r\n",
+    );
     let r = Request::post("/speech")
         .header("content-type", "multipart/form-data; boundary=b")
         .body(Full::new(Bytes::from(b)))

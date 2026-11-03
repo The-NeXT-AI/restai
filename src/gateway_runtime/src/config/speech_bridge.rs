@@ -29,6 +29,9 @@ impl SpeechBridgeConfig {
             return Err(Error::Config("invalid speech_bridge capacity".into()));
         }
         for r in &c.routes {
+            if r.portal_models && super::catalog_protocols::is_pending(&r.upstream_url) {
+                continue;
+            }
             let upstream = registry.adapter(&r.upstream_protocol)?;
             let Some(target) = upstream
                 .operation()
@@ -64,9 +67,7 @@ impl SpeechBridgeConfig {
             if r.upstream_model.is_none()
                 || r.stream.is_some()
                 || !r.filters.is_empty()
-                || c.routing.models.iter().any(|m| m.path == r.path)
-                || r.byok
-                || c.portal.is_some()
+                || (!r.portal_models && c.routing.models.iter().any(|m| m.path == r.path))
                 || c.media_storage
                     .as_ref()
                     .is_some_and(|m| m.audio_routes.contains(&r.path))

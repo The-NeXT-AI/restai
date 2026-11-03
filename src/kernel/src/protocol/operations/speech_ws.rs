@@ -28,6 +28,7 @@ pub enum OutputFormat {
     Text,
     Pcm,
     Wav,
+    Gemini,
 }
 /// Audio is a slice of the bounded HTTP upload, not another copy of the file.
 pub struct SpeechRequest {
@@ -62,6 +63,74 @@ fn rate(s: &str) -> Result<u32> {
     Ok(rate)
 }
 impl SpeechRequest {
+    /// Normalize an explicitly supported HTTP client without changing the
+    /// upstream task, voice identity or trusted supplier billing evidence.
+    pub fn parse_client(
+        source: super::Spec,
+        backend: Backend,
+        body: Bytes,
+        content_type: &str,
+        max_audio_seconds: u64,
+        max_text_bytes: usize,
+    ) -> Result<Self> {
+        if source.format == super::Format::Openai {
+            return Self::parse(
+                backend,
+                body,
+                content_type,
+                max_audio_seconds,
+                max_text_bytes,
+            );
+        }
+        if source.name != "gemini-speech"
+            || source.format != super::Format::Gemini
+            || backend != Backend::Cosyvoice
+        {
+            return Err(Error::Unsupported("unsupported HTTP speech client".into()));
+        }
+        if !content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+        {
+            return Err(invalid("TTS bridge requires application/json"));
+        }
+        // Check nested duplicates before normalizing. A Portal dynamic entry
+        // selects its public model in the body; it never overrides the fixed
+        // upstream model passed to run_task.
+        let mut value = parse_message(&body)?;
+        if let Some(model) = value
+            .as_object_mut()
+            .expect("validated object")
+            .remove("model")
+        {
+            if model.as_str().is_none_or(|m| m.is_empty() || m.len() > 256) {
+                return Err(invalid("model must be a bounded string"));
+            }
+        }
+        let normalized = super::convert_json_request(
+            source,
+            super::Spec {
+                name: "openai-speech",
+                operation: super::Operation::Speech,
+                format: super::Format::Openai,
+            },
+            &value,
+            "bridge",
+        )?;
+        let mut input = Self::parse(
+            backend,
+            crate::json::to_vec(&normalized)?.into(),
+            "application/json",
+            max_audio_seconds,
+            max_text_bytes,
+        )?;
+        input.output = OutputFormat::Gemini;
+        Ok(input)
+    }
+
     pub fn parse(
         backend: Backend,
         body: Bytes,
@@ -93,6 +162,7 @@ impl SpeechRequest {
                     .as_object()
                     .ok_or_else(|| invalid("speech JSON must be an object"))?;
                 let mut keys = HashSet::new();
+                let mut mapped = serde_json::Map::new();
                 for (key, value) in object.iter() {
                     if !keys.insert(key) {
                         return Err(invalid("duplicate speech JSON parameter"));
@@ -108,15 +178,16 @@ impl SpeechRequest {
                     ]
                     .contains(&key)
                     {
-                        return Err(Error::Unsupported(
-                            "TTS parameter has no explicit WS mapping".into(),
-                        ));
+                        // Optional controls without an upstream mapping are
+                        // ignored, never copied into a provider command.
+                        continue;
                     }
                     if value.is_array() || value.is_object() {
                         return Err(invalid("speech parameters must be scalar"));
                     }
+                    mapped.insert(key.into(), value.to_owned());
                 }
-                Ok(v.to_owned())
+                Ok(Value::Object(mapped))
             })?;
             if v.get("model")
                 .is_some_and(|v| v.as_str().is_none_or(|v| v.is_empty() || v.len() > 256))
@@ -128,11 +199,12 @@ impl SpeechRequest {
                     "HTTP speech bridge is non-streaming".into(),
                 ));
             }
-            if v.get("speed").is_some_and(|v| v.as_f64() != Some(1.0)) {
-                return Err(Error::Unsupported(
-                    "TTS bridge currently supports speed=1 only".into(),
-                ));
+            if v.get("speed")
+                .is_some_and(|v| v.as_f64().is_none_or(|n| !n.is_finite() || n <= 0.0))
+            {
+                return Err(invalid("speech speed must be a positive number"));
             }
+            // No speed mapping: retain the provider's default speaking rate.
             r.output = match field(&v, "response_format")? {
                 "pcm" => OutputFormat::Pcm,
                 "wav" => OutputFormat::Wav,
@@ -185,7 +257,11 @@ impl SpeechRequest {
             let value = std::str::from_utf8(&body[part.data])
                 .map_err(|_| invalid("non-UTF8 transcription parameter"))?;
             match part.name {
-                "model" if !value.is_empty() && value.len() <= 256 => {} // fixed route model wins
+                "model" => {
+                    if value.is_empty() || value.len() > 256 {
+                        return Err(invalid("model must be a bounded string"));
+                    }
+                } // fixed route model wins
                 "response_format" => {
                     r.output = match value {
                         "json" => OutputFormat::Json,
@@ -197,21 +273,30 @@ impl SpeechRequest {
                         }
                     }
                 }
-                "language"
-                    if ["zh", "en", "ja", "yue", "ko", "de", "fr", "ru"].contains(&value) =>
-                {
-                    r.language = Some(value.into())
+                "language" => {
+                    if ["zh", "en", "ja", "yue", "ko", "de", "fr", "ru"].contains(&value) {
+                        r.language = Some(value.into());
+                    }
                 }
                 "sample_rate" => sample_rate = Some(rate(value)?),
-                "audio_format" if ["pcm", "wav"].contains(&value) => {
+                "audio_format" => {
+                    if !["pcm", "wav"].contains(&value) {
+                        return Err(Error::Unsupported(
+                            "ASR audio_format must be pcm or wav".into(),
+                        ));
+                    }
                     format = Some(value.to_owned())
                 }
-                "stream" if value == "false" => {}
-                _ => {
-                    return Err(Error::Unsupported(
-                        "ASR parameter has no explicit WS mapping".into(),
-                    ));
+                "stream" => {
+                    if value != "false" {
+                        return Err(Error::Unsupported(
+                            "HTTP speech bridge is non-streaming".into(),
+                        ));
+                    }
                 }
+                // Prompt, temperature, timestamps and vendor-specific optional
+                // controls have no mapping to this task backend.
+                _ => {}
             }
         }
         let file = file.ok_or_else(|| invalid("transcription requires one file"))?;
@@ -623,6 +708,31 @@ impl Session {
                 }
             }
             OutputFormat::Pcm => ("application/octet-stream", self.audio),
+            OutputFormat::Gemini => {
+                use base64::Engine;
+                let mut value = json!({"candidates":[{
+                    "content":{"role":"model","parts":[{"inlineData":{
+                        "mimeType":format!("audio/pcm;rate={sample_rate}"),"data":""
+                    }}]},
+                    "finishReason":"STOP"
+                }]});
+                // Bound the entire JSON envelope and base64 expansion before
+                // allocating either copy of the encoded audio.
+                let envelope_len = crate::json::to_vec(&value)?.len();
+                let encoded_len = self
+                    .audio
+                    .len()
+                    .div_ceil(3)
+                    .checked_mul(4)
+                    .and_then(|n| n.checked_add(envelope_len))
+                    .ok_or(Error::UpstreamLimit("speech HTTP response"))?;
+                if encoded_len > self.max_output {
+                    return Err(Error::UpstreamLimit("speech HTTP response"));
+                }
+                value["candidates"][0]["content"]["parts"][0]["inlineData"]["data"] =
+                    json!(base64::engine::general_purpose::STANDARD.encode(&self.audio));
+                ("application/json", crate::json::to_vec(&value)?)
+            }
             OutputFormat::Wav => {
                 let header = wav_header(self.audio.len(), sample_rate)?;
                 let mut bytes = Vec::with_capacity(self.audio.len() + 44);

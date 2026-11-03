@@ -10,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 /// valid before the first catalog sync. A nonempty catalog replaces it;
 /// otherwise requests cannot reach a catalog provider.
 pub(crate) const PENDING_UPSTREAM_URL: &str = "http://127.0.0.1:9/restai-portal-models-pending";
-pub(crate) const PENDING_UPSTREAM_URL_PLACEHOLDER_PROTOCOL: &str = "openai";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +25,8 @@ pub struct Catalog {
 pub struct CatalogProvider {
     /// Gateway provider name and public model prefix.
     pub code: String,
+    /// Legacy snapshots only; current models own their inference adapter.
+    #[serde(default)]
     pub protocol: String,
     pub base_url: String,
     /// Static upstream credential pushed by the portal; null for BYOK
@@ -36,14 +37,9 @@ pub struct CatalogProvider {
     pub byok: bool,
 }
 /// Client protocols a catalog model may be published under. The gateway
-/// converts between client and upstream wire formats through its canonical
-/// IR, so any pairing with the provider protocol is served natively.
-pub(crate) const CATALOG_CLIENT_PROTOCOLS: [&str; 4] = [
-    "openai",
-    "openai-responses",
-    "anthropic",
-    "gemini-interactions",
-];
+/// converts only audited client/upstream pairs within the matching transport
+/// and operation family; incompatible entries are never attached.
+pub(crate) const CATALOG_CLIENT_PROTOCOLS: &[&str] = super::catalog_protocols::CLIENTS;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +48,10 @@ pub struct CatalogModel {
     pub id: String,
     pub provider: String,
     pub upstream_model: String,
+    #[serde(default)]
+    pub upstream_protocol: Option<String>,
+    #[serde(default)]
+    pub request_path: Option<String>,
     /// Client-protocol allowlist: the model attaches only to `portal_models`
     /// entries whose `client_protocol` is listed; the gateway converts between
     /// the client and upstream wire protocols as needed. Absent on older
@@ -109,7 +109,8 @@ impl Catalog {
             {
                 return Err(invalid("invalid/duplicate catalog provider code"));
             }
-            if provider.protocol.is_empty()
+            if (!provider.protocol.is_empty()
+                && !super::catalog_protocols::UPSTREAMS.contains(&provider.protocol.as_str()))
                 || provider.base_url.is_empty()
                 || provider.base_url.len() > 2048
                 || provider.api_key.as_ref().is_some_and(|k| {
@@ -124,7 +125,17 @@ impl Catalog {
             }
             let url = reqwest::Url::parse(&provider.base_url)
                 .map_err(|_| invalid("invalid catalog provider URL"))?;
-            if !matches!(url.scheme(), "http" | "https")
+            let loopback = url.host_str().is_some_and(|h| {
+                h == "localhost"
+                    || h.trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.to_canonical().is_loopback())
+            });
+            let ws = super::catalog_protocols::websocket(&provider.protocol);
+            let secure = if ws { "wss" } else { "https" };
+            let insecure = if ws { "ws" } else { "http" };
+            if (url.scheme() != secure && !(loopback && url.scheme() == insecure))
+                || (ws && (url.query().is_some() || provider.base_url.contains("{model}")))
                 || !url.username().is_empty()
                 || url.password().is_some()
                 || url.fragment().is_some()
@@ -150,6 +161,7 @@ impl Catalog {
             if !codes.contains(model.provider.as_str()) {
                 return Err(invalid("catalog model references unknown provider"));
             }
+            self.model_channel(model)?;
             let mut clients = HashSet::new();
             for protocol in &model.client_protocols {
                 if !CATALOG_CLIENT_PROTOCOLS.contains(&protocol.as_str())
@@ -212,7 +224,8 @@ impl Catalog {
                     ));
                 }
                 if provider.byok {
-                    let origin = reqwest::Url::parse(&provider.base_url)
+                    let (_, endpoint) = self.model_channel(model)?;
+                    let origin = reqwest::Url::parse(&endpoint)
                         .expect("validated URL")
                         .origin();
                     if byok_origin.as_ref().is_some_and(|old| old != &origin) {
@@ -229,6 +242,91 @@ impl Catalog {
         }
         Ok(())
     }
+
+    /// A provider owns a trusted origin/credential; a model owns path and wire
+    /// protocol. Legacy snapshots retain their provider-owned endpoint.
+    fn model_channel(&self, model: &CatalogModel) -> Result<(String, String)> {
+        let provider = self
+            .providers
+            .iter()
+            .find(|p| p.code == model.provider)
+            .ok_or_else(|| invalid("catalog model references unknown provider"))?;
+        let (protocol, endpoint) = match (&model.upstream_protocol, &model.request_path) {
+            (None, None) if !provider.protocol.is_empty() => {
+                (provider.protocol.clone(), provider.base_url.clone())
+            }
+            (Some(protocol), Some(path)) => {
+                if !super::catalog_protocols::UPSTREAMS.contains(&protocol.as_str())
+                    || !safe_model_path(path)
+                {
+                    return Err(invalid("invalid model upstream protocol/path"));
+                }
+                let base = reqwest::Url::parse(&provider.base_url)
+                    .map_err(|_| invalid("invalid catalog provider URL"))?;
+                let mut url = base.join(path).map_err(|_| invalid("invalid model path"))?;
+                if url.host_str() != base.host_str()
+                    || url.port_or_known_default() != base.port_or_known_default()
+                {
+                    return Err(invalid("model path cannot change provider origin"));
+                }
+                let ws = super::catalog_protocols::websocket(protocol);
+                let secure = matches!(base.scheme(), "https" | "wss");
+                url.set_scheme(match (ws, secure) {
+                    (true, true) => "wss",
+                    (true, false) => "ws",
+                    (false, true) => "https",
+                    (false, false) => "http",
+                })
+                .map_err(|_| invalid("invalid model transport"))?;
+                let endpoint = url
+                    .as_str()
+                    .replace("%7Bmodel%7D", "{model}")
+                    .replace("%7bmodel%7d", "{model}");
+                if ws && (url.query().is_some() || endpoint.contains("{model}")) {
+                    return Err(invalid("WS model endpoint must be fixed"));
+                }
+                (protocol.clone(), endpoint)
+            }
+            _ => {
+                return Err(invalid(
+                    "model requires both upstream_protocol and request_path",
+                ));
+            }
+        };
+        template_endpoint(&endpoint, &protocol)?;
+        Ok((protocol, endpoint))
+    }
+}
+
+fn safe_model_path(path: &str) -> bool {
+    if !path.starts_with('/') || path.starts_with("//") || path.len() > 2048 {
+        return false;
+    }
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut input = path.bytes();
+    while let Some(byte) = input.next() {
+        if byte == b'%' {
+            let Some(a) = input.next().and_then(|b| (b as char).to_digit(16)) else {
+                return false;
+            };
+            let Some(b) = input.next().and_then(|b| (b as char).to_digit(16)) else {
+                return false;
+            };
+            decoded.push((a * 16 + b) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    !decoded.starts_with(b"//")
+        && std::str::from_utf8(&decoded).is_ok()
+        && !decoded
+            .iter()
+            .any(|b| *b <= b' ' || matches!(b, b'\\' | b'#' | 127))
+        && path.matches("{model}").count() <= 1
+        && !path
+            .split_once('?')
+            .is_some_and(|(_, query)| query.contains("{model}"))
+        && !path.to_ascii_lowercase().contains("%7bmodel%7d")
 }
 
 impl Config {
@@ -309,16 +407,11 @@ impl Config {
         }
         self.portal_secrets.0 = portal_secrets;
         let channel = |model: &CatalogModel| -> Result<(String, Option<String>)> {
-            let provider = catalog
-                .providers
-                .iter()
-                .find(|p| p.code == model.provider)
-                .ok_or_else(|| invalid("catalog model references unknown provider"))?;
-            template_endpoint(&provider.base_url, &provider.protocol)
+            let (protocol, endpoint) = catalog.model_channel(model)?;
+            template_endpoint(&endpoint, &protocol)
                 .map(|base| base.replace("{model}", &percent_encode(&model.upstream_model)))
                 .map(|url| {
-                    let upstream =
-                        (provider.protocol != "gemini").then(|| model.upstream_model.clone());
+                    let upstream = (protocol != "gemini").then(|| model.upstream_model.clone());
                     (url, upstream)
                 })
         };
@@ -354,7 +447,7 @@ impl Config {
                 }
                 deployments.push(serde_json::from_value(serde_json::json!({
                     "id": catalog_deployment_id(&model.id),
-                    "protocol": provider.protocol,
+                    "protocol": catalog.model_channel(model)?.0,
                     "url": url,
                     "model": upstream,
                     "api_key_env": credential_refs.get(provider.code.as_str()).and_then(|r| r.clone()),
@@ -375,7 +468,12 @@ impl Config {
                         .client_protocols
                         .iter()
                         .any(|protocol| protocol == &route.client_protocol);
-                if exposed {
+                if exposed
+                    && super::catalog_protocols::compatible(
+                        &route.client_protocol,
+                        &catalog.model_channel(model)?.0,
+                    )
+                {
                     rules.push(ModelRoute {
                         path: route.path.clone(),
                         model: model.id.clone(),
@@ -647,6 +745,8 @@ mod tests {
                 id: "byoklab/claude-x".into(),
                 provider: "byoklab".into(),
                 upstream_model: "claude-x".into(),
+                upstream_protocol: None,
+                request_path: None,
                 client_protocols: Vec::new(),
                 routing: None,
             }],
@@ -702,6 +802,8 @@ mod tests {
                 id: "byoklab/model-b".into(),
                 provider: "byoklab".into(),
                 upstream_model: "model-b".into(),
+                upstream_protocol: None,
+                request_path: None,
                 client_protocols: Vec::new(),
                 routing: None,
             });
@@ -862,6 +964,8 @@ mod tests {
             id: "byoklab/claude-y".into(),
             provider: "byoklab".into(),
             upstream_model: "claude-y".into(),
+            upstream_protocol: None,
+            request_path: None,
             client_protocols: Vec::new(),
             routing: None,
         });
@@ -904,7 +1008,9 @@ mod tests {
         source.models[0].client_protocols = vec!["gemini-interactions".into()];
         source.providers[0].byok = false;
         config.apply_portal_catalog(&source).unwrap();
-        config.validate(&crate::plugin::Registry::builtins()).unwrap();
+        config
+            .validate(&crate::plugin::Registry::builtins())
+            .unwrap();
         assert_eq!(config.routing.models.len(), 1);
         assert_eq!(config.routing.models[0].path, "/v1beta/interactions");
         assert_eq!(config.routing.models[0].model, "byoklab/claude-x");
@@ -922,8 +1028,224 @@ mod tests {
         next.routes.push(entry);
         next.apply_portal_catalog(&source).unwrap();
         assert!(
-            next.routing.models.iter().all(|r| r.path != "/v1beta/interactions")
+            next.routing
+                .models
+                .iter()
+                .all(|r| r.path != "/v1beta/interactions")
         );
+    }
+
+    #[test]
+    fn catalog_transport_schemes_and_ws_endpoints_are_fail_closed() {
+        for (protocol, url, accepted) in [
+            (
+                "openai-images",
+                "https://supplier.example/v1/images/generations",
+                true,
+            ),
+            (
+                "openai-images",
+                "wss://supplier.example/v1/images/generations",
+                false,
+            ),
+            (
+                "openai-images",
+                "http://supplier.example/v1/images/generations",
+                false,
+            ),
+            (
+                "openai-realtime",
+                "wss://supplier.example/v1/realtime",
+                true,
+            ),
+            ("openai-realtime", "ws://127.0.0.1:9000/v1/realtime", true),
+            ("openai-realtime", "ws://[::1]:9000/v1/realtime", true),
+            (
+                "openai-realtime",
+                "ws://supplier.example/v1/realtime",
+                false,
+            ),
+            (
+                "openai-realtime",
+                "https://supplier.example/v1/realtime",
+                false,
+            ),
+            (
+                "openai-realtime",
+                "wss://supplier.example/v1/realtime?model=x",
+                false,
+            ),
+            (
+                "openai-realtime",
+                "wss://user:secret@supplier.example/v1/realtime",
+                false,
+            ),
+            (
+                "openai-realtime",
+                "wss://supplier.example/{model}/realtime",
+                false,
+            ),
+            (
+                "openai-realtime",
+                "wss://supplier.example/v1/realtime#secret",
+                false,
+            ),
+        ] {
+            let mut source = catalog();
+            source.providers[0].protocol = protocol.into();
+            source.providers[0].base_url = url.into();
+            assert_eq!(source.validate().is_ok(), accepted, "{protocol}: {url}");
+        }
+    }
+
+    #[test]
+    fn media_and_websocket_catalogs_attach_only_compatible_entries() {
+        let text = r#"
+            [portal]
+            url = "http://127.0.0.1:9"
+            service_token_env = "RESTAI_PORTAL_TOKEN"
+            [[routes]]
+            path = "/chat"
+            client_protocol = "openai"
+            portal_models = true
+            [[routes]]
+            path = "/images"
+            client_protocol = "openai-images"
+            portal_models = true
+            [[routes]]
+            path = "/ws"
+            client_protocol = "openai-responses-ws"
+            portal_models = true
+        "#;
+        for (protocol, url, expected) in [
+            (
+                "openai-images",
+                "https://supplier.example/images",
+                "/images",
+            ),
+            (
+                "openai-responses-ws",
+                "wss://supplier.example/responses",
+                "/ws",
+            ),
+        ] {
+            let parsed: toml::Value = toml::from_str(text).unwrap();
+            let mut config: Config =
+                serde_json::from_value(serde_json::to_value(parsed).unwrap()).unwrap();
+            let mut source = catalog();
+            source.providers[0].protocol = protocol.into();
+            source.providers[0].base_url = url.into();
+            source.providers[0].byok = false;
+            source.providers[0].api_key = Some("static-test-key".into());
+            // Even legacy empty allowlists never mix unrelated families.
+            config.apply_portal_catalog(&source).unwrap();
+            config
+                .validate(&crate::plugin::Registry::builtins())
+                .unwrap();
+            assert_eq!(config.routing.models.len(), 1);
+            assert_eq!(config.routing.models[0].path, expected);
+            assert_eq!(
+                config.routing.deployments[0].model.as_deref(),
+                Some("claude-x")
+            );
+            assert_eq!(
+                config.routing.deployments[0].metering_model.as_deref(),
+                Some("byoklab/claude-x")
+            );
+        }
+    }
+
+    #[test]
+    fn one_provider_can_serve_independent_model_paths_and_protocols() {
+        let source: Catalog = serde_json::from_value(serde_json::json!({
+            "version":"modelendpoints01",
+            "providers":[{"code":"mixed","base_url":"https://supplier.example/discovery/v1","api_key":"static-test-only","byok":false}],
+            "models":[
+                {"id":"mixed/chat","provider":"mixed","upstream_model":"chat","upstream_protocol":"openai","request_path":"/custom/chat","client_protocols":["openai"]},
+                {"id":"mixed/asr","provider":"mixed","upstream_model":"asr","upstream_protocol":"dashscope-asr-ws","request_path":"/asr/ws","client_protocols":["openai-transcriptions"]},
+                {"id":"mixed/tts","provider":"mixed","upstream_model":"tts","upstream_protocol":"dashscope-tts-ws","request_path":"/tts/ws","client_protocols":["openai-speech"]}
+            ]
+        })).unwrap();
+        source.validate().unwrap();
+        let mut c: Config = toml::from_str(
+            r#"
+            [portal]
+            url = "http://127.0.0.1:9"
+            [[routes]]
+            path = "/chat"
+            client_protocol = "openai"
+            portal_models = true
+            [[routes]]
+            path = "/asr"
+            client_protocol = "openai-transcriptions"
+            portal_models = true
+            [[routes]]
+            path = "/tts"
+            client_protocol = "openai-speech"
+            portal_models = true
+        "#,
+        )
+        .unwrap();
+        c.apply_portal_catalog(&source).unwrap();
+        c.validate(&crate::plugin::Registry::builtins()).unwrap();
+        assert_eq!(c.routing.models.len(), 3);
+        assert_eq!(c.portal_secrets.0.len(), 1);
+        for (model, protocol, url) in [
+            (
+                "mixed/chat",
+                "openai",
+                "https://supplier.example/custom/chat",
+            ),
+            (
+                "mixed/asr",
+                "dashscope-asr-ws",
+                "wss://supplier.example/asr/ws",
+            ),
+            (
+                "mixed/tts",
+                "dashscope-tts-ws",
+                "wss://supplier.example/tts/ws",
+            ),
+        ] {
+            let d = c
+                .routing
+                .deployments
+                .iter()
+                .find(|d| d.metering_model.as_deref() == Some(model))
+                .unwrap();
+            assert_eq!(d.protocol, protocol);
+            assert_eq!(d.url, url);
+        }
+    }
+
+    #[test]
+    fn model_paths_cannot_change_origin_or_bypass_transport_validation() {
+        for path in [
+            "//other.example/x",
+            "/%2fother.example/x",
+            "/\\other.example/x",
+            "/x%0d%0aHeader:value",
+            "/x#fragment",
+            "/%invalid",
+            "https://other.example/x",
+            "/ws?key=x",
+            "/{model}",
+        ] {
+            let source: Catalog = serde_json::from_value(serde_json::json!({
+                "version":"modelpathbad01",
+                "providers":[{"code":"mixed","base_url":"https://supplier.example/v1","api_key":null,"byok":false}],
+                "models":[{"id":"mixed/asr","provider":"mixed","upstream_model":"asr","upstream_protocol":"dashscope-asr-ws","request_path":path}]
+            })).unwrap();
+            assert!(source.validate().is_err(), "{path}");
+        }
+        let mut source = catalog();
+        source.providers[0].protocol.clear();
+        assert!(
+            source.validate().is_err(),
+            "new catalogs cannot silently inherit a protocol"
+        );
+        source.models[0].upstream_protocol = Some("openai".into());
+        assert!(source.validate().is_err(), "protocol without path");
     }
 
     #[test]
@@ -931,7 +1253,12 @@ mod tests {
         for protocols in [
             vec!["openai".to_string(), "openai".to_string()],
             vec!["gemini".to_string()],
-            vec!["openai-responses".to_string(), "anthropic".to_string(), "openai".to_string(), "openai".to_string()],
+            vec![
+                "openai-responses".to_string(),
+                "anthropic".to_string(),
+                "openai".to_string(),
+                "openai".to_string(),
+            ],
         ] {
             let mut bad = catalog();
             bad.models[0].client_protocols = protocols;
