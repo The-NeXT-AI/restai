@@ -20,15 +20,15 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::Config(message.into())
 }
 
-/// Normalize the legacy endpoint/model credential overrides into ordinary channel references.
+/// Normalize endpoint/model API-key overrides into ordinary channel references.
 pub(super) fn apply_upstream_key_overrides(value: &mut Value) -> Result<()> {
     let root = value.as_object_mut().expect("validated configuration table");
-    let Some(overrides) = root.remove("upstream_key_env") else {
+    let Some(overrides) = root.remove("upstream_api_key_env") else {
         return Ok(());
     };
     let overrides: HashMap<String, String> = serde_json::from_value(overrides)?;
     if overrides.len() > 4096 || overrides.values().any(String::is_empty) {
-        return Err(invalid("invalid upstream_key_env overrides"));
+        return Err(invalid("invalid upstream_api_key_env overrides"));
     }
     let apply = |entries: Option<&mut Value>, url_field: &str, model_field: &str| {
         for channel in entries.and_then(Value::as_array_mut).into_iter().flatten() {

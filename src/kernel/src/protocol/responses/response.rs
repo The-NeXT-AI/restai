@@ -12,13 +12,16 @@ pub(super) fn usage(b: &mut BillingRecord, v: Ref<'_>) -> Result<()> {
             return Err(Error::Protocol("Responses total usage mismatch".into()));
         }
         let cached = crate::billing::count(u.at("input_tokens_details"), "cached_tokens")?;
-        if let (Some(i), Some(c)) = (input, cached)
-            && c > i
-        {
-            return Err(Error::Protocol(
-                "Responses cached tokens exceed input".into(),
-            ));
-        }
+        // input_tokens should include cached tokens, but some upstreams report only the uncached
+        // part, so a repeated long prompt arrives with cached > input. Count both instead of
+        // failing a finished reply over accounting.
+        let input = match (input, cached) {
+            (Some(i), Some(c)) if c > i => Some(
+                i.checked_add(c)
+                    .ok_or_else(|| Error::Protocol("Responses usage overflow".into()))?,
+            ),
+            _ => input,
+        };
         b.merge(BillingRecord {
             input_tokens: input,
             output_tokens: output,

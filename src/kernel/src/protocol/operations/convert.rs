@@ -257,10 +257,14 @@ pub fn convert_json_response(
         return Ok(v.clone());
     }
     match source.operation {
-        Operation::Embeddings if source.format == Format::Dashscope && target.format == Format::Openai => {
+        Operation::Embeddings
+            if source.format == Format::Dashscope && target.format == Format::Openai =>
+        {
             dashscope_retrieval::embed_response(v, model)
         }
-        Operation::Rerank if source.format == Format::Dashscope && target.format == Format::Cohere => {
+        Operation::Rerank
+            if source.format == Format::Dashscope && target.format == Format::Cohere =>
+        {
             dashscope_retrieval::rerank_response(v, request)
         }
         Operation::ImageGenerate => {

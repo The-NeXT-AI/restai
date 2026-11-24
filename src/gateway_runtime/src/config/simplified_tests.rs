@@ -20,7 +20,7 @@ fn parse(text: &str) -> Config {
 #[test]
 fn upstream_key_overrides_are_scoped_to_the_exact_wire_model_and_endpoint() {
     let config = parse(&format!(
-        "{SIMPLE}\n[upstream_key_env]\n'http://other.example/v1/chat/completions#modela' = 'OTHER'\n'https://provider.example/v1/chat/completions#modela' = 'OVERRIDE'"
+        "{SIMPLE}\n[upstream_api_key_env]\n'http://other.example/v1/chat/completions#modela' = 'OTHER'\n'https://provider.example/v1/chat/completions#modela' = 'OVERRIDE'"
     ));
     assert_eq!(config.routes[0].api_key_env.as_deref(), Some("OVERRIDE"));
     assert_eq!(config.routing.deployments[0].api_key_env.as_deref(), Some("OVERRIDE"));

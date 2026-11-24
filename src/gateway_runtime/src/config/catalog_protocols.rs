@@ -18,6 +18,8 @@ pub(crate) const UPSTREAMS: &[&str] = &[
     "openai-embeddings",
     "cohere-embeddings",
     "cohere-rerank",
+    "dashscope-embeddings",
+    "dashscope-rerank",
     "openai-responses-ws",
     "openai-realtime",
     "openai-live",
@@ -43,6 +45,8 @@ pub(crate) const CLIENTS: &[&str] = &[
     "openai-embeddings",
     "cohere-embeddings",
     "cohere-rerank",
+    "dashscope-embeddings",
+    "dashscope-rerank",
     "openai-responses-ws",
     "openai-realtime",
     "openai-live",
@@ -82,6 +86,8 @@ pub(crate) fn compatible(client: &str, upstream: &str) -> bool {
                 | ("openai-realtime", "gemini-live")
                 | ("gemini-live", "openai-realtime")
                 | ("openai-embeddings", "cohere-embeddings")
+                | ("openai-embeddings", "dashscope-embeddings")
+                | ("cohere-rerank", "dashscope-rerank")
                 | ("openai-transcriptions", "dashscope-asr-ws")
                 | ("openai-speech", "dashscope-tts-ws")
                 | ("gemini-speech", "dashscope-tts-ws")
@@ -104,8 +110,8 @@ mod tests {
 
     #[test]
     fn closed_contract_and_conversion_families() {
-        assert_eq!(UPSTREAMS.len(), 24);
-        assert_eq!(CLIENTS.len(), 23);
+        assert_eq!(UPSTREAMS.len(), 26);
+        assert_eq!(CLIENTS.len(), 25);
         for client in CLIENTS {
             assert!(UPSTREAMS.contains(client));
             assert!(compatible(client, client));
@@ -119,6 +125,8 @@ mod tests {
             ("openai-speech", "dashscope-tts-ws"),
             ("gemini-speech", "dashscope-tts-ws"),
             ("openai-embeddings", "cohere-embeddings"),
+            ("openai-embeddings", "dashscope-embeddings"),
+            ("cohere-rerank", "dashscope-rerank"),
         ] {
             assert!(compatible(client, upstream), "{client} -> {upstream}");
         }

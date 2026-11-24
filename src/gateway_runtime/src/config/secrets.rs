@@ -127,6 +127,7 @@ impl ResolvedSecrets {
                     .values()
                     .filter(|_| config.observability.otel.enabled),
             )
+            .chain(config.upstream_key_env.values())
         {
             if !values.contains_key(reference) {
                 values.insert(reference.clone(), crate::config::secret(reference)?);
@@ -183,6 +184,7 @@ impl ResolvedSecrets {
                     .values()
                     .filter(|_| config.observability.otel.enabled),
             )
+            .chain(config.upstream_key_env.values())
         {
             if values.contains_key(reference) {
                 continue;

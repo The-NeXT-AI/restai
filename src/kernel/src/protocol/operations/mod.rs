@@ -172,7 +172,9 @@ impl Spec {
                         self.format == Format::Openai
                             && matches!(target.format, Format::Cohere | Format::Dashscope)
                     }
-                    Operation::Rerank => self.format == Format::Cohere && target.format == Format::Dashscope,
+                    Operation::Rerank => {
+                        self.format == Format::Cohere && target.format == Format::Dashscope
+                    }
                     _ => false,
                 })
     }

@@ -60,7 +60,9 @@ pub(super) fn embed_response(value: &Value, model: &str) -> Result<Value> {
     if vector["index"].as_u64() != Some(0)
         || vector["embedding"]
             .as_array()
-            .is_none_or(|values| values.is_empty() || !values.iter().all(Value::is_number))
+            .is_none_or(|values| {
+                values.is_empty() || values.iter().any(|n| n.as_f64().is_none_or(|f| !f.is_finite()))
+            })
     {
         return Err(bad_response());
     }
@@ -116,15 +118,20 @@ pub(super) fn rerank_response(value: &Value, request: &Value) -> Result<Value> {
         .ok_or_else(bad_response)?;
     let count = request["documents"]
         .as_array()
-        .ok_or_else(bad_response)?
-        .len() as u64;
+        .map(|docs| docs.len() as u64)
+        .or_else(|| request["_restai_document_count"].as_u64())
+        .ok_or_else(bad_response)?;
     let mut seen = HashSet::new();
     for result in results {
         let index = result["index"]
             .as_u64()
             .filter(|index| *index < count)
             .ok_or_else(bad_response)?;
-        if !seen.insert(index) || !result["relevance_score"].is_number() {
+        if !seen.insert(index)
+            || result["relevance_score"]
+                .as_f64()
+                .is_none_or(|score| !score.is_finite())
+        {
             return Err(bad_response());
         }
     }

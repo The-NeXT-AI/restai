@@ -167,6 +167,8 @@ cargo run --locked --release
 
 `upstream_url` 必须是完整固定 API endpoint。默认上游密钥从环境读取，不转发客户端的 Authorization、Cookie 或任意请求头；显式启用 BYOK 的路由仅提取指定凭据，按目标上游协议重新构造认证头；禁用重定向和环境代理。上游错误保留 4xx/5xx 和 Retry-After，并在最多读取 16 KiB / 200 ms 后提取 JSON 中的 `error.message`、字符串 `error` 或 `message`，遮蔽已知凭据、限制消息长度后放入客户端协议的错误体；空白、非 JSON、过大、压缩或读取失败的错误体回退为包含上游 HTTP 状态的说明，不透传原始 metadata/HTML，也不盲目重试计费请求。
 
+两种可选的凭据配置都以精确的 `完整上游 URL#上游模型` 为键，值为凭据引用（CLI 中为环境变量名）。`[upstream_api_key_env]` 替换匹配路由或部署的 `api_key_env`；`[upstream_key_env]` 不替换主密钥，仅为使用静态凭据的 HTTPS OpenAI 上游添加 `X-RestAI-Upstream-Key` 请求头，不适用于 BYOK。
+
 ## 简化配置：多 Provider、多模型与模型列表
 
 Provider 只定义一次上游地址、协议和 Key，入口通过 `models` 引用：

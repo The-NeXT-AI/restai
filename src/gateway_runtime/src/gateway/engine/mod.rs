@@ -628,7 +628,27 @@ impl PreparedGateway {
                 } else {
                     upstream.upstream_urls(url, r.upstream_model.as_deref())?
                 };
-                let headers = upstream.upstream_headers(key.as_deref())?;
+                let mut headers = upstream.upstream_headers(key.as_deref())?;
+                if let Some(name) = config.upstream_key_env.get(&format!(
+                    "{}#{}",
+                    r.upstream_url,
+                    r.upstream_model.as_deref().unwrap_or("")
+                )) {
+                    if r.byok
+                        || r.api_key_env.is_none()
+                        || urls[0].scheme() != "https"
+                        || r.upstream_protocol != "openai"
+                    {
+                        return Err(Error::Config(
+                            "nested upstream key requires static HTTPS OpenAI credentials".into(),
+                        ));
+                    }
+                    let value = secrets.get(name)?;
+                    let mut value = http::HeaderValue::from_str(&value)
+                        .map_err(|_| Error::Config("invalid nested upstream credential".into()))?;
+                    value.set_sensitive(true);
+                    headers.insert("x-restai-upstream-key", value);
+                }
                 Ok(PreparedRoute {
                     byok: r.byok,
                     byok_exposed: r.byok
@@ -3341,6 +3361,50 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod response_tests {
     use super::*;
+
+    #[cfg(feature = "protocol-openai")]
+    #[tokio::test]
+    async fn upstream_key_env_and_api_key_override_are_independent() {
+        use crate::config::secrets::{MapSecrets, ResolvedSecrets};
+
+        let config = crate::GatewayConfig::from_toml(
+            r#"
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "openai"
+upstream_url = "https://provider.example/v1/chat/completions"
+upstream_model = "fixed"
+api_key_env = "ORIGINAL"
+
+[upstream_key_env]
+"https://provider.example/v1/chat/completions#fixed" = "NESTED"
+
+[upstream_api_key_env]
+"https://provider.example/v1/chat/completions#fixed" = "OVERRIDE"
+"https://other.example/v1/chat/completions#fixed" = "UNUSED"
+"#,
+        )
+        .unwrap()
+        .legacy(&crate::AuthPolicy::HostManaged);
+        let provider = MapSecrets(
+            [
+                ("OVERRIDE".into(), "override-test-value".into()),
+                ("NESTED".into(), "nested-test-value".into()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let secrets = ResolvedSecrets::load(&config, &provider).await.unwrap();
+        let resources = crate::integrations::native::resources(&config);
+        let gateway =
+            PreparedGateway::prepare(config, Registry::builtins(), resources, None, &secrets)
+                .unwrap();
+        let headers = &gateway.routes[0].headers;
+        assert_eq!(headers[header::AUTHORIZATION], "Bearer override-test-value");
+        assert_eq!(headers["x-restai-upstream-key"], "nested-test-value");
+        assert!(headers["x-restai-upstream-key"].is_sensitive());
+    }
     #[test]
     fn report_client_model_reuses_only_exact_names_without_allocating() {
         let upstream: Arc<str> = "model-a".into();

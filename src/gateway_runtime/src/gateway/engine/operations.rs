@@ -850,9 +850,13 @@ fn encode_request(
     let output = api::convert_json_request(source, target, &input, model)?;
     // Only response preferences survive upstream I/O, never a second retained
     // copy of a large prompt or inline-media request DOM.
-    let preferences = input
+    let mut preferences = input
         .get("response_format")
         .map_or_else(|| json!({}), |v| json!({"response_format":v}));
+    if source.operation == Operation::Rerank && target.format == Format::Dashscope {
+        preferences["_restai_document_count"] =
+            json!(input["documents"].as_array().map_or(0, Vec::len));
+    }
     Ok((Bytes::from(crate::json::to_vec(&output)?), preferences))
 }
 fn decode_response(
@@ -948,4 +952,33 @@ pub(super) fn public_model(head: &RequestHead, bytes: &[u8]) -> Result<String> {
         return Err(Error::Invalid("model must have 1..=256 bytes".into()));
     }
     Ok(model)
+}
+
+#[cfg(all(test, feature = "protocol-openai"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashscope_rerank_keeps_document_count_without_retaining_text() {
+        let spec = |name: &str| api::specs().into_iter().find(|s| s.name == name).unwrap();
+        let source = spec("cohere-rerank");
+        let target = spec("dashscope-rerank");
+        let (_, preferences) = encode_request(
+            source,
+            target,
+            br#"{"query":"q","documents":["a","b"]}"#,
+            "fixed",
+        )
+        .unwrap();
+        assert_eq!(preferences, json!({"_restai_document_count":2}));
+        let decode = |index| {
+            let mut body = crate::json::to_vec(
+                &json!({"output":{"results":[{"index":index,"relevance_score":0.9}]}}),
+            )
+            .unwrap();
+            decode_response(source, target, &mut body, &preferences, "fixed", 1024)
+        };
+        assert!(decode(1).is_ok());
+        assert!(decode(2).is_err());
+    }
 }
