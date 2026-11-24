@@ -1,6 +1,7 @@
 //! Endpoint operations separate model semantics from transport/body framing.
 //! Fixed configured destinations only; provider-owned jobs are never replayed.
 mod convert;
+mod dashscope;
 pub mod multipart;
 pub mod speech_ws;
 #[cfg(feature = "protocol-typesafe")]
@@ -168,7 +169,11 @@ impl Spec {
                         (Format::Openai, Format::Gemini) | (Format::Gemini, Format::Openai)
                     ),
                     Operation::Embeddings => {
-                        self.format == Format::Openai && target.format == Format::Cohere
+                        self.format == Format::Openai
+                            && matches!(target.format, Format::Cohere | Format::Dashscope)
+                    }
+                    Operation::Rerank => {
+                        self.format == Format::Cohere && target.format == Format::Dashscope
                     }
                     _ => false,
                 })
@@ -211,6 +216,8 @@ pub fn specs() -> Vec<Spec> {
         for (name, operation) in [
             ("dashscope-asr-ws", Operation::Transcription),
             ("dashscope-tts-ws", Operation::Speech),
+            ("dashscope-embeddings", Operation::Embeddings),
+            ("dashscope-rerank", Operation::Rerank),
         ] {
             out.push(Spec {
                 name,

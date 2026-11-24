@@ -537,7 +537,27 @@ impl PreparedGateway {
                 } else {
                     upstream.upstream_urls(url, r.upstream_model.as_deref())?
                 };
-                let headers = upstream.upstream_headers(key.as_deref())?;
+                let mut headers = upstream.upstream_headers(key.as_deref())?;
+                if let Some(name) = config.upstream_key_env.get(&format!(
+                    "{}#{}",
+                    r.upstream_url,
+                    r.upstream_model.as_deref().unwrap_or("")
+                )) {
+                    if r.byok
+                        || r.api_key_env.is_none()
+                        || urls[0].scheme() != "https"
+                        || r.upstream_protocol != "openai"
+                    {
+                        return Err(Error::Config(
+                            "nested upstream key requires static HTTPS OpenAI credentials".into(),
+                        ));
+                    }
+                    let value = secrets.get(name)?;
+                    let mut value = http::HeaderValue::from_str(&value)
+                        .map_err(|_| Error::Config("invalid nested upstream credential".into()))?;
+                    value.set_sensitive(true);
+                    headers.insert("x-restai-upstream-key", value);
+                }
                 Ok(PreparedRoute {
                     byok: r.byok,
                     byok_exposed: r.byok

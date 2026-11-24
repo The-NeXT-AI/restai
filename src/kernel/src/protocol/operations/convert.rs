@@ -81,6 +81,9 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
         }
         return Ok(v);
     }
+    if target.format == Format::Dashscope {
+        return super::dashscope::request(source.operation, v, model);
+    }
     match source.operation {
         Operation::ImageGenerate => {
             if source.format == Format::Openai {
@@ -249,6 +252,11 @@ pub fn convert_json_response(
     }
     if source.format == target.format {
         return Ok(v.clone());
+    }
+    if source.format == Format::Dashscope
+        && matches!(target.format, Format::Openai | Format::Cohere)
+    {
+        return super::dashscope::response(source.operation, v, request, model);
     }
     match source.operation {
         Operation::ImageGenerate => {

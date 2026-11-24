@@ -821,9 +821,13 @@ fn encode_request(
     let output = api::convert_json_request(source, target, &input, model)?;
     // Only response preferences survive upstream I/O, never a second retained
     // copy of a large prompt or inline-media request DOM.
-    let preferences = input
+    let mut preferences = input
         .get("response_format")
         .map_or_else(|| json!({}), |v| json!({"response_format":v}));
+    if source.operation == Operation::Rerank && target.format == Format::Dashscope {
+        preferences["_restai_document_count"] =
+            json!(input["documents"].as_array().map_or(0, Vec::len));
+    }
     Ok((Bytes::from(crate::json::to_vec(&output)?), preferences))
 }
 fn decode_response(

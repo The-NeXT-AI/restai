@@ -53,6 +53,9 @@ pub struct Config {
     pub heartbeat_secs: u64,
     pub shutdown_timeout_secs: u64,
     pub gateway_api_key_env: Option<String>,
+    /// Fixed upstream URL#model -> environment reference for a nested gateway BYOK header.
+    /// Only static HTTPS OpenAI routes; never copied from client headers.
+    pub upstream_key_env: std::collections::BTreeMap<String, String>,
     pub byok: Option<std::sync::Arc<ByokConfig>>,
     /// Explicitly trust an external authentication boundary for a non-loopback listener.
     /// Listener-only: embedded gateways select AuthPolicy instead.
@@ -128,6 +131,7 @@ impl Default for Config {
             heartbeat_secs: 15,
             shutdown_timeout_secs: 30,
             gateway_api_key_env: None,
+            upstream_key_env: std::collections::BTreeMap::new(),
             byok: None,
             allow_unauthenticated: false,
             portal: None,

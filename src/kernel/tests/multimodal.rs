@@ -154,6 +154,31 @@ fn stateful_provider_tools_and_options_are_not_silently_discarded() {
     assert!(a.decode_request(v).is_err());
 }
 #[test]
+fn responses_cached_tokens_above_input_count_as_uncached_input() {
+    let a = response_adapter();
+    let response = |input: u64, total: u64, cached: u64| json!({"id":"resp_1","object":"response","model":"test","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"usage":{"input_tokens":input,"output_tokens":54,"total_tokens":total,"input_tokens_details":{"cached_tokens":cached}}});
+    // agentic-proxy on a prompt-cache hit: only the uncached part is in input_tokens.
+    let v = response(2046, 2100, 14933);
+    let c = a.decode_response(v.clone()).unwrap();
+    assert_eq!(
+        c.usage,
+        Usage {
+            input: 16979,
+            output: 54
+        }
+    );
+    let mut b = Default::default();
+    a.observe_usage(&mut b, &serde_json::to_vec(&v).unwrap())
+        .unwrap();
+    assert_eq!(b.input_tokens, Some(16979));
+    assert_eq!(b.cached_input_tokens, Some(14933));
+    // Input that already includes the cached part stays as reported.
+    let c = a.decode_response(response(20000, 20054, 16000)).unwrap();
+    assert_eq!(c.usage.input, 20000);
+    // The total check still rejects inconsistent usage.
+    assert!(a.decode_response(response(2046, 1, 14933)).is_err());
+}
+#[test]
 fn responses_final_usage_and_incomplete_are_normalized() {
     let a = response_adapter();
     let v = json!({"id":"resp_1","object":"response","model":"test","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"hello","annotations":[]}]}],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5,"input_tokens_details":{"cached_tokens":1}}});

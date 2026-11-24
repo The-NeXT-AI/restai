@@ -113,6 +113,7 @@ impl ResolvedSecrets {
             .iter()
             .filter_map(|d| d.api_key_env.as_ref())
             .chain(config.observability.metrics_key_env.iter())
+            .chain(config.upstream_key_env.values())
         {
             if !values.contains_key(reference) {
                 values.insert(reference.clone(), crate::config::secret(reference)?);
@@ -159,6 +160,7 @@ impl ResolvedSecrets {
                     .filter_map(|d| d.api_key_env.as_ref()),
             )
             .chain(config.observability.metrics_key_env.iter())
+            .chain(config.upstream_key_env.values())
         {
             if values.contains_key(reference) {
                 continue;
