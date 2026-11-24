@@ -96,6 +96,11 @@ impl BufferChain {
         self.segments[self.front..].iter().map(Bytes::as_ref)
     }
 
+    /// Share only the remaining byte storage, without retaining transport guards.
+    pub fn shared_segments(&self) -> impl Iterator<Item = Bytes> + '_ {
+        self.segments[self.front..].iter().cloned()
+    }
+
     pub fn push(&mut self, bytes: Bytes) {
         if !bytes.is_empty() {
             if self.front != 0 {

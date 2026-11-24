@@ -1,5 +1,6 @@
 //! Native WS/WSS bridge. No retries, redirect following, credential forwarding or SSE wrapping.
 mod hooks;
+mod live;
 mod meter;
 #[cfg(all(test, feature = "protocol-openai", feature = "protocol-gemini"))]
 mod tests;
@@ -48,7 +49,7 @@ impl PreparedGateway {
         self: Arc<Self>,
         index: usize,
         mut req: Request<B>,
-        mut observation: Option<crate::telemetry::Observation>,
+        observation: &mut Option<crate::telemetry::Observation>,
         observer: Option<Arc<dyn crate::Observer>>,
         id: u64,
     ) -> Result<Response<WireBody>>
@@ -156,24 +157,29 @@ impl PreparedGateway {
             }
         }
         let strict = !route.byok && ticket.as_ref().is_some_and(|t| t.requires_metering());
-        let meter = Meter::new(
-            upstream_protocol,
-            model,
-            policy,
-            strict,
-            self.access.is_some() || self.portal.is_some(),
-        );
-        let mut bridge = RealtimeBridge::new(
-            protocol,
-            upstream_protocol,
-            model,
-            &format!("restai-ws-{id}"),
-            self.config.max_event_bytes,
-            strict,
-        )?;
-        if strict && let Some(policy) = &meter.policy {
-            bridge.set_output_limit(policy.max_output_tokens)?;
-        }
+        let mut realtime = if upstream_protocol == Protocol::OpenaiLive {
+            None
+        } else {
+            let meter = Meter::new(
+                upstream_protocol,
+                model,
+                policy,
+                strict,
+                self.access.is_some() || self.portal.is_some(),
+            );
+            let mut bridge = RealtimeBridge::new(
+                protocol,
+                upstream_protocol,
+                model,
+                &format!("restai-ws-{id}"),
+                self.config.max_event_bytes,
+                strict,
+            )?;
+            if strict && let Some(policy) = &meter.policy {
+                bridge.set_output_limit(policy.max_output_tokens)?;
+            }
+            Some((meter, bridge))
+        };
         let permit = self
             .resources
             .inflight
@@ -191,11 +197,13 @@ impl PreparedGateway {
         let mut budget = self.resources.bodies.lease();
         // Two read payloads, transformed JSON payload and two bounded write buffers.
         budget.resize(
-            max.checked_mul(if bridge.converted() || !route.config.filters.is_empty() {
-                12
-            } else {
-                6
-            })
+            max.checked_mul(
+                if protocol != upstream_protocol || !route.config.filters.is_empty() {
+                    12
+                } else {
+                    6
+                },
+            )
             .ok_or(Error::Limit("WebSocket buffer exposure"))?,
         )?;
         let ws_config = WebSocketConfig::default()
@@ -227,6 +235,22 @@ impl PreparedGateway {
                 "x-restai-request-id",
                 correlation.parse().map_err(|_| ws_error())?,
             );
+        }
+        #[cfg(feature = "otel")]
+        let otel_call = observation.as_ref().and_then(|o| o.otel.as_ref()).map(|o| {
+            o.begin(
+                &http::Method::GET,
+                &url,
+                &route.config.upstream_protocol,
+                false,
+                self.config.max_event_bytes,
+            )
+        });
+        #[cfg(feature = "otel")]
+        if let Some(trace) = otel_call.as_ref().and_then(|c| c.trace()) {
+            upstream_request
+                .headers_mut()
+                .insert("traceparent", trace.header());
         }
         let mut context = RequestContext::new(id, route.config.path.clone());
         context.client_model = public_model.clone();
@@ -273,6 +297,16 @@ impl PreparedGateway {
             _=delegated.cancelled()=>return Err(Error::Protocol("delegation expired or revoked".into())),
             result=opening=>result?,
         };
+        #[cfg(feature = "otel")]
+        if let Some(call) = &otel_call {
+            call.headers(101);
+            call.end(true);
+            call.finish();
+        }
+        #[cfg(feature = "otel")]
+        if let Some(o) = observation.as_ref().and_then(|o| o.otel.as_ref()) {
+            o.websocket();
+        }
         if let Some(ticket) = ticket.as_mut() {
             ticket.upstream_headers(upstream_response.headers());
         }
@@ -294,7 +328,7 @@ impl PreparedGateway {
             .resources
             .tasks
             .enter(crate::integrations::tasks::Kind::Request);
-        if let Some(o) = &mut observation {
+        if let Some(o) = observation.as_mut() {
             o.report.status = 101;
             o.report.client_model = Some(public_model.as_str().into());
             o.report.metering_model = route.metering_model.clone();
@@ -318,10 +352,13 @@ impl PreparedGateway {
             .as_ref()
             .and_then(RequestTicket::delegation_stop)
             .unwrap_or_default();
+        let mut observation = observation.take();
+        let live_model = (upstream_protocol == Protocol::OpenaiLive)
+            .then(|| route.effective_model.as_ref().expect("fixed model").clone());
+        let shared_live_key = self.access.is_some() && !route.byok;
         tokio::spawn(async move {
             let (_permit, _scopes, _budget, _activity, _owner, _connection) =
                 (permit, scopes, budget, activity, owner, connection);
-            let mut meter = meter;
             let operation = async {
                 let upgraded = timeout(
                     Duration::from_secs(self.config.header_timeout_secs),
@@ -336,21 +373,48 @@ impl PreparedGateway {
                     Some(ws_config),
                 )
                 .await;
-                self.relay_websocket(
-                    downstream,
-                    upstream,
-                    &mut meter,
-                    &mut ticket,
-                    &stop,
-                    &mut bridge,
-                    &mut hooks,
-                    &public_model,
-                )
-                .await
+                if let Some((meter, bridge)) = realtime.as_mut() {
+                    self.relay_websocket(
+                        downstream,
+                        upstream,
+                        meter,
+                        &mut ticket,
+                        &stop,
+                        bridge,
+                        &mut hooks,
+                        &public_model,
+                    )
+                    .await
+                } else {
+                    Box::pin(live::relay(
+                        downstream,
+                        upstream,
+                        &self.config,
+                        &stop,
+                        &mut hooks,
+                        live::Session::new(
+                            live_model.as_deref().expect("Live route"),
+                            &public_model,
+                            shared_live_key,
+                        ),
+                    ))
+                    .await
+                }
             };
-            let result = tokio::select! {biased;_=delegated.cancelled()=>{meter.poison();Err(Error::Protocol("delegation expired or revoked".into()))},result=operation=>result};
-            let complete = meter.complete();
-            if let (Some(ticket), Some(policy)) = (&mut ticket, &meter.policy)
+            let result = tokio::select! {
+                biased;
+                _ = delegated.cancelled() => {
+                    if let Some((meter, _)) = realtime.as_mut() {
+                        meter.poison();
+                    }
+                    Err(Error::Protocol("delegation expired or revoked".into()))
+                },
+                result = operation => result,
+            };
+            let meter = realtime.as_ref().map(|(meter, _)| meter);
+            let complete = meter.map_or(matches!(result, Ok(true)), Meter::complete);
+            if let Some(meter) = meter
+                && let (Some(ticket), Some(policy)) = (&mut ticket, &meter.policy)
                 && ticket.requires_metering()
                 && let Err(error) =
                     ticket.websocket_usage(policy, &meter.usage, meter.completed, complete)
@@ -404,7 +468,7 @@ impl PreparedGateway {
             tracing::info!(
                 request_id = id,
                 complete,
-                responses = meter.completed,
+                responses = meter.map_or(0, |m| m.completed),
                 "WebSocket session finalized"
             );
         });

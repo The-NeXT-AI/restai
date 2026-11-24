@@ -10,11 +10,13 @@ use std::{
 use tokio::sync::Semaphore;
 
 pub struct Resources {
+    #[cfg(feature = "otel")]
+    pub(crate) otel: crate::telemetry::otel::State,
     pub(crate) next_access_lane: AtomicUsize,
     pub(crate) routing: crate::routing::StateBank,
     pub(crate) tokenizers: crate::token_counting::StateBank,
     pub(crate) server_tools: crate::server_tools::limits::StateBank,
-    pub(crate) telemetry: crate::telemetry::Metrics,
+    pub(crate) telemetry: Arc<crate::telemetry::Metrics>,
     pub(crate) logging: crate::logging::StateBank,
     pub(crate) portal: Mutex<Option<Arc<crate::portal::Portal>>>,
     pub(crate) access: Mutex<Option<Arc<crate::access::SharedState>>>,
@@ -24,6 +26,8 @@ pub struct Resources {
     pub(crate) drains: Arc<Semaphore>,
     pub(crate) bodies: Arc<BodyBudget>,
     pub(crate) tasks: Arc<crate::integrations::tasks::Tasks>,
+    pub(super) live_webrtc_grants: super::live_webrtc::Grants,
+    pub(super) federation: super::federation::Bank,
     routes: Mutex<HashMap<String, Weak<Scope>>>,
     readers: Mutex<HashMap<String, Weak<Scope>>>,
     upstreams: Mutex<HashMap<String, Weak<Scope>>>,
@@ -75,6 +79,8 @@ impl Resources {
         tasks: Arc<crate::integrations::tasks::Tasks>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(feature = "otel")]
+            otel: Default::default(),
             next_access_lane: AtomicUsize::new(0),
             routing: Default::default(),
             tokenizers: Default::default(),
@@ -88,6 +94,8 @@ impl Resources {
             json_jobs: Arc::new(Semaphore::new(limits.max_json_jobs)),
             drains: Arc::new(Semaphore::new(limits.max_upstream_drains)),
             tasks,
+            live_webrtc_grants: Default::default(),
+            federation: Default::default(),
             bodies: Arc::new(BodyBudget {
                 used: AtomicUsize::new(0),
                 max: c.max_buffered_body_bytes,

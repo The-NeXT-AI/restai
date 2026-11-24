@@ -1,4 +1,4 @@
-//! Bounded provider HTTP error messages, not raw error-body passthrough.
+//! Bounded provider errors, with opt-in native JSON relay for trusted routes.
 use super::*;
 
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -7,12 +7,64 @@ const MAX_READ_MILLIS: u64 = 200;
 const REDACTED: &str = "[REDACTED]";
 
 impl PreparedGateway {
+    pub(super) async fn upstream_error_reply(
+        &self,
+        response: transport::UpstreamResponse,
+        route: &PreparedRoute,
+        credential: Option<&crate::config::Credential>,
+        client: &dyn ProtocolAdapter,
+        changes: http_policy::ResponseChanges,
+        client_headers: Option<&http::HeaderMap>,
+    ) -> Response<WireBody> {
+        let relay = changes.error_body == plugin::HttpErrorBody::UpstreamJson
+            && client.name() == route.upstream.name()
+            && response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+            && (response.status().is_client_error() || response.status().is_server_error());
+        let (error, body) = self
+            .inspect_upstream_error(response, route, credential, relay, client_headers)
+            .await;
+        let mut reply = match body {
+            Some((bytes, budget)) => Response::builder()
+                .status(error.status())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body::catalog_body(bytes, budget))
+                .expect("static upstream error response"),
+            None => error_response(&error, Some(client)),
+        };
+        if let Error::Upstream {
+            retry_after: Some(value),
+            ..
+        } = error
+        {
+            reply.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        changes.apply(reply)
+    }
+
     pub(super) async fn upstream_error(
         &self,
         response: transport::UpstreamResponse,
         route: &PreparedRoute,
         credential: Option<&crate::config::Credential>,
     ) -> Error {
+        self.inspect_upstream_error(response, route, credential, false, None)
+            .await
+            .0
+    }
+
+    async fn inspect_upstream_error(
+        &self,
+        response: transport::UpstreamResponse,
+        route: &PreparedRoute,
+        credential: Option<&crate::config::Credential>,
+        relay: bool,
+        client_headers: Option<&http::HeaderMap>,
+    ) -> (Error, Option<(Bytes, BodyLease)>) {
         let status = response.status();
         let status = if status.is_client_error() || status.is_server_error() {
             status
@@ -55,7 +107,7 @@ impl PreparedGateway {
             complete = matches!(read, Ok(true));
         }
         let mut message = format!("upstream returned HTTP {}", status.as_u16());
-        if complete && let Some(detail) = provider_message(&bytes) {
+        if complete && let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
             let mut secrets = Vec::new();
             if let Some(key) = credential {
                 secrets.push(key.key());
@@ -63,22 +115,29 @@ impl PreparedGateway {
             if let Some(key) = &self.gateway_key {
                 secrets.push(key.as_str());
             }
-            // Redact only authentication header values; protocol/version headers are not secrets.
-            for name in [
-                "authorization",
-                "x-api-key",
-                "x-goog-api-key",
-                "x-restai-upstream-key",
-            ] {
-                for value in route.headers.get_all(name) {
-                    if let Ok(value) = value.to_str() {
-                        secrets.push(value.strip_prefix("Bearer ").unwrap_or(value));
-                    }
-                }
+            secrets.extend(authentication_secrets(&route.headers));
+            if relay && let Some(headers) = client_headers {
+                secrets.extend(authentication_secrets(headers));
             }
-            let detail = sanitize(detail, &secrets);
-            if !detail.is_empty() {
-                message = detail;
+            if relay
+                && value.is_object()
+                && !contains_secret(&value, &secrets)
+                && !has_secret(std::str::from_utf8(&bytes).unwrap_or_default(), &secrets)
+            {
+                return (
+                    Error::Upstream {
+                        status,
+                        message,
+                        retry_after,
+                    },
+                    Some((Bytes::from(bytes), budget)),
+                );
+            }
+            if let Some(detail) = provider_message(&value) {
+                let detail = sanitize(detail.into(), &secrets);
+                if !detail.is_empty() {
+                    message = detail;
+                }
             }
         }
         if !complete {
@@ -90,17 +149,48 @@ impl PreparedGateway {
                 self.config.upstream_drain_max_bytes,
             );
         }
-        Error::Upstream {
-            status,
-            message,
-            retry_after,
-        }
+        (
+            Error::Upstream {
+                status,
+                message,
+                retry_after,
+            },
+            None,
+        )
     }
 }
 
-fn provider_message(bytes: &[u8]) -> Option<String> {
-    // Error traffic is small; enforce serde_json's nesting limit on untrusted bodies.
-    let value: Value = serde_json::from_slice(bytes).ok()?;
+fn authentication_secrets(headers: &http::HeaderMap) -> impl Iterator<Item = &str> {
+    [
+        "authorization",
+        "x-api-key",
+        "x-goog-api-key",
+        "x-restai-upstream-key",
+    ]
+    .into_iter()
+    .flat_map(|name| headers.get_all(name).into_iter())
+    .filter_map(|value| value.to_str().ok())
+    .map(|value| value.strip_prefix("Bearer ").unwrap_or(value))
+}
+
+fn has_secret(text: &str, secrets: &[&str]) -> bool {
+    secrets
+        .iter()
+        .any(|secret| !secret.is_empty() && text.contains(secret))
+}
+
+fn contains_secret(value: &Value, secrets: &[&str]) -> bool {
+    match value {
+        Value::String(text) => has_secret(text, secrets),
+        Value::Array(array) => array.iter().any(|item| contains_secret(item, secrets)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, item)| has_secret(key, secrets) || contains_secret(item, secrets)),
+        _ => false,
+    }
+}
+
+fn provider_message(value: &Value) -> Option<&str> {
     value
         .pointer("/error/message")
         .and_then(Value::as_str)
@@ -109,7 +199,6 @@ fn provider_message(bytes: &[u8]) -> Option<String> {
         .or_else(|| value.get("detail").and_then(Value::as_str))
         .or_else(|| value.pointer("/detail/message").and_then(Value::as_str))
         .or_else(|| value.pointer("/detail/0/msg").and_then(Value::as_str))
-        .map(str::to_owned)
 }
 
 fn sanitize(mut message: String, secrets: &[&str]) -> String {
@@ -181,6 +270,10 @@ mod tests {
     use super::*;
     #[test]
     fn only_explicit_message_fields_are_exposed() {
+        fn message(body: &[u8]) -> Option<String> {
+            let value = serde_json::from_slice(body).ok()?;
+            provider_message(&value).map(str::to_owned)
+        }
         for body in [
             br#"{"error":{"message":"no credits","metadata":{"raw":"secret"}}}"#.as_slice(),
             br#"{"error":"no credits"}"#,
@@ -189,7 +282,7 @@ mod tests {
             br#"{"detail":{"message":"no credits","input":"private"}}"#,
             br#"{"detail":[{"msg":"no credits","input":"private"}]}"#,
         ] {
-            assert_eq!(provider_message(body).as_deref(), Some("no credits"));
+            assert_eq!(message(body).as_deref(), Some("no credits"));
         }
         for body in [
             b"private plain text".as_slice(),
@@ -198,7 +291,7 @@ mod tests {
             br#"{"error":{"message":42}}"#,
             br#"{"error":{"message":"partial"}"#,
         ] {
-            assert!(provider_message(body).is_none());
+            assert!(message(body).is_none());
         }
     }
     #[test]

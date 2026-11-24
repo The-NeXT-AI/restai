@@ -486,7 +486,15 @@ impl PreparedGateway {
         {
             request = request.header(name, value.clone());
         }
-        if let Some(trace) = life.observation.as_ref().and_then(|o| o.report.trace) {
+        if let Some(trace) = life.observation.as_ref().and_then(|o| {
+            if self.config.observability.otel.traces.enabled
+                && self.config.observability.otel.enabled
+            {
+                None
+            } else {
+                o.report.trace
+            }
+        }) {
             request = request.header("traceparent", trace.header());
         }
         if let Some(correlation) = life.access.as_ref().and_then(|t| t.correlation()) {
@@ -518,6 +526,25 @@ impl PreparedGateway {
         if let Some(access) = &mut life.access {
             access.dispatched();
         }
+        // A local idempotency replay must not create an upstream attempt.
+        #[cfg(feature = "otel")]
+        let call = life
+            .observation
+            .as_ref()
+            .and_then(|o| o.otel.as_ref())
+            .map(|o| {
+                o.begin(
+                    &head.method,
+                    &route.urls[0],
+                    &route.config.upstream_protocol,
+                    operation_stream,
+                    c.max_event_bytes,
+                )
+            });
+        #[cfg(feature = "otel")]
+        if let Some(trace) = call.as_ref().and_then(|c| c.trace()) {
+            request = request.header("traceparent", trace.header());
+        }
         let response = timeout(
             Duration::from_secs(c.upstream_header_timeout_secs),
             request.send(),
@@ -526,6 +553,8 @@ impl PreparedGateway {
         .map_err(|_| Error::Timeout("operation upstream headers"))?
         .map_err(|e| Error::http(e.without_url()))?;
         let response = transport::UpstreamResponse::new(response, pool_lease);
+        #[cfg(feature = "otel")]
+        let response = response.with_observation(call);
         if let Some(ticket) = life.access.as_mut() {
             ticket.upstream_headers(response.headers());
         }

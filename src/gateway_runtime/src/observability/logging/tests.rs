@@ -351,3 +351,133 @@ fn text_escape_preserves_utf8_and_prevents_line_injection() {
     assert_eq!(escaped("你好\n\"\\"), "你好\\x0a\\x22\\x5c");
     assert_eq!(bounded("你好", 4), "你");
 }
+
+#[tokio::test]
+async fn deferred_formats_are_frozen_per_record_across_shared_worker_reload() {
+    let d = Directory::new();
+    let config = configured(&d);
+    let bank = StateBank::default();
+    let old = Logs::prepare(&config, &bank).unwrap();
+    let mut changed = config;
+    changed.access.format = AccessFormat::Combined;
+    changed.error.format = ErrorFormat::Text;
+    let new = Logs::prepare(&changed, &bank).unwrap();
+    assert!(Arc::ptr_eq(&old.access[0], &new.access[0]));
+    assert!(Arc::ptr_eq(&old.error[0], &new.error[0]));
+    let request = Request::get("/chat?secret=hidden").body(()).unwrap();
+    drop(
+        old.begin_request(&request, 41)
+            .unwrap()
+            .response(Response::new(full(Bytes::new()))),
+    );
+    drop(
+        new.begin_request(&request, 42)
+            .unwrap()
+            .response(Response::new(full(Bytes::new()))),
+    );
+    old.error(LogLevel::Error, "old", "json", Some(41), Some(500));
+    let mut target = "new\n\"".to_owned();
+    let mut message = "line\n\"\\你好".to_owned();
+    new.error(LogLevel::Error, &target, &message, Some(42), Some(501));
+    target.clear();
+    message.clear();
+    assert!(new.flush(Duration::from_secs(1)).await);
+    let access = std::fs::read_to_string(d.path("access.log")).unwrap();
+    let lines: Vec<_> = access.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let first: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(first["request_id"], 41);
+    assert_eq!(first["protocol"], "HTTP/1.1");
+    assert!(lines[1].contains("\"GET /chat HTTP/1.1\" 200 0"));
+    assert!(lines[1].contains("request_id=42"));
+    assert!(!access.contains("secret"));
+    let error = std::fs::read_to_string(d.path("error.log")).unwrap();
+    let lines: Vec<_> = error.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(lines[0]).unwrap()["message"],
+        "json"
+    );
+    assert!(lines[1].contains("new\\x0a\\x22: line\\x0a\\x22\\x5c你好"));
+    assert!(lines[1].ends_with("request_id=42 status=501"));
+}
+#[tokio::test]
+async fn producer_copies_bounded_error_fields_but_does_not_encode_trace_ids() {
+    let d = Directory::new();
+    let mut config = configured(&d);
+    if let LogTarget::File { max_bytes, .. } = &mut config.error.output.targets[0] {
+        *max_bytes = 1024 * 1024 * 1024;
+    }
+    let logs = Logs::prepare(&config, &StateBank::default()).unwrap();
+    let trace = crate::telemetry::TraceContext {
+        trace_id: [0xab; 16],
+        span_id: [0xcd; 8],
+        parent_span_id: None,
+        sampled: true,
+    };
+    let run = || {
+        logs.error_context(
+            LogLevel::Error,
+            "test",
+            "snapshot",
+            Some(7),
+            Some(500),
+            Some(trace),
+        )
+    };
+    run();
+    let allocations = allocation_counter::measure(|| {
+        for _ in 0..1000 {
+            run();
+        }
+    });
+    // Two bounded field copies; a single sink moves its record into the queue
+    // without an Arc allocation or frontend JSON/hex encoding.
+    assert_eq!(allocations.count_total, 2000);
+    assert!(logs.flush(Duration::from_secs(2)).await);
+    let errors = records(d.path("error.log"));
+    assert_eq!(errors.len(), 1001);
+    assert_eq!(errors[0]["trace_id"], "ab".repeat(16));
+    assert_eq!(errors[0]["span_id"], "cd".repeat(8));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn access_and_report_share_origin_but_keep_their_own_terminal_clock() {
+    let d = Directory::new();
+    let logs = Logs::prepare(&configured(&d), &StateBank::default()).unwrap();
+    let request = Request::new(Full::new(Bytes::new()));
+    let log = logs.begin_request(&request, 901).unwrap();
+    let origin = log.state().origin().unwrap();
+    let report = crate::telemetry::Observation::new_at(
+        901,
+        "/test".into(),
+        None,
+        None,
+        0,
+        None,
+        false,
+        Some(origin),
+    );
+    assert_eq!(
+        report.report.started_unix_nanos / 1_000_000,
+        origin
+            .1
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    );
+    drop(report);
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    drop(log);
+    assert!(logs.flush(Duration::from_secs(2)).await);
+    let access = records(d.path("access.log"));
+    assert_eq!(
+        access[0]["time_unix_ms"].as_u64().unwrap(),
+        origin
+            .1
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    );
+    assert!(access[0]["request_time"].as_f64().unwrap() >= 0.002);
+}

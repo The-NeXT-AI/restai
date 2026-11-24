@@ -1,4 +1,4 @@
-use super::{Format, Operation, Spec};
+use super::{Format, Operation, Spec, dashscope_retrieval};
 use crate::{
     Error, Result,
     protocol::{Media, MediaKind, MediaSource},
@@ -82,6 +82,12 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
         return Ok(v);
     }
     match source.operation {
+        Operation::Embeddings if target.format == Format::Dashscope => {
+            dashscope_retrieval::embed_request(v, model)
+        }
+        Operation::Rerank if target.format == Format::Dashscope => {
+            dashscope_retrieval::rerank_request(v, model)
+        }
         Operation::ImageGenerate => {
             if source.format == Format::Openai {
                 fields(v, &["model", "prompt", "n", "size", "response_format"])?;
@@ -251,6 +257,12 @@ pub fn convert_json_response(
         return Ok(v.clone());
     }
     match source.operation {
+        Operation::Embeddings if source.format == Format::Dashscope && target.format == Format::Openai => {
+            dashscope_retrieval::embed_response(v, model)
+        }
+        Operation::Rerank if source.format == Format::Dashscope && target.format == Format::Cohere => {
+            dashscope_retrieval::rerank_response(v, request)
+        }
         Operation::ImageGenerate => {
             let mut media = Vec::new();
             match source.format {

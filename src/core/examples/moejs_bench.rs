@@ -1,5 +1,5 @@
 //! Replay moejs's pinned new-api corpus through restai's public JS plugin API.
-//! See scripts/benchmark_moejs.py. This is not an HTTP or bare-engine benchmark.
+//! This measures the public Rust JavaScript filter API, not HTTP or the bare engine.
 #[cfg(feature = "javascript")]
 mod bench {
     use restai::{

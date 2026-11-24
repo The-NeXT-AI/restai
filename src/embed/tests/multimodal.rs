@@ -32,6 +32,86 @@ async fn build(c: GatewayConfig) -> EmbeddedGateway {
 async fn bytes(response: Response<GatewayBody>) -> Bytes {
     response.into_body().collect().await.unwrap().to_bytes()
 }
+
+#[tokio::test]
+async fn image_generation_selects_an_explicit_model_and_preserves_the_default() {
+    let server = mock(|r| async {
+        let path = r.uri().path().to_owned();
+        let input: Value =
+            serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        Response::new(json_body(json!({"path": path, "model": input["model"]})))
+    })
+    .await;
+    let c = GatewayConfig::from_toml(&format!(
+        r#"
+[[routes]]
+path = "/v1/images/generations"
+client_protocol = "openai-images"
+upstream_protocol = "openai-images"
+upstream_url = "{root}/legacy"
+upstream_model = "legacy-image"
+
+[[routing.deployments]]
+id = "legacy"
+protocol = "openai-images"
+url = "{root}/legacy"
+model = "legacy-image"
+
+[[routing.deployments]]
+id = "direct"
+protocol = "openai-images"
+url = "{root}/direct"
+model = "direct-flare"
+
+[[routing.models]]
+path = "/v1/images/generations"
+model = "*"
+deployments = ["legacy"]
+
+[[routing.models]]
+path = "/v1/images/generations"
+model = "flare"
+deployments = ["direct"]
+"#,
+        root = server.url
+    ))
+    .unwrap();
+    let mut unpinned = c.clone();
+    unpinned.routing.deployments[1].model = None;
+    assert!(
+        EmbeddedGateway::builder(unpinned)
+            .registry(plugin::Registry::builtins())
+            .auth(AuthPolicy::HostManaged)
+            .build()
+            .await
+            .is_err()
+    );
+    let g = build(c).await;
+    for (payload, expected) in [
+        (
+            json!({"model": "flare", "prompt": "Square"}),
+            json!({"path": "/direct", "model": "direct-flare"}),
+        ),
+        (
+            json!({"prompt": "Square"}),
+            json!({"path": "/legacy", "model": "legacy-image"}),
+        ),
+        (
+            json!({"model": "previous-alias", "prompt": "Square"}),
+            json!({"path": "/legacy", "model": "legacy-image"}),
+        ),
+    ] {
+        let response = g
+            .handle(request_at("/v1/images/generations", payload))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes(response).await).unwrap(),
+            expected
+        );
+    }
+}
+
 #[tokio::test]
 async fn native_speech_binary_preserves_status_type_and_fixed_model() {
     let server = mock(|r| async {

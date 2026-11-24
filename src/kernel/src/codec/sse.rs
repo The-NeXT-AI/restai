@@ -152,7 +152,36 @@ impl Event {
         Ok(out)
     }
 }
-#[derive(Debug)]
+/// An event produced by `Decoder::push_indexed_into`. A canonical data line
+/// is a byte range relative to that call's input; other events own their data
+/// and metadata. Consuming the range does not clone the transport allocation.
+pub enum IndexedEvent {
+    Data(std::ops::Range<usize>),
+    Owned(Event),
+}
+impl IndexedEvent {
+    pub fn data<'a>(&'a self, input: &'a Bytes) -> &'a [u8] {
+        match self {
+            Self::Data(range) => &input[range.clone()],
+            Self::Owned(event) => &event.data,
+        }
+    }
+    fn into_wire_event(self, input: &[u8], backing: Option<&Bytes>) -> Event {
+        match self {
+            Self::Data(range) => Event::data(backing.map_or_else(
+                || Bytes::copy_from_slice(&input[range.clone()]),
+                |b| b.slice(range.clone()),
+            )),
+            Self::Owned(event) => event,
+        }
+    }
+    /// Materialize an ordinary event for a consumer requiring owned metadata.
+    pub fn into_event(self, input: &Bytes) -> Event {
+        self.into_wire_event(input, Some(input))
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Decoder {
     line: BytesMut,
     data: BytesMut,
@@ -180,7 +209,7 @@ impl Decoder {
     }
     pub fn push(&mut self, input: &[u8]) -> Result<Vec<Event>> {
         let mut out = Vec::new();
-        self.push_impl(input, None, &mut out)?;
+        self.push_impl(input, None, &mut out, true)?;
         Ok(out)
     }
     /// Complete data lines borrow immutable transport Bytes; only fragmented or
@@ -191,16 +220,60 @@ impl Decoder {
         Ok(out)
     }
     pub fn push_bytes_into(&mut self, input: Bytes, out: &mut Vec<Event>) -> Result<()> {
-        self.push_impl(&input, Some(&input), out)
+        self.push_impl(&input, Some(&input), out, true)
+    }
+    /// Same framing, validation, limits and error boundaries as
+    /// `push_bytes_into`, without a Bytes slice per complete canonical event.
+    pub fn push_indexed_into(&mut self, input: &Bytes, out: &mut Vec<IndexedEvent>) -> Result<()> {
+        self.decode(input, Some(input), |event| out.push(event), true)
     }
     fn push_impl(
         &mut self,
         input: &[u8],
         backing: Option<&Bytes>,
         out: &mut Vec<Event>,
+        fast: bool,
+    ) -> Result<()> {
+        self.decode(
+            input,
+            backing,
+            |event| out.push(event.into_wire_event(input, backing)),
+            fast,
+        )
+    }
+    fn decode(
+        &mut self,
+        input: &[u8],
+        backing: Option<&Bytes>,
+        mut out: impl FnMut(IndexedEvent),
+        fast: bool,
     ) -> Result<()> {
         let mut offset = 0;
         while offset < input.len() {
+            // A complete canonical single-data-line event at a clean boundary
+            // needs no incremental line assembly, metadata dispatch or split_once.
+            // Every other shape uses the SAME incremental decoder below.
+            let rest = &input[offset..];
+            if fast
+                && self.wire_size == 0
+                && !self.skip_lf
+                && self.line.is_empty()
+                && !self.has_data
+                && rest.starts_with(b"data: ")
+                && let Some(end) = memchr::memchr2(b'\r', b'\n', rest)
+                && rest[end] == b'\n'
+                && rest.get(end + 1) == Some(&b'\n')
+            {
+                if end + 2 > self.max {
+                    return Err(Error::Limit("SSE event bytes"));
+                }
+                let payload = &rest[6..end];
+                simdutf8::basic::from_utf8(payload).map_err(|_| Error::Sse("invalid UTF-8"))?;
+                out(IndexedEvent::Data(offset + 6..offset + end));
+                self.first_line = false;
+                offset += end + 2;
+                continue;
+            }
             if self.skip_lf {
                 self.skip_lf = false;
                 if input[offset] == b'\n' {
@@ -223,12 +296,12 @@ impl Decoder {
                     self.finish_line_bytes(
                         &rest[..count],
                         backing.map(|b| (b, offset - count)),
-                        out,
+                        &mut out,
                     )?;
                 } else {
                     self.line.extend_from_slice(&rest[..count]);
                     let line = std::mem::take(&mut self.line).freeze();
-                    self.finish_line_bytes(&line, Some((&line, 0)), out)?;
+                    self.finish_line_bytes(&line, Some((&line, 0)), &mut out)?;
                 }
                 self.skip_lf = rest[end] == b'\r';
                 offset += 1;
@@ -242,7 +315,7 @@ impl Decoder {
         &mut self,
         line: &[u8],
         backing: Option<(&Bytes, usize)>,
-        out: &mut Vec<Event>,
+        out: &mut impl FnMut(IndexedEvent),
     ) -> Result<()> {
         let mut text = simdutf8::basic::from_utf8(line).map_err(|_| Error::Sse("invalid UTF-8"))?;
         if self.first_line {
@@ -261,7 +334,7 @@ impl Decoder {
                     std::mem::take(&mut self.data).freeze()
                 };
                 self.current.data_present = self.has_data;
-                out.push(std::mem::take(&mut self.current));
+                out(IndexedEvent::Owned(std::mem::take(&mut self.current)));
             } else {
                 self.current = Event::default();
             }
@@ -468,6 +541,71 @@ mod contiguous_encoding_tests {
             assert!(event.encode_into(&mut output).is_err());
             assert_eq!(output, original);
             assert!(event.encode().is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod canonical_fast_tests {
+    use super::*;
+    #[test]
+    fn complete_event_fast_path_matches_incremental_reference_for_every_split() {
+        for wire in [
+            b"data: first\n\ndata: second\n\n".as_slice(),
+            b"data: \n\ndata: one\ndata: two\n\n".as_slice(),
+            "\u{feff}data: 你\n\ndata: 好\r\n\r\n".as_bytes(),
+            b"event: delta\nid: 1\nretry: 23\n:comment\ndata: x\n\ndata: y\n\n".as_slice(),
+            b"data: x\r\rdata: y\n\ndata: partial".as_slice(),
+            b"data: \xff\n\n".as_slice(),
+        ] {
+            for limit in [4, 16, 4096] {
+                for split in 0..=wire.len() {
+                    let mut fast = Decoder::new(limit);
+                    let mut reference = Decoder::new(limit);
+                    let mut indexed = Decoder::new(limit);
+                    for bytes in [&wire[..split], &wire[split..]] {
+                        let mut actual = Vec::new();
+                        let mut expected = Vec::new();
+                        let result =
+                            fast.push_bytes_into(Bytes::copy_from_slice(bytes), &mut actual);
+                        let old = reference.push_impl(bytes, None, &mut expected, false);
+                        let input = Bytes::copy_from_slice(bytes);
+                        let mut indices = Vec::new();
+                        let borrowed = indexed.push_indexed_into(&input, &mut indices);
+                        assert_eq!(
+                            borrowed.as_ref().err().map(ToString::to_string),
+                            old.as_ref().err().map(ToString::to_string)
+                        );
+                        for event in &indices {
+                            assert_eq!(
+                                event.data(&input),
+                                match event {
+                                    IndexedEvent::Data(range) => &input[range.clone()],
+                                    IndexedEvent::Owned(e) => &e.data,
+                                }
+                            );
+                        }
+                        assert_eq!(
+                            indices
+                                .into_iter()
+                                .map(|event| event.into_event(&input))
+                                .collect::<Vec<_>>(),
+                            expected
+                        );
+                        assert_eq!(actual, expected, "split {split}, limit {limit}");
+                        assert_eq!(
+                            result.as_ref().err().map(ToString::to_string),
+                            old.as_ref().err().map(ToString::to_string)
+                        );
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                    let finished = reference.finish().is_ok();
+                    assert_eq!(fast.finish().is_ok(), finished);
+                    assert_eq!(indexed.finish().is_ok(), finished);
+                }
+            }
         }
     }
 }

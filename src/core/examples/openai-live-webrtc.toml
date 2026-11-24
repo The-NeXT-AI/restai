@@ -1,0 +1,8 @@
+listen = "127.0.0.1:8080"
+
+[live_webrtc]
+model = "gpt-live-1"
+issuer_key_env = "RESTAI_LIVE_ISSUER_KEY"
+api_key_env = "OPENAI_API_KEY"
+allowed_origins = ["http://localhost:3000"]
+max_ttl_secs = 300

@@ -138,6 +138,10 @@ impl BuiltinAdapter {
     allow(unused_variables)
 )]
 impl ProtocolAdapter for BuiltinAdapter {
+    fn text_delta_has_no_usage(&self) -> bool {
+        self.0 == WireProtocol::Openai
+    }
+
     fn name(&self) -> &str {
         self.0.name()
     }

@@ -295,6 +295,24 @@ impl PreparedGateway {
         {
             request.headers_mut().insert(key.clone(), value.clone());
         }
+        #[cfg(feature = "otel")]
+        let otel_call = life
+            .observation
+            .as_ref()
+            .and_then(|o| o.otel.as_ref())
+            .map(|o| {
+                o.begin(
+                    &http::Method::GET,
+                    &route.urls[0],
+                    &route.config.upstream_protocol,
+                    false,
+                    c.max_event_bytes,
+                )
+            });
+        #[cfg(feature = "otel")]
+        if let Some(trace) = otel_call.as_ref().and_then(|c| c.trace()) {
+            request.headers_mut().insert("traceparent", trace.header());
+        }
         let ws_config = WebSocketConfig::default()
             .read_buffer_size(4096)
             .write_buffer_size(4096)
@@ -355,15 +373,37 @@ impl PreparedGateway {
                 );
                 ws_error()
             })?;
-            life.ctx.state.advance(Phase::Headers)?;
-            traffic.add(run.len())?;
-            if let Some(access) = &mut life.access {
-                access.dispatched();
+            #[cfg(feature = "otel")]
+            if let Some(call) = &otel_call {
+                call.headers(101);
+                call.end(true);
+                call.finish();
             }
-            timeout(write_timeout, ws.send(run))
-                .await
-                .map_err(|_| Error::Timeout("speech run-task write"))?
-                .map_err(|_| ws_error())?;
+            #[cfg(feature = "otel")]
+            let otel_task = life
+                .observation
+                .as_ref()
+                .and_then(|o| o.otel.as_ref())
+                .and_then(|o| o.speech_task());
+            let started = async {
+                life.ctx.state.advance(Phase::Headers)?;
+                traffic.add(run.len())?;
+                if let Some(access) = &mut life.access {
+                    access.dispatched();
+                }
+                timeout(write_timeout, ws.send(run))
+                    .await
+                    .map_err(|_| Error::Timeout("speech run-task write"))?
+                    .map_err(|_| ws_error())
+            }
+            .await;
+            if let Err(error) = started {
+                #[cfg(feature = "otel")]
+                if let Some(task) = otel_task {
+                    task.finish(false);
+                }
+                return Err(error);
+            }
             let (mut sink, mut stream) = ws.split();
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
             let mut ready_tx = Some(ready_tx);
@@ -518,6 +558,10 @@ impl PreparedGateway {
             // Best effort, bounded close on both success and protocol failure. Dropping
             // the enclosing future also drops the socket; no hidden drain/retry task.
             let _ = timeout(Duration::from_millis(100), sink.close()).await;
+            #[cfg(feature = "otel")]
+            if let Some(task) = otel_task {
+                task.finish(result.is_ok());
+            }
             result?;
             Ok::<_, Error>(session)
         };

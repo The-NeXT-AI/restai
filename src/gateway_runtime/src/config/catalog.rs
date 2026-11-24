@@ -460,6 +460,9 @@ impl Config {
                 if !route.portal_models {
                     continue;
                 }
+                if route.client_protocol == "openai-live" && !provider.byok {
+                    continue;
+                }
                 // An explicit client-protocol allowlist opts the model into
                 // matching entry points only; absent lists (older portals)
                 // keep attaching to every local portal_models entry.
@@ -551,6 +554,24 @@ impl Config {
             routes.push(route);
         }
         self.routes = routes;
+        if let Some(federation) = &mut self.federation {
+            let by_quota: HashMap<_, _> = catalog
+                .providers
+                .iter()
+                .map(|provider| {
+                    (
+                        catalog_id("portal.provider.", &provider.code),
+                        &provider.code,
+                    )
+                })
+                .collect();
+            let mapping = &mut std::sync::Arc::make_mut(federation).deployment_providers;
+            for deployment in &deployments {
+                if let Some(provider) = deployment.quota.as_ref().and_then(|id| by_quota.get(id)) {
+                    mapping.insert(deployment.id.clone(), (*provider).clone());
+                }
+            }
+        }
         self.routing.quotas.extend(quotas);
         self.routing.deployments.extend(deployments);
         self.routing.models.extend(rules);
@@ -787,6 +808,35 @@ mod tests {
             rule.deployments,
             vec![catalog_deployment_id("byoklab/claude-x")]
         );
+    }
+
+    #[cfg(feature = "protocol-openai")]
+    #[test]
+    fn openai_live_catalog_attaches_only_byok_websocket_channels() {
+        let mut raw = config_with_portal_entry();
+        let route = &mut raw.routes[0];
+        route.path = "/v1/live/sessions".into();
+        route.client_protocol = "openai-live".into();
+        route.upstream_protocol = "openai-live".into();
+        route.upstream_url = super::super::catalog_protocols::pending("openai-live").into();
+        let mut source = catalog();
+        source.providers[0].protocol = "openai-live".into();
+        source.providers[0].base_url = "wss://api.openai.com/v1/live/sessions".into();
+        source.models[0].id = "byoklab/gpt-live-1".into();
+        source.models[0].upstream_model = "gpt-live-1".into();
+        source.models[0].client_protocols = vec!["openai-live".into()];
+
+        let mut byok = raw.clone();
+        byok.apply_portal_catalog(&source).unwrap();
+        assert_eq!(byok.routing.models[0].model, "byoklab/gpt-live-1");
+        assert!(byok.routing.deployments[0].byok);
+        assert_eq!(byok.routes[0].upstream_url, source.providers[0].base_url);
+
+        source.providers[0].byok = false;
+        source.providers[0].api_key = Some("mock-static-key".into());
+        raw.apply_portal_catalog(&source).unwrap();
+        assert!(raw.routing.models.is_empty());
+        assert!(super::super::catalog_protocols::is_pending(&raw.routes[0].upstream_url));
     }
 
     #[test]

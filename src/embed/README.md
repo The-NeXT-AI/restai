@@ -1,6 +1,6 @@
 > 架构更新：本模块现直接依赖 `restai-gateway-runtime`，与 CLI 共用同一请求引擎；
 > 协议、JSON/SSE 和 usage 来自唯一的 `restai-kernel`。旧 SDK 路径通过 re-export 保持。
-> 不再保留本地 engine/billing 副本。详见 `docs/shared-kernel.md`。
+> 请求引擎与 CLI 共用 [gateway_runtime](../gateway_runtime/README.md)，协议与计费使用共享 [kernel](../kernel/README.md)。
 
 # restai-embed
 
@@ -119,32 +119,32 @@ bash src/embed/scripts/check.sh
 
 测试只调用本机 mock；覆盖自定义协议纯核心接入、两个 Tokio runtime flavor、认证/密钥、读体/执行/路由/origin/字节预算、native 和 Bytes 所有权、原子 reload/连接池复用/代际上限、后台任务取消与残留报告、普通响应增量/截断、透明 SSE、协议转换/计费、Gemini 前缀路径、Tower/Axum、JS 文件重载和失败回滚。无跨语言 FFI、内存 JS 安装或端到端送达保证，也未提供跨平台实测或性能提升结论。
 
-多模态：`Registry::builtins()` 可注册 Responses 和已编译的媒体 endpoint 适配器；单独手工注册 `openai::Adapter` 不会自动注册其他端点。完整能力、宿主资源归属责任与媒体计费限制见 [多模态矩阵](../../docs/multimodal.md)。
+多模态：`Registry::builtins()` 可注册 Responses 和已编译的媒体 endpoint 适配器；单独手工注册 `openai::Adapter` 不会自动注册其他端点。
 
-S3 音视频链路通过 `GatewayConfig.media_storage` 与同一 `SecretProvider` 配置。`storage::S3Config` 已经 re-export；不要求宿主引入 AWS runtime，也不在 kernel/WASM 创建 S3 客户端。见 [接入文档](../../docs/s3-media.md)。
+S3 音视频链路通过 `GatewayConfig.media_storage` 与同一 `SecretProvider` 配置。`storage::S3Config` 已经 re-export；不要求宿主引入 AWS runtime，也不在 kernel/WASM 创建 S3 客户端。
 
 ## 请求级 BYOK
 
-`GatewayConfig.byok: Option<Arc<ByokConfig>>` 与 CLI 共用请求引擎。在渠道上打开开关——直接入口路由 `Route.byok` 或模型路由 `DeploymentConfig.byok`——并在 `[byok]` 配置凭据来源 `header` 与 `prices: Vec<ByokPrice>`，同时启用 observability 的 enabled/usage；通过 `Observer::on_report` 或 `ReportQueue` 接收包含 `byok`（反映实际选中渠道）、缓存 Token、`estimated_cost`、`cost_currency` 的请求报告。Key 只用于当前请求，不通过 SecretProvider 托管或跨请求缓存。独立网关认证时改用 `x-restai-upstream-key`，不要复用 Authorization。价格缺失或用量不完整时金额为空；记录为 best-effort，不是供应商结算账本。完整配置、安全边界与示例见 [BYOK](../../docs/byok.md)。
+`GatewayConfig.byok: Option<Arc<ByokConfig>>` 与 CLI 共用请求引擎。在渠道上打开开关——直接入口路由 `Route.byok` 或模型路由 `DeploymentConfig.byok`——并在 `[byok]` 配置凭据来源 `header` 与 `prices: Vec<ByokPrice>`，同时启用 observability 的 enabled/usage；通过 `Observer::on_report` 或 `ReportQueue` 接收包含 `byok`（反映实际选中渠道）、缓存 Token、`estimated_cost`、`cost_currency` 的请求报告。Key 只用于当前请求，不通过 SecretProvider 托管或跨请求缓存。独立网关认证时改用 `x-restai-upstream-key`，不要复用 Authorization。价格缺失或用量不完整时金额为空；记录为 best-effort，不是供应商结算账本。
 
 ## Provider / 多模型 TOML 与模型发现
 
-`GatewayConfig::from_toml(text)?` 可解析与 CLI 相同的 `[[providers]]` + `routes.models` 简写，并展开成既有模型路由；无需修改 Rust `Route` 字段。配置与限制见 [Provider / 模型配置](../../docs/providers-models.md)。
+`GatewayConfig::from_toml(text)?` 可解析与 CLI 相同的 `[[providers]]` + `routes.models` 简写，并展开成既有模型路由；无需修改 Rust `Route` 字段。
 
 `GET /v1/models` 由共享请求引擎实现，也可经 Tower / Axum 挂载使用。它继承 API Key / access / Portal 认证与模型权限；`HostManaged` 模式必须由宿主认证中间件保护。模型列表不是 health 或管理控制面，不会调用模型或预留推理费用。
 
 ## Count Tokens / 本地 Tokenizer
 
-各协议 count tokens 入口同样由共享引擎处理；无需额外 HTTP 挂载规则。`local-tokenizers` Cargo feature 启用 Hugging Face `tokenizer.json` 与 chat template，配置位于 `GatewayConfig.token_counting`；文件必须为绝对路径，或使用 builder 的绝对 `base_dir`。本地 CPU 任务复用实例容量、取消跟踪与热重载快照，不加入 WASM/kernel 依赖。详见 [Token 计数](../../docs/token-counting.md)。
+各协议 count tokens 入口同样由共享引擎处理；无需额外 HTTP 挂载规则。`local-tokenizers` Cargo feature 启用 Hugging Face `tokenizer.json` 与 chat template，配置位于 `GatewayConfig.token_counting`；文件必须为绝对路径，或使用 builder 的绝对 `base_dir`。本地 CPU 任务复用实例容量、取消跟踪与热重载快照，不加入 WASM/kernel 依赖。
 
 ## 原生 WebSocket
 
-`GatewayConfig.websocket` 与 CLI 共用策略和账本；安装内置 Registry 后可挂载原生 Responses/Realtime/Gemini Live。宿主必须保留 HTTP Upgrade 扩展，裸 Hyper 使用 `.with_upgrades()`；升级后的连接会继续固定实例和旧快照，不能用空 101 响应体的完成代替会话完成。范围、计费和示例见 [WebSocket](../../docs/websocket.md)。
+`GatewayConfig.websocket` 与 CLI 共用策略和账本；安装内置 Registry 后可挂载原生 Responses/Realtime/Gemini Live。宿主必须保留 HTTP Upgrade 扩展，裸 Hyper 使用 `.with_upgrades()`；升级后的连接会继续固定实例和旧快照，不能用空 101 响应体的完成代替会话完成。
 
 ### HTTP → WS 语音桥接
 
-`GatewayConfig.speech_bridge` 与 CLI 共享限额和校验。`openai-transcriptions → dashscope-asr-ws` / `openai-speech → dashscope-tts-ws` 使用普通 HTTP 请求，无需宿主支持下游 Upgrade。限制与示例见 [语音桥接](../../docs/speech-bridge.md)。支持 `access.accounting.speech_models` 按 ASR 秒数 / TTS 字符数进行本机持久扣费，与普通请求共用余额；缺失可信终态用量保留冻结。token TPM / Portal 仍不支持，不会用音频字节估算账单。
+`GatewayConfig.speech_bridge` 与 CLI 共享限额和校验。`openai-transcriptions → dashscope-asr-ws` / `openai-speech → dashscope-tts-ws` 使用普通 HTTP 请求，无需宿主支持下游 Upgrade。示例见 [语音桥接配置](../core/examples/speech-bridge.toml)。支持 `access.accounting.speech_models` 按 ASR 秒数 / TTS 字符数进行本机持久扣费，与普通请求共用余额；缺失可信终态用量保留冻结。token TPM / Portal 仍不支持，不会用音频字节估算账单。
 
 ### 原生 WS 实时 ASR/TTS
 
-`dashscope-asr-ws` / `dashscope-tts-ws` 可同时用作客户端和上游协议，直接转发 PCM 音频、识别中间结果与分段 TTS。与 CLI 共用执行器和单位账本，不增加模型专用后端。宿主必须支持 HTTP Upgrade（裸 Hyper `.with_upgrades()`）；详见 [实时语音链路](../../docs/speech-websocket.md)。
+`dashscope-asr-ws` / `dashscope-tts-ws` 可同时用作客户端和上游协议，直接转发 PCM 音频、识别中间结果与分段 TTS。与 CLI 共用执行器和单位账本，不增加模型专用后端。宿主必须支持 HTTP Upgrade（裸 Hyper `.with_upgrades()`）。

@@ -421,6 +421,14 @@ impl RoutingConfig {
                             "incompatible Portal operation/transport channel".into(),
                         ));
                     }
+                    if !entry.portal_models
+                        && entry.client_protocol == "openai-images"
+                        && (d.protocol != "openai-images" || d.model.is_none())
+                    {
+                        return Err(Error::Config(
+                            "local image generation deployments require openai-images and a fixed model".into(),
+                        ));
+                    }
                 }
                 if !ids.contains_key(id.as_str()) || !seen.insert(id) {
                     return Err(Error::Config(

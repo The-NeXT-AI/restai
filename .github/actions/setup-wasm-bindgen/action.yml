@@ -17,7 +17,7 @@ runs:
       shell: bash
       env:
         TOOL_ROOT: ${{ runner.temp }}/restai-wasm-bindgen-cli-0.2.129
-      run: python3 "$GITHUB_ACTION_PATH/../../../scripts/setup_wasm_bindgen.py" --root "$TOOL_ROOT" --version 0.2.129
+      run: python3 "$GITHUB_ACTION_PATH/../../ci/setup_wasm_bindgen.py" --root "$TOOL_ROOT" --version 0.2.129
     - name: Save the verified tool for CI and release jobs
       if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5

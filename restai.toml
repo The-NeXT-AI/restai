@@ -64,7 +64,6 @@ client_protocol = "anthropic"
 models = ["anthropic/claude-sonnet-4-5"]
 
 # Optional NGINX-inspired access/error logs (independent of observability).
-# See docs/logging.md for rotation, syslog and collector integration.
 # [logging.access]
 # enabled = true
 # format = "json"

@@ -1,8 +1,12 @@
+pub mod federation;
+mod live_webrtc;
 mod speech_bridge;
 pub mod websocket;
 use crate::{Error, Result, plugin::Registry};
 use serde::Deserialize;
 pub use speech_bridge::SpeechBridgeConfig;
+pub use live_webrtc::LiveWebRtcConfig;
+pub(crate) use live_webrtc::{SECRETS_PATH as LIVE_SECRETS_PATH, SESSIONS_PATH as LIVE_SESSIONS_PATH};
 use std::{collections::HashSet, net::SocketAddr, path::Path};
 
 /// Default CLI configuration, relative to the current working directory.
@@ -11,7 +15,9 @@ pub const DEFAULT_CONFIG_PATH: &str = "restai.toml";
 #[derive(Debug, Clone, Deserialize)]
 #[serde(remote = "Self", default, deny_unknown_fields)]
 pub struct Config {
+    pub federation: Option<std::sync::Arc<federation::FederationConfig>>,
     pub websocket: crate::websocket::WebSocketConfig,
+    pub live_webrtc: Option<LiveWebRtcConfig>,
     pub speech_bridge: SpeechBridgeConfig,
     pub listen: SocketAddr,
     pub workers: usize,
@@ -88,6 +94,7 @@ impl<'de> serde::Deserialize<'de> for Config {
     {
         let mut value = serde_json::Value::deserialize(deserializer)?;
         simplified::expand(&mut value).map_err(serde::de::Error::custom)?;
+        simplified::apply_upstream_key_overrides(&mut value).map_err(serde::de::Error::custom)?;
         Self::deserialize(value).map_err(serde::de::Error::custom)
     }
 }
@@ -95,7 +102,9 @@ impl<'de> serde::Deserialize<'de> for Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            federation: None,
             websocket: Default::default(),
+            live_webrtc: None,
             speech_bridge: Default::default(),
             listen: "127.0.0.1:8080".parse().expect("literal"),
             workers: 1,
@@ -247,6 +256,11 @@ impl Config {
         {
             *ca = path.parent().unwrap_or_else(|| Path::new(".")).join(&*ca);
         }
+        if let Some(ca) = self.observability.otel.ca_file.as_mut()
+            && ca.is_relative()
+        {
+            *ca = path.parent().unwrap_or_else(|| Path::new(".")).join(&*ca);
+        }
         if let Some(file) = self.observability.report_file.as_mut()
             && file.is_relative()
         {
@@ -279,7 +293,16 @@ impl Config {
         Ok(())
     }
     pub fn validate(&self, registry: &Registry) -> Result<()> {
+        if let Some(federation) = &self.federation {
+            federation.validate(self)?;
+            if federation.imports() {
+                registry.adapter("openai")?;
+            }
+        }
         self.websocket.validate(self)?;
+        if let Some(live) = &self.live_webrtc {
+            live.validate(self)?;
+        }
         self.speech_bridge.validate(self, registry)?;
         crate::access::speech::validate_routes(self, registry)?;
         self.validate_listener(self.listen)?;
@@ -435,7 +458,10 @@ impl Config {
         if self.routes.len() > 1024 {
             return Err(Error::Config("at most 1024 entry routes supported".into()));
         }
-        if self.routes.is_empty() {
+        if self.routes.is_empty()
+            && self.live_webrtc.is_none()
+            && !self.federation.as_ref().is_some_and(|f| f.imports())
+        {
             return Err(Error::Config("at least one route is required".into()));
         }
         crate::access::accounting::video::validate_routes(self, registry)?;
@@ -444,6 +470,7 @@ impl Config {
             if !r.path.starts_with('/')
                 || r.path.contains(['?', '#'])
                 || matches!(r.path.as_str(), "/healthz" | "/readyz" | "/v1/models")
+                || r.path.starts_with(federation::PREFIX)
                 || !matches!(
                     crate::protocol::counting::CountEndpoint::parse(&r.path),
                     Ok(None)
@@ -498,9 +525,11 @@ impl Config {
                         || r.stream.is_some()
                         || !r.filters.is_empty()
                         || (!r.portal_models
+                            && !(r.client_protocol == "openai-images"
+                                && r.upstream_protocol == "openai-images")
                             && self.routing.models.iter().any(|m| m.path == r.path))
                     {
-                        return Err(Error::Config("operation routes require fixed model, no chat filters/stream override/model fallback".into()));
+                        return Err(Error::Config("operation routes require a fixed model and forbid chat filters or stream overrides; only native OpenAI image generation supports local model routing".into()));
                     }
                     if (source.resource()
                         || source.operation == crate::protocol::operations::Operation::VideoList)
@@ -590,6 +619,8 @@ impl Config {
                     .filter_map(|d| d.api_key_env.as_ref()),
             )
             .chain(self.observability.metrics_key_env.iter())
+            .chain(self.live_webrtc.iter().flat_map(|live| live.secret_refs()))
+            .chain(self.federation.iter().flat_map(|f| f.secret_refs()))
         {
             secret(name)?;
         }

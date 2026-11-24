@@ -348,8 +348,6 @@ client_embed ─────────────────── kernel
 原来的 `restai::protocol`、`restai_embed::protocol` 和 `restai_client_embed::protocol` 都是同一个 Rust 类型的 re-export。
 底层协议 API 的时间戳默认 0，需要宿主提供真实时间时用 `encode_response_at` / `stream_encoder_at`；
 现有 Session 的 `created_at` 及 JS 自动时钟行为不变。
-共享架构及迁移说明见 `docs/shared-kernel.md`。
+Responses：启用 `protocol-openai` 后，`compiled_protocols()` 也返回 `openai-responses`；客户端 Session 支持 Responses JSON/SSE 及可表达特性的跨协议转换。multipart/音视频 operation 仍需要宿主传输，不作为聊天 Session 功能。
 
-Responses：启用 `protocol-openai` 后，`compiled_protocols()` 也返回 `openai-responses`；客户端 Session 支持 Responses JSON/SSE 及可表达特性的跨协议转换。multipart/音视频 operation 仍需要宿主传输，不作为聊天 Session 功能。详见 [能力矩阵](../../docs/multimodal.md)。
-
-Gemini Interactions：`protocol-gemini` 另启用 `gemini-interactions`，支持独立 JSON/SSE、文本/函数工具转换和原生 Agent 身份；资源操作需宿主传输。计量/状态/媒体等边界见 [Interactions 支持范围](../../docs/gemini-interactions.md)。
+Gemini Interactions：`protocol-gemini` 另启用 `gemini-interactions`，支持独立 JSON/SSE、文本/函数工具转换和原生 Agent 身份；资源操作需宿主传输。

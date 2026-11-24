@@ -36,6 +36,31 @@ fn routing(s: &mut Catalog) -> &mut CatalogRouting {
 }
 
 #[test]
+fn federation_uses_each_portal_channel_provider_even_when_the_anchor_differs() {
+    let mut source = source();
+    let mut backup = source.providers[0].clone();
+    backup.code = "backup".into();
+    source.providers.push(backup);
+    source.models[1].id = "backup/b".into();
+    source.models[1].provider = "backup".into();
+    routing(&mut source).upstreams[0].model = "backup/b".into();
+    let mut config = config();
+    config.federation = Some(std::sync::Arc::new(
+        toml::from_str("node_id = 'owner'").unwrap(),
+    ));
+    config.apply_portal_catalog(&source).unwrap();
+    let rule = config
+        .routing
+        .models
+        .iter()
+        .find(|r| r.model == "lab/a")
+        .unwrap();
+    let mapping = &config.federation.unwrap().deployment_providers;
+    assert_eq!(mapping[&rule.deployments[0]], "backup");
+    assert_eq!(mapping[&rule.deployments[1]], "lab");
+}
+
+#[test]
 fn portal_routes_keep_order_overrides_and_anchor_billing_without_changing_defaults() {
     let mut c = config();
     c.apply_portal_catalog(&source()).unwrap();

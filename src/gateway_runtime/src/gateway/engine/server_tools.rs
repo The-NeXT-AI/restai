@@ -89,6 +89,10 @@ impl PreparedGateway {
         budget.resize(reserved)?;
         let life = slot.as_mut().expect("MCP lifecycle");
         life.server_tool_run = true;
+        #[cfg(feature = "otel")]
+        if let Some(o) = life.observation.as_ref().and_then(|o| o.otel.as_ref()) {
+            o.multiple();
+        }
         life.server_tool_resources = Some(Box::new(RunResources {
             _permit: permit,
             _budget: budget,
@@ -103,6 +107,10 @@ impl PreparedGateway {
         }
         life.ctx.state.advance(Phase::Connecting)?;
         let stream = self.routes[index].config.stream.unwrap_or(request.stream);
+        #[cfg(feature = "otel")]
+        if let Some(o) = life.observation.as_ref().and_then(|o| o.otel.as_ref()) {
+            o.stream(stream);
+        }
         let timeout_ms = selection.profile.max_run_timeout_ms;
         let request_id = life.ctx.id.to_string();
         let include_usage = request.include_usage;
@@ -431,6 +439,16 @@ impl PreparedGateway {
             if let Some(d) = &mut attempt.deployment {
                 d.observe(&trusted, true)?;
             }
+            #[cfg(feature = "otel")]
+            if let Some(call) = life
+                .observation
+                .as_ref()
+                .and_then(|o| o.otel.as_ref())
+                .and_then(|o| o.current())
+            {
+                call.usage(&trusted, true);
+                call.finish();
+            }
             // The paid attempt is now known. Later tools/encoding/cancellation cannot invalidate this charge.
             attempt.phase = Phase::Completed;
             if let Some(a) = &mut attempt.access {
@@ -560,12 +578,15 @@ impl PreparedGateway {
         }
         let response = self
             .send_inference(
-                route,
+                InferenceTarget {
+                    route,
+                    credential: life.byok_active.then_some(life.byok.as_ref()).flatten(),
+                    http: http_policy::RequestChanges::default(),
+                },
                 chain,
                 false,
-                life.observation.as_ref().and_then(|o| o.report.trace),
+                life.observation.as_mut(),
                 attempt.access.as_ref().and_then(|a| a.correlation()),
-                life.byok_active.then_some(life.byok.as_ref()).flatten(),
             )
             .await?;
         if let Some(a) = &mut attempt.access {

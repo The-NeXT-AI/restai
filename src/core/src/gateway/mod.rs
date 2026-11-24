@@ -129,7 +129,7 @@ impl Gateway {
     pub(crate) async fn flush_telemetry(&self) {
         let _ = self
             .engine
-            .flush_telemetry(Duration::from_millis(100))
+            .flush_telemetry(self.engine.telemetry_shutdown_timeout())
             .await;
     }
     pub fn metrics(&self) -> String {
@@ -215,10 +215,10 @@ impl Gateway {
         mut listener: Connections,
         stop: CancellationToken,
     ) -> Result<()> {
-        source
-            .current()
-            .config
-            .validate_listener(listener.local_addr()?)?;
+        let gateway = source.current();
+        gateway.config.validate_listener(listener.local_addr()?)?;
+        gateway.engine.start_federation();
+        drop(gateway);
         let mut tasks = JoinSet::new();
         loop {
             tokio::select! {

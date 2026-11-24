@@ -170,7 +170,9 @@ fn config(url: &str, protocol: Protocol) -> GatewayConfig {
         filters: vec![],
         portal_models: false,
     });
-    c.websocket.models.push(policy(protocol));
+    if protocol != Protocol::OpenaiLive {
+        c.websocket.models.push(policy(protocol));
+    }
     c.stream_idle_timeout_secs = 5;
     c.max_stream_secs = 10;
     c.heartbeat_secs = 1;
@@ -369,6 +371,7 @@ async fn funded_roundtrip(protocol: Protocol, drop_early: bool) -> (Value, PathB
             return;
         }
         match protocol {
+            Protocol::OpenaiLive => unreachable!("Live does not use token accounting"),
             Protocol::OpenaiResponsesWs=>send(&mut ws,json!({"type":"response.completed","response":{"id":"response-1","usage":response_usage()}})).await,
             Protocol::OpenaiRealtime=>send(&mut ws,json!({"type":"response.done","response":{"id":"response-1","status":"completed","usage":realtime_usage()}})).await,
             Protocol::GeminiLive=>{
@@ -399,6 +402,7 @@ async fn funded_roundtrip(protocol: Protocol, drop_early: bool) -> (Value, PathB
     let (mut ws, response) = tokio_tungstenite::connect_async(req).await.unwrap();
     assert_eq!(response.status(), 101);
     match protocol {
+        Protocol::OpenaiLive => unreachable!("Live does not use token accounting"),
         Protocol::OpenaiResponsesWs => {
             send(&mut ws, json!({"type":"response.create","input":"hi"})).await
         }
@@ -551,6 +555,32 @@ fn config_rejects_missing_prices_conflicting_bindings_and_insecure_transport() {
         .insert(Modality::Audio, "99999999999999999".into());
     assert!(x.validate(&Registry::builtins()).is_err());
 }
+
+#[test]
+fn openai_live_does_not_shrink_existing_default_admission_limits() {
+    use crate::integrations::native;
+    let mut c = config("ws://127.0.0.1:9/vendor", Protocol::OpenaiRealtime)
+        .legacy(&AuthPolicy::HostManaged);
+    c.routes[0].api_key_env = None;
+    let before = native::prepare(c.clone(), Registry::builtins(), native::resources(&c), None).unwrap();
+    c.routes.push(crate::Route {
+        path: "/v1/live/sessions".into(),
+        client_protocol: "openai-live".into(),
+        upstream_protocol: "openai-live".into(),
+        upstream_url: "wss://api.openai.com/v1/live/sessions".into(),
+        upstream_model: Some("gpt-live-1".into()),
+        api_key_env: None,
+        byok: false,
+        stream: None,
+        filters: vec![],
+        portal_models: false,
+    });
+    let after = native::prepare(c.clone(), Registry::builtins(), native::resources(&c), None).unwrap();
+    assert_eq!(before.reading_limit, after.reading_limit);
+    assert_eq!(before.route_limit, after.route_limit);
+    assert_eq!(before.upstream_limit, after.upstream_limit);
+}
+
 #[test]
 fn server_usage_violations_never_get_a_completion_refund() {
     let mut m = meter(Protocol::OpenaiResponsesWs);

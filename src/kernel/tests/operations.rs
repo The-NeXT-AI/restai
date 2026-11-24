@@ -228,3 +228,49 @@ fn native_json_conversion_rejects_nonobjects_instead_of_panicking() {
         assert!(convert_json_request(s, s, &value, "m").is_err());
     }
 }
+
+#[cfg(feature = "protocol-openai")]
+#[test]
+fn dashscope_retrieval_preserves_legacy_wire_and_response_shapes() {
+    let openai = spec("openai-embeddings");
+    let embeddings = spec("dashscope-embeddings");
+    let prompt = json!({"model":"public","input":["hello"],"dimensions":2});
+    assert_eq!(
+        convert_json_request(openai, embeddings, &prompt, "qwen3-vl-embedding").unwrap(),
+        json!({"model":"qwen3-vl-embedding","input":{"contents":[{"text":"hello"}]},"parameters":{"dimension":2}})
+    );
+    let output = json!({"output":{"embeddings":[{"index":0,"type":"text","embedding":[0.25,-0.5]}]},"usage":{"input_tokens":3}});
+    assert_eq!(
+        convert_json_response(embeddings, openai, &output, &prompt, "qwen3-vl-embedding").unwrap(),
+        json!({"object":"list","model":"qwen3-vl-embedding","data":[{"object":"embedding","index":0,"embedding":[0.25,-0.5]}],"usage":{"prompt_tokens":3,"total_tokens":3}})
+    );
+    for invalid in [
+        json!({"input":["a","b"]}),
+        json!({"input":"a","encoding_format":"base64"}),
+    ] {
+        assert!(convert_json_request(openai, embeddings, &invalid, "qwen3-vl-embedding").is_err());
+    }
+
+    let cohere = spec("cohere-rerank");
+    let rerank = spec("dashscope-rerank");
+    let query = json!({"query":"q","documents":[{"text":"a"},"b"],"return_documents":true});
+    assert_eq!(
+        convert_json_request(cohere, rerank, &query, "qwen3-vl-rerank").unwrap(),
+        json!({"model":"qwen3-vl-rerank","input":{"query":"q","documents":["a","b"]},"parameters":{"top_n":2,"return_documents":true}})
+    );
+    let results = json!([{"index":1,"relevance_score":0.9,"document":{"text":"b"}}]);
+    let output = json!({"output":{"results":results},"usage":{"input_tokens":4}});
+    assert_eq!(
+        convert_json_response(rerank, cohere, &output, &query, "qwen3-vl-rerank").unwrap(),
+        json!({"results":results,"meta":{"billed_units":{"input_tokens":4}}})
+    );
+    assert!(
+        convert_json_request(
+            cohere,
+            rerank,
+            &json!({"query":"q","documents":["a"],"top_n":2}),
+            "qwen3-vl-rerank"
+        )
+        .is_err()
+    );
+}

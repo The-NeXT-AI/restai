@@ -73,3 +73,19 @@ fn request_observation_benchmark() {
         samples.len()
     );
 }
+
+#[cfg(not(feature = "otel"))]
+#[test]
+fn otel_configuration_requires_compiled_feature() {
+    let mut c = crate::config::Config::default();
+    c.observability.enabled = true;
+    c.observability.trace_context = true;
+    c.observability.otel.enabled = true;
+    assert!(
+        c.observability
+            .validate(&c)
+            .unwrap_err()
+            .to_string()
+            .contains("otel Cargo feature")
+    );
+}

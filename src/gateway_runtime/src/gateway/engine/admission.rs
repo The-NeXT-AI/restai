@@ -79,6 +79,9 @@ impl RequestTicket {
                 Ok(local.cloned())
             }
             Self::Portal(t) => {
+                if protocol == crate::protocol::realtime::Protocol::OpenaiLive && !byok {
+                    return Err(Error::Unsupported("Portal GPT-Live requires BYOK".into()));
+                }
                 t.admit_transport_runtime(protocol.name(), name, true)?;
                 if byok {
                     Ok(None)

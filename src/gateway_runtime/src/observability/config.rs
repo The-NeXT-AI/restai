@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ObservabilityConfig {
+    pub otel: super::OtelConfig,
     pub enabled: bool,
     pub trace_context: bool,
     /// Parse trusted usage even without accounting. Off preserves opaque paths.
@@ -21,6 +22,7 @@ pub struct ObservabilityConfig {
 impl Default for ObservabilityConfig {
     fn default() -> Self {
         Self {
+            otel: Default::default(),
             enabled: false,
             trace_context: false,
             usage: false,
@@ -35,6 +37,7 @@ impl Default for ObservabilityConfig {
 }
 impl ObservabilityConfig {
     pub(crate) fn validate(&self, c: &crate::config::Config) -> Result<()> {
+        self.otel.validate(self)?;
         if (self.trace_context
             || self.usage
             || self.metrics_path.is_some()

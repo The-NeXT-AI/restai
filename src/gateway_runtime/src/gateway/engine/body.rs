@@ -12,7 +12,49 @@ use http_body::Frame;
 use http_body_util::{BodyExt, Full, StreamBody};
 use std::{convert::Infallible, io::IoSlice, pin::Pin};
 
-pub type WireBody = Body<Output>;
+// Keep the optional log handle small and inline. Wrapping a boxed WireBody in
+// another boxed AccessBody used to allocate a ~248-byte object per response.
+// Field order matters: engine body drops before the final access/error log.
+pub struct WireBody {
+    inner: Body<Output>,
+    access: Option<crate::logging::RequestLog>,
+}
+impl From<Body<Output>> for WireBody {
+    fn from(inner: Body<Output>) -> Self {
+        Self {
+            inner,
+            access: None,
+        }
+    }
+}
+impl WireBody {
+    pub(crate) fn with_access(mut self, log: crate::logging::RequestLog) -> Self {
+        assert!(self.access.is_none(), "one access lifecycle per response");
+        self.access = Some(log);
+        self
+    }
+}
+impl http_body::Body for WireBody {
+    type Data = Output;
+    type Error = crate::Error;
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Output>>>> {
+        let this = self.get_mut();
+        let frame = Pin::new(&mut this.inner).poll_frame(cx);
+        if let Some(log) = &mut this.access {
+            log.observe_frame(&frame, this.inner.is_end_stream());
+        }
+        frame
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
 type Frames = Pin<Box<dyn Stream<Item = Result<Frame<Output>>> + Send>>;
 
 // Buffered/known-length outputs box one request lifetime. Unknown-length media
@@ -97,6 +139,16 @@ impl Drop for OperationLifetime {
 struct BufferedLifetime {
     life: Lifecycle,
     _owner: Option<PooledBytes>,
+}
+#[cfg(feature = "otel")]
+impl Output {
+    pub(crate) fn telemetry_snapshot(&self) -> BufferChain {
+        let mut chain = BufferChain::default();
+        for segment in self.chain.shared_segments() {
+            chain.push(segment);
+        }
+        chain
+    }
 }
 impl From<Bytes> for Output {
     fn from(bytes: Bytes) -> Self {
@@ -208,12 +260,13 @@ impl Iterator for EventBatches<'_> {
 }
 
 pub(crate) fn frames(s: impl Stream<Item = Result<Frame<Output>>> + Send + 'static) -> WireBody {
-    StreamBody::new(Box::pin(s) as Frames).boxed_unsync()
+    StreamBody::new(Box::pin(s) as Frames).boxed_unsync().into()
 }
 pub(crate) fn full(data: Bytes) -> WireBody {
     Full::new(Output::from(data))
         .map_err(|never: Infallible| match never {})
         .boxed_unsync()
+        .into()
 }
 pub(super) fn catalog_body(bytes: Bytes, budget: super::limits::BodyLease) -> WireBody {
     let output = Output {
@@ -225,6 +278,7 @@ pub(super) fn catalog_body(bytes: Bytes, budget: super::limits::BodyLease) -> Wi
     Full::new(output)
         .map_err(|never: Infallible| match never {})
         .boxed_unsync()
+        .into()
 }
 pub(super) fn json_body(output: Bytes, owner: Option<PooledBytes>, life: Lifecycle) -> WireBody {
     let output = Output {
@@ -237,6 +291,7 @@ pub(super) fn json_body(output: Bytes, owner: Option<PooledBytes>, life: Lifecyc
     Full::new(output)
         .map_err(|never: Infallible| match never {})
         .boxed_unsync()
+        .into()
 }
 
 /// Known-length, opaque same-protocol JSON can bypass full-body buffering.
@@ -273,14 +328,24 @@ pub(super) fn raw_json(
                 }
             };
             if chunk.is_empty() { continue; }
+            #[cfg(feature="otel")]
+            if let Some(owned) = life.as_mut().unwrap().observation.as_mut().and_then(|o| o.owned.as_mut()) { owned.bytes(&chunk); }
             if chunk.len() as u64 > remaining {
                 life.as_mut().unwrap().ctx.state.advance(Phase::Failed)?;
                 Err::<(), _>(crate::Error::Protocol("upstream Content-Length mismatch".into()))?;
             }
-            if let Some(o)=&mut life.as_mut().unwrap().observation{o.chunk(chunk.len(),false);}
+            if let Some(o)=&mut life.as_mut().unwrap().observation{
+                o.chunk(chunk.len(),false);
+                #[cfg(feature="otel")]
+                if let Some(owned)=&mut o.owned {owned.usage_chunk(&chunk);} else if let Some(otel)=&o.otel {otel.usage_chunk(&chunk);}
+            }
             remaining -= chunk.len() as u64;
             let mut output = Output::from(chunk);
             if remaining == 0 {
+                let finished = life.as_mut().expect("request lifecycle");
+                finished.upstream_complete = true;
+                #[cfg(feature="otel")]
+                if let Some(o) = &mut finished.observation { o.end_upstream(true, false); }
                 output.lifetime = Some(OutputLifetime::Buffered(Box::new(BufferedLifetime { life: life.take().unwrap(), _owner: None })));
             }
             yield Frame::data(output);

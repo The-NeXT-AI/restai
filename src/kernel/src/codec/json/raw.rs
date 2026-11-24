@@ -346,9 +346,220 @@ impl Scanner<'_> {
         Ok(())
     }
 }
+/// Recognize a single-choice text delta without constructing a JSON tape.
+/// `None` is NOT an error: escaped keys, duplicate semantic fields, extensions
+/// and non-text deltas must use the caller's general parser. A successful match
+/// validates the ENTIRE input, including opaque metadata and string escapes.
+/// No content or token usage is retained, decoded, or estimated here.
+pub fn text_delta(input: &[u8]) -> Option<bool> {
+    scan_text_delta(input).map(|(text, _)| text)
+}
+
+/// Worker-local, fixed-size validated syntax cache. Only a previously validated
+/// prefix/suffix around ONE text string is cached, never the text itself. A hit
+/// still validates the entire new string (escapes, surrogate pairs and UTF-8).
+/// Changing metadata, duplicate/escaped keys or additional fields miss the cache
+/// and use the full recognizer. It is independent of protocol/config/identity.
+pub struct TextDeltaCache {
+    syntax: [u8; 512],
+    prefix: usize,
+    suffix: usize,
+}
+impl Default for TextDeltaCache {
+    fn default() -> Self {
+        Self {
+            syntax: [0; 512],
+            prefix: 0,
+            suffix: 0,
+        }
+    }
+}
+impl TextDeltaCache {
+    pub fn observe(&mut self, input: &[u8]) -> Option<bool> {
+        if self.prefix != 0
+            && input.len() >= self.prefix + self.suffix + 2
+            && input.starts_with(&self.syntax[..self.prefix])
+            && input.ends_with(&self.syntax[self.prefix..self.prefix + self.suffix])
+        {
+            let value = &input[self.prefix..input.len() - self.suffix];
+            // Reuse the routing scanner's complete JSON string validator.
+            let mut s = Scanner {
+                input: value,
+                pos: 0,
+                model: None,
+                stream: None,
+                usage: None,
+                usage_span: None,
+                options_span: None,
+                options_seen: false,
+                end: 0,
+                members: 0,
+                need_model: false,
+            };
+            let span = s.string().ok()?;
+            s.ws();
+            if s.pos != value.len() {
+                return None;
+            }
+            simdutf8::basic::from_utf8(value).ok()?;
+            return Some(span.len() > 2);
+        }
+        let (text, span) = scan_text_delta(input)?;
+        if let Some(span) = span {
+            let suffix = input.len() - span.end;
+            if span.start + suffix <= self.syntax.len() {
+                self.syntax[..span.start].copy_from_slice(&input[..span.start]);
+                self.syntax[span.start..span.start + suffix].copy_from_slice(&input[span.end..]);
+                self.prefix = span.start;
+                self.suffix = suffix;
+            }
+        }
+        Some(text)
+    }
+}
+
+fn scan_text_delta(input: &[u8]) -> Option<(bool, Option<Range<usize>>)> {
+    let mut s = Scanner {
+        input,
+        pos: 0,
+        model: None,
+        stream: None,
+        usage: None,
+        usage_span: None,
+        options_span: None,
+        options_seen: false,
+        end: 0,
+        members: 0,
+        need_model: false,
+    };
+    let mut span = None;
+    let mut values = 0;
+    let text = s.text_object(0, &mut span, &mut values)?;
+    s.ws();
+    if s.pos != input.len() {
+        return None;
+    }
+    simdutf8::basic::from_utf8(input).ok()?;
+    Some((text, if values == 1 { span } else { None }))
+}
+impl Scanner<'_> {
+    // Root -> one choice -> delta. The small allowlists exclude every field
+    // with additional scope/tool/usage semantics. Unknown shapes fall back.
+    fn text_object(
+        &mut self,
+        level: usize,
+        span: &mut Option<Range<usize>>,
+        values: &mut u8,
+    ) -> Option<bool> {
+        self.consume(b'{').ok()?;
+        let mut fields = 0u8;
+        let mut text = false;
+        self.ws();
+        if self.input.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Some(false);
+        }
+        loop {
+            let key = self.string().ok()?;
+            let key = &self.input[key.start + 1..key.end - 1];
+            self.consume(b':').ok()?;
+            self.ws();
+            let bit = match (level, key) {
+                (0, b"choices") | (1, b"delta") => 1,
+                (2, b"content") => 2,
+                (2, b"refusal") => 4,
+                (
+                    0,
+                    b"id"
+                    | b"object"
+                    | b"created"
+                    | b"model"
+                    | b"system_fingerprint"
+                    | b"service_tier",
+                )
+                | (1, b"index" | b"finish_reason" | b"logprobs")
+                | (2, b"role") => 0,
+                _ => return None,
+            };
+            if bit != 0 && fields & bit != 0 {
+                return None;
+            }
+            fields |= bit;
+            match (level, bit) {
+                (0, 1) => {
+                    self.consume(b'[').ok()?;
+                    self.ws();
+                    if self.input.get(self.pos) == Some(&b']') {
+                        self.pos += 1;
+                    } else {
+                        text = self.text_object(1, span, values)?;
+                        // More than one choice has mixed scope; use general parse.
+                        self.consume(b']').ok()?;
+                    }
+                }
+                (1, 1) => text = self.text_object(2, span, values)?,
+                (2, 2 | 4) => {
+                    *values += 1;
+                    if self.input.get(self.pos) == Some(&b'n') {
+                        self.literal(b"null").ok()?;
+                    } else {
+                        let value = self.string().ok()?;
+                        text |= value.len() > 2;
+                        *span = Some(value);
+                    }
+                }
+                _ => {
+                    // Numeric metadata must also fit the general SIMD parser.
+                    // Complex/large numeric metadata is left to that parser;
+                    // the routing scanner deliberately accepts wider numbers.
+                    match self.input.get(self.pos) {
+                        Some(b'"') => {
+                            self.string().ok()?;
+                        }
+                        Some(b'n') => self.literal(b"null").ok()?,
+                        Some(b't') => self.literal(b"true").ok()?,
+                        Some(b'f') => self.literal(b"false").ok()?,
+                        Some(b'-' | b'0'..=b'9') => {
+                            let start = self.pos;
+                            self.number().ok()?;
+                            let raw = &self.input[start..self.pos];
+                            if raw.len() > 15
+                                || raw.iter().any(|b| !b.is_ascii_digit() && *b != b'-')
+                            {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            self.ws();
+            match self.input.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Some(text);
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
 pub fn scan<'a>(input: &'a [u8], path_model: Option<&'a str>) -> Result<Metadata<'a>> {
     scan_inner(input, path_model, false)
 }
+
+/// Select the explicit JSON model, or use the route's default when it is omitted.
+pub fn model_or<'a>(input: &'a [u8], default: &'a str) -> Result<Cow<'a, str>> {
+    let metadata = scan_inner(input, None, true)?;
+    Ok(if metadata.model_span.is_some() {
+        metadata.model
+    } else {
+        Cow::Borrowed(default)
+    })
+}
+
 fn scan_inner<'a>(
     input: &'a [u8],
     path_model: Option<&'a str>,
@@ -726,5 +937,71 @@ impl Scanner<'_> {
             spans[i] = Some(start..self.pos);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod text_delta_tests {
+    use super::*;
+    #[test]
+    fn text_delta_validates_strings_metadata_and_complete_document() {
+        for (input, expected) in [
+            (r#"{"choices":[{"delta":{"content":"hi"}}]}"#, Some(true)),
+            (
+                r#"{"choices":[{"delta":{"content":"","refusal":"no"}}]}"#,
+                Some(true),
+            ),
+            (
+                r#"{"choices":[{"delta":{"content":null,"role":"assistant"}}]}"#,
+                Some(false),
+            ),
+            (r#"{"choices":[]}"#, Some(false)),
+            (
+                r#"{"choices":[{"delta":{"content":"\n\u4e16\u754c"}}],"id":"r","model":"m","created":1}"#,
+                Some(true),
+            ),
+            (
+                r#"{"choices":[{"delta":{"content":"hi","content":""}}]}"#,
+                None,
+            ),
+            (
+                r#"{"choices":[{"delta":{"content":"hi","tool_calls":[]}}]}"#,
+                None,
+            ),
+            (
+                r#"{"choices":[{"delta":{"reasoning_content":"thinking"}}]}"#,
+                None,
+            ),
+            (r#"{"choices":[{"delta":{"con\u0074ent":"hi"}}]}"#, None),
+            (
+                r#"{"choices":[{"delta":{"content":"hi"}},{"delta":{"content":"b"}}]}"#,
+                None,
+            ),
+            (
+                r#"{"choices":[{"delta":{"content":"hi"}}],"usage":{}}"#,
+                None,
+            ),
+            (
+                r#"{"choices":[{"delta":{"content":"hi"}}],"error":null}"#,
+                None,
+            ),
+            (r#"{"choices":[{"delta":{"content":"\uD800"}}]}"#, None),
+            (r#"{"choices":[{"delta":{"content":"hi"}}],"id":01}"#, None),
+            (
+                r#"{"choices":[{"delta":{"content":"hi"}}],"id":1e999}"#,
+                None,
+            ),
+            (
+                r#"{"choices":[{"delta":{"content":"hi"}}],"id":999999999999999999999999999999}"#,
+                None,
+            ),
+            (r#"{"choices":[{"delta":{"content":"hi"}}]} trailing"#, None),
+        ] {
+            assert_eq!(text_delta(input.as_bytes()), expected, "{input}");
+        }
+        assert_eq!(
+            text_delta(b"{\"choices\":[{\"delta\":{\"content\":\"\xff\"}}]}"),
+            None
+        );
     }
 }

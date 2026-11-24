@@ -1,6 +1,15 @@
 //! Optional observation, bounded reports and asynchronous file export.
 //! No per-token exporter I/O or additional shared quota work.
 mod config;
+#[cfg(feature = "otel")]
+pub(crate) mod otel;
+mod otel_config;
+#[cfg(feature = "otel")]
+pub use otel::{OtelSignalStatus, OtelStatus};
+pub use otel_config::{
+    IncomingContext, OtelConfig, OtelMetricsConfig, OtelPerformanceConfig, OtelTracesConfig,
+    TtftMode,
+};
 mod file;
 pub mod logging;
 mod metrics;

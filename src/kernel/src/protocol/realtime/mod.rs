@@ -18,6 +18,7 @@ pub enum Protocol {
     OpenaiRealtime,
     OpenaiResponsesWs,
     GeminiLive,
+    OpenaiLive,
 }
 impl Protocol {
     pub fn name(self) -> &'static str {
@@ -25,6 +26,7 @@ impl Protocol {
             Self::OpenaiRealtime => "openai-realtime",
             Self::OpenaiResponsesWs => "openai-responses-ws",
             Self::GeminiLive => "gemini-live",
+            Self::OpenaiLive => "openai-live",
         }
     }
     pub fn can_convert(self, target: Self) -> bool {
@@ -36,15 +38,18 @@ impl Protocol {
     }
     pub fn enabled(self) -> bool {
         match self {
-            Self::OpenaiRealtime | Self::OpenaiResponsesWs => cfg!(feature = "protocol-openai"),
+            Self::OpenaiRealtime | Self::OpenaiResponsesWs | Self::OpenaiLive => {
+                cfg!(feature = "protocol-openai")
+            }
             Self::GeminiLive => cfg!(feature = "protocol-gemini"),
         }
     }
-    pub fn all() -> [Self; 3] {
+    pub fn all() -> [Self; 4] {
         [
             Self::OpenaiRealtime,
             Self::OpenaiResponsesWs,
             Self::GeminiLive,
+            Self::OpenaiLive,
         ]
     }
     pub fn parse(name: &str) -> Option<Self> {

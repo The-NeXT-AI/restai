@@ -109,6 +109,13 @@ async fn wait_events(events: &Arc<Mutex<Vec<String>>>, needle: &str) {
     .await
     .unwrap();
 }
+fn plugin_request(protocol: Protocol) -> Value {
+    match protocol {
+        Protocol::GeminiLive => json!({"setup":{"model":"model"}}),
+        Protocol::OpenaiLive => json!({"type":"session.start","session":{"model":"model"}}),
+        _ => json!({"type":"response.create"}),
+    }
+}
 #[tokio::test]
 async fn websocket_rust_hooks_cover_all_protocols_and_reverse_lifecycle() {
     for protocol in Protocol::all() {
@@ -116,7 +123,15 @@ async fn websocket_rust_hooks_cover_all_protocols_and_reverse_lifecycle() {
         let addr = listener.local_addr().unwrap();
         let provider = tokio::spawn(async move {
             let (s, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+            let mut ws = accept_hdr_async(s, move |request: &WsRequest, response: WsResponse| {
+                if protocol == Protocol::OpenaiLive {
+                    assert_eq!(request.headers()["authorization"], "Bearer provider-secret");
+                    assert!(request.uri().query().is_none());
+                }
+                Ok(response)
+            })
+            .await
+            .unwrap();
             let v = next_json(&mut ws).await;
             assert_eq!(
                 if protocol == Protocol::GeminiLive {
@@ -126,7 +141,7 @@ async fn websocket_rust_hooks_cover_all_protocols_and_reverse_lifecycle() {
                 },
                 &json!(["a", "b"])
             );
-            send(&mut ws, json!({"payload":"reply"})).await;
+            send(&mut ws, json!({"type":"info","payload":"reply"})).await;
             let _ = ws.next().await;
         });
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -145,15 +160,7 @@ async fn websocket_rust_hooks_cover_all_protocols_and_reverse_lifecycle() {
         let g = custom(c, r).await;
         let (url, host) = host(g.clone()).await;
         let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-        send(
-            &mut ws,
-            if protocol == Protocol::GeminiLive {
-                json!({"setup":{"model":"model"}})
-            } else {
-                json!({"type":"response.create"})
-            },
-        )
-        .await;
+        send(&mut ws, plugin_request(protocol)).await;
         assert_eq!(next_json(&mut ws).await["trace"], json!(["a", "b"]));
         let _ = ws.close(None).await;
         provider.await.unwrap();
@@ -486,7 +493,7 @@ async fn websocket_js_only_exports_install_and_isolate_on_all_protocols() {
                     },
                     &json!(1)
                 );
-                send(&mut ws, json!({"reply":true})).await;
+                send(&mut ws, json!({"type":"info","reply":true})).await;
                 let _ = ws.next().await;
             }
         });
@@ -496,15 +503,7 @@ async fn websocket_js_only_exports_install_and_isolate_on_all_protocols() {
         let (url, host) = host(g.clone()).await;
         for _ in 0..2 {
             let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-            send(
-                &mut ws,
-                if protocol == Protocol::GeminiLive {
-                    json!({"setup":{"model":"model"}})
-                } else {
-                    json!({"type":"response.create"})
-                },
-            )
-            .await;
+            send(&mut ws, plugin_request(protocol)).await;
             let v = next_json(&mut ws).await;
             assert_eq!(v["plugin"], 2);
             assert_eq!(v["model"], "model");

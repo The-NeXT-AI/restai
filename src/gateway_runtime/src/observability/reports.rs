@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering::Relaxed},
 };
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct RequestReport {
     pub request_id: u64,
     pub route: Arc<str>,
@@ -67,7 +67,10 @@ impl ReportQueue {
         self.queue.pop()
     }
     pub(crate) fn record_drop(&self) {
-        self.dropped.fetch_add(1, Relaxed);
+        self.record_drops(1);
+    }
+    pub(crate) fn record_drops(&self, count: usize) {
+        self.dropped.fetch_add(count as u64, Relaxed);
     }
     pub fn len(&self) -> usize {
         self.queue.len()

@@ -34,14 +34,14 @@ src/
 资源按实例创建，不是进程全局单例。原生 CLI 的跨 worker/reload 准入由入口共享 Resources；
 嵌入实例的 clone/reload 同样保留自己的资源、凭据快照和输出所有权。
 
-认证/限流/本机 escrow：见仓库 `docs/access.md` 与 `src/core/examples/access.toml`。新 `GatewayConfig.access` 使用 `Arc<AccessConfig>`，不与旧 `.auth(...)` 同时设置；未配置时保持原行为。
+认证/限流/本机 escrow：见 [配置示例](../core/examples/access.toml)。新 `GatewayConfig.access` 使用 `Arc<AccessConfig>`，不与旧 `.auth(...)` 同时设置；未配置时保持原行为。
 
-模型路由/共享供应商准入位于 `governance/routing/`；可选指标/trace/有界观测导出位于 `observability/`。计量请求证明仅由 kernel 的 protocol/metering.rs 持有；原生层维护配额/资金生命周期。完整边界与扩展入口见仓库 `docs/gateway-v2.md`。CLI 另外提供 /readyz 与显式配置、独立鉴权的 metrics；embed 由宿主挂载管理接口。
+模型路由/共享供应商准入位于 `governance/routing/`；可选指标/trace/有界观测导出位于 `observability/`。计量请求证明仅由 kernel 的 protocol/metering.rs 持有；原生层维护配额/资金生命周期。CLI 另外提供 /readyz 与显式配置、独立鉴权的 metrics；embed 由宿主挂载管理接口。
 
-完整目录职责、API/feature 边界和测试入口见 [源码结构说明](../../docs/source-layout.md)。历史 `src/config.rs.orig` 是用户备份，不参与编译，本次保留不动。
+历史 `src/config.rs.orig` 是用户备份，不参与编译，本次保留不动。
 
-Responses、图片/音频/视频等原生 endpoint 及有限跨协议转换统一位于共享内核与 `gateway/engine/operations.rs`；能力与资源归属/媒体计费限制见 [多模态矩阵](../../docs/multimodal.md)。
+Responses、图片/音频/视频等原生 endpoint 及有限跨协议转换统一位于共享内核与 `gateway/engine/operations.rs`。
 
-`storage/` 提供显式配置的 S3 兼容媒体传输：受限音频预签名 PUT、流式转写与视频 multipart/签名下载链接；见 [S3 媒体接入](../../docs/s3-media.md)。
+`storage/` 提供显式配置的 S3 兼容媒体传输：受限音频预签名 PUT、流式转写与视频 multipart/签名下载链接。
 
-原生 WebSocket/Realtime 会话与 HTTP 引擎并列，位于 `gateway/engine/websocket/`；纯模态 usage/价格在 kernel，整会话冻结与持久记录复用 access/accounting。仅支持已审核厂商身份与显式范围，见 [WebSocket](../../docs/websocket.md)。
+原生 WebSocket/Realtime 会话与 HTTP 引擎并列，位于 `gateway/engine/websocket/`；纯模态 usage/价格在 kernel，整会话冻结与持久记录复用 access/accounting。

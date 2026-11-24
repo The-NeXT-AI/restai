@@ -1,5 +1,5 @@
 //! Task-oriented speech WS and HTTP bridge protocol. No networking or codec processes.
-//! Protocol sources and deliberately restricted HTTP mapping: docs/speech-bridge.md.
+//! Protocol framing and deliberately restricted HTTP mapping.
 mod streaming;
 use super::multipart;
 use crate::{Error, Result};

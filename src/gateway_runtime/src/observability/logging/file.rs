@@ -7,6 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Amortize file writes on busy sinks (especially VM/bind-mounted volumes).
+// Queue capacity and periodic flush/rotation limits are still independent.
+const FILE_BUFFER_BYTES: usize = 128 * 1024;
+
 pub(super) struct RotatingFile {
     path: PathBuf,
     writer: Option<BufWriter<File>>,
@@ -22,7 +26,7 @@ impl RotatingFile {
         let bytes = file.metadata()?.len();
         Ok(Self {
             path,
-            writer: Some(BufWriter::new(file)),
+            writer: Some(BufWriter::with_capacity(FILE_BUFFER_BYTES, file)),
             bytes,
             opened: Instant::now(),
             max_bytes,
@@ -34,7 +38,7 @@ impl RotatingFile {
         self.flush()?;
         let file = open(&self.path)?;
         self.bytes = file.metadata()?.len();
-        self.writer = Some(BufWriter::new(file));
+        self.writer = Some(BufWriter::with_capacity(FILE_BUFFER_BYTES, file));
         self.opened = Instant::now();
         Ok(())
     }

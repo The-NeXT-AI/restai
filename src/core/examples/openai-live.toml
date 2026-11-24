@@ -1,0 +1,10 @@
+listen = "127.0.0.1:8080"
+gateway_api_key_env = "RESTAI_API_KEY"
+
+[[routes]]
+path = "/v1/live/sessions"
+client_protocol = "openai-live"
+upstream_protocol = "openai-live"
+upstream_url = "wss://api.openai.com/v1/live/sessions"
+upstream_model = "gpt-live-1"
+api_key_env = "OPENAI_API_KEY"

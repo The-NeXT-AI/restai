@@ -37,6 +37,10 @@ impl SecretProvider for MapSecrets {
 }
 pub(crate) struct ResolvedSecrets(HashMap<String, String>);
 impl ResolvedSecrets {
+    #[cfg(feature = "otel")]
+    pub(crate) fn from_entries(entries: Vec<(String, String)>) -> Self {
+        Self(entries.into_iter().collect())
+    }
     pub(crate) fn environment_registry(
         &mut self,
         registry: &crate::plugin::Registry,
@@ -113,6 +117,16 @@ impl ResolvedSecrets {
             .iter()
             .filter_map(|d| d.api_key_env.as_ref())
             .chain(config.observability.metrics_key_env.iter())
+            .chain(config.live_webrtc.iter().flat_map(|live| live.secret_refs()))
+            .chain(config.federation.iter().flat_map(|f| f.secret_refs()))
+            .chain(
+                config
+                    .observability
+                    .otel
+                    .headers
+                    .values()
+                    .filter(|_| config.observability.otel.enabled),
+            )
         {
             if !values.contains_key(reference) {
                 values.insert(reference.clone(), crate::config::secret(reference)?);
@@ -159,6 +173,16 @@ impl ResolvedSecrets {
                     .filter_map(|d| d.api_key_env.as_ref()),
             )
             .chain(config.observability.metrics_key_env.iter())
+            .chain(config.live_webrtc.iter().flat_map(|live| live.secret_refs()))
+            .chain(config.federation.iter().flat_map(|f| f.secret_refs()))
+            .chain(
+                config
+                    .observability
+                    .otel
+                    .headers
+                    .values()
+                    .filter(|_| config.observability.otel.enabled),
+            )
         {
             if values.contains_key(reference) {
                 continue;

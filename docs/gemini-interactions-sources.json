@@ -1,9 +1,0 @@
-{
-  "checked_at": "2026-10-18",
-  "sources": [
-    {"url": "https://ai.google.dev/static/api/interactions.openapi.json", "sha256": "901d2a659084705d57ffabf3401762a062fbd1de79c84553902142a8b0582e76", "scope": "Interactions steps schema; lifecycle/step SSE; model and agent inputs; usage"},
-    {"url": "https://ai.google.dev/api/interactions-api", "scope": "Official REST/API reference"},
-    {"url": "https://ai.google.dev/gemini-api/docs/interactions-overview", "scope": "Overview and native state/agent capabilities"}
-  ],
-  "limitations": "Mutable official URLs; local tests do not certify live vendor models. No paid inference was called."
-}

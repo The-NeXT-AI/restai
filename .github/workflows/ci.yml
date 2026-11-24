@@ -43,9 +43,9 @@ jobs:
           df -h .
           free -h
       - name: Verify reviewed protocol fixture bytes
-        run: python scripts/check_protocol_fixtures.py
+        run: python .github/ci/check_protocol_fixtures.py
       - name: Run Python regressions including Windows-style checkout
-        run: python -m unittest discover -s scripts -p "test_*.py"
+        run: python -m unittest discover -s .github/ci -p "test_*.py"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
       - name: Test Portal WAL compaction and durable MCP shutdown
@@ -53,6 +53,8 @@ jobs:
           cargo test --locked -p restai-gateway-runtime --all-features --lib governance::portal::tests
           cargo test --locked -p restai --all-features --test server_tools server_tools_portal_durable_per_round_before_tools_or_client_success -- --exact
       - run: cargo test --locked --workspace --all-features --all-targets
+      - name: Verify opt-in OpenTelemetry HTTP and performance contracts
+        run: cargo test --locked -p restai-gateway-runtime --no-default-features --features protocols,otel observability::otel -- --test-threads=1
       - run: cargo test --locked --no-default-features --all-targets
       - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       - run: cargo test --locked -p restai --test tokenizer_features
@@ -72,8 +74,8 @@ jobs:
           RESTAI_GATEWAY_KEY: local-gateway-test
           RESTAI_S3_ACCESS_KEY_ID: local-test-access
           RESTAI_S3_SECRET_ACCESS_KEY: local-only-test-secret
-      - run: python scripts/smoke.py
-      - run: python scripts/gateway_features_smoke.py
+      - run: python .github/ci/smoke.py
+      - run: python .github/ci/gateway_features_smoke.py
       - name: Report Linux runner resources after checks
         if: always() && runner.os == 'Linux'
         run: |
@@ -155,7 +157,7 @@ jobs:
         with:
           cache-bin: false
       - run: cargo fetch --locked
-      - run: python3 scripts/check_shared_boundaries.py
+      - run: python3 .github/ci/check_shared_boundaries.py
       - run: cargo check --locked -p restai-kernel -p restai-client-embed --all-features --target wasm32-unknown-unknown
       - run: cargo check --locked -p restai-kernel -p restai-client-embed --no-default-features --features wasm --target wasm32-unknown-unknown
       - uses: ./.github/actions/setup-wasm-bindgen

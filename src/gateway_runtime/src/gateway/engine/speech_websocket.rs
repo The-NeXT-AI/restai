@@ -52,7 +52,7 @@ impl PreparedGateway {
         self: Arc<Self>,
         index: usize,
         mut req: Request<B>,
-        mut observation: Option<crate::telemetry::Observation>,
+        observation: &mut Option<crate::telemetry::Observation>,
         observer: Option<Arc<dyn crate::Observer>>,
         id: u64,
     ) -> Result<Response<WireBody>>
@@ -183,6 +183,22 @@ impl PreparedGateway {
                 .headers_mut()
                 .insert(key.clone(), value.clone());
         }
+        #[cfg(feature = "otel")]
+        let otel_call = observation.as_ref().and_then(|o| o.otel.as_ref()).map(|o| {
+            o.begin(
+                &http::Method::GET,
+                &route.urls[0],
+                &route.config.upstream_protocol,
+                false,
+                self.config.max_event_bytes,
+            )
+        });
+        #[cfg(feature = "otel")]
+        if let Some(trace) = otel_call.as_ref().and_then(|c| c.trace()) {
+            upstream_request
+                .headers_mut()
+                .insert("traceparent", trace.header());
+        }
         let stop = req
             .extensions()
             .get::<crate::websocket::Shutdown>()
@@ -204,6 +220,16 @@ impl PreparedGateway {
             result = dialing => result.map_err(|_| Error::Timeout("speech WS upstream handshake"))?
                 .map_err(|_| failure())?,
         };
+        #[cfg(feature = "otel")]
+        if let Some(call) = &otel_call {
+            call.headers(101);
+            call.end(true);
+            call.finish();
+        }
+        #[cfg(feature = "otel")]
+        if let Some(o) = observation.as_ref().and_then(|o| o.otel.as_ref()) {
+            o.websocket();
+        }
         let upgrade = hyper::upgrade::on(&mut req);
         let owner = req
             .extensions()
@@ -228,7 +254,7 @@ impl PreparedGateway {
         ] {
             context.state.advance(phase)?;
         }
-        if let Some(o) = &mut observation {
+        if let Some(o) = observation.as_mut() {
             o.report.status = 101;
             o.report.client_model = Some(public_model.as_str().into());
             o.report.metering_model = route.metering_model.clone();
@@ -250,6 +276,7 @@ impl PreparedGateway {
             .as_ref()
             .and_then(RequestTicket::delegation_stop)
             .unwrap_or_default();
+        let mut observation = observation.take();
         tokio::spawn(async move {
             let (_permit, _scopes, _budget, _activity, _owner, _connection) =
                 (permit, scopes, budget, activity, owner, connection);

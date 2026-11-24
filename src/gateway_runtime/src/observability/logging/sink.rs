@@ -1,4 +1,6 @@
-use super::{LogLevel, LogOutput, LogTarget, config::same_file, file::RotatingFile};
+use super::{
+    LogLevel, LogOutput, LogTarget, config::same_file, file::RotatingFile, record::Record,
+};
 use crate::{Error, Result};
 use serde::Serialize;
 use std::{
@@ -6,7 +8,10 @@ use std::{
     net::UdpSocket,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
+        },
         mpsc::{self, SyncSender},
     },
     time::{Duration, Instant},
@@ -25,59 +30,121 @@ struct Counters {
     dropped: AtomicU64,
     errors: AtomicU64,
 }
+// Bounded queue storage deliberately trades memory for zero per-record heap
+// allocation in the single-sink producer. Boxing Owned would undo that benefit.
+#[allow(clippy::large_enum_variant)]
 enum Message {
-    Record(Arc<[u8]>, LogLevel),
+    Owned(Record),
+    Record(Arc<Record>),
+    #[cfg(test)]
+    Raw(Arc<[u8]>, LogLevel),
     Flush(SyncSender<bool>),
 }
+// Keep short polling while busy so the network worker rarely has to wake the
+// writer. A truly idle sink (often the error log) parks until first publication
+// or its configured maintenance deadline rather than polling forever.
+const IDLE_POLL: Duration = Duration::from_micros(50);
+const HOT_IDLE_POLLS: u8 = 8;
+struct Queue {
+    messages: crossbeam_queue::ArrayQueue<Message>,
+    closed: AtomicBool,
+    parked: AtomicBool,
+}
 pub(super) struct Worker {
-    tx: SyncSender<Message>,
+    queue: Arc<Queue>,
+    thread: std::thread::Thread,
     counters: Arc<Counters>,
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.queue.closed.store(true, Release);
+        self.thread.unpark();
+    }
 }
 impl Worker {
     fn start(mut sink: Sink, capacity: usize, flush_ms: u64) -> Result<Arc<Self>> {
-        let (tx, rx) = mpsc::sync_channel(capacity);
+        let queue = Arc::new(Queue {
+            messages: crossbeam_queue::ArrayQueue::new(capacity),
+            closed: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
+        });
+        let pending = queue.clone();
         let counters = Arc::new(Counters::default());
         counters.healthy.store(true, Relaxed);
         let stats = counters.clone();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("restai-log-sink".into())
             .spawn(move || {
+                let mut scratch = Vec::with_capacity(1024);
                 let interval = Duration::from_millis(flush_ms);
                 let mut next_flush = Instant::now() + interval;
+                let mut hot = 0;
                 loop {
-                    match rx.recv_timeout(next_flush.saturating_duration_since(Instant::now())) {
-                        Ok(Message::Record(bytes, level)) => {
-                            let ok = sink.write(&bytes, level).is_ok();
-                            if !ok {
-                                stats.dropped.fetch_add(1, Relaxed);
-                            }
-                            update(&stats, ok);
-                        }
-                        Ok(Message::Flush(done)) => {
-                            let ok = sink.flush().is_ok();
-                            update(&stats, ok);
-                            let _ = done.try_send(ok);
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            update(&stats, sink.flush().is_ok());
+                    let mut processed = false;
+                    for _ in 0..256 {
+                        let Some(message) = pending.messages.pop() else {
                             break;
-                        }
+                        };
+                        processed = true;
+                        process(&mut sink, &mut scratch, &stats, message);
+                    }
+                    // All producers are gone, so an empty queue is the exact
+                    // terminal barrier. Preserve final buffered output on drop.
+                    if pending.closed.load(Acquire) && pending.messages.is_empty() {
+                        update(&stats, sink.flush().is_ok());
+                        break;
                     }
                     if Instant::now() >= next_flush {
                         update(&stats, sink.refresh().is_ok());
                         next_flush = Instant::now() + interval;
                     }
+                    if processed {
+                        hot = HOT_IDLE_POLLS;
+                    } else if hot != 0 {
+                        hot -= 1;
+                        std::thread::park_timeout(
+                            IDLE_POLL.min(next_flush.saturating_duration_since(Instant::now())),
+                        );
+                    } else {
+                        // Publish the park intent before checking the queue a
+                        // second time. ArrayQueue's SeqCst tail publication and
+                        // the producer's subsequent load close the idle race.
+                        pending.parked.store(true, SeqCst);
+                        if pending.messages.is_empty() && !pending.closed.load(Acquire) {
+                            std::thread::park_timeout(
+                                next_flush.saturating_duration_since(Instant::now()),
+                            );
+                        }
+                        pending.parked.store(false, Relaxed);
+                    }
                 }
             })
             .map_err(Error::Io)?;
-        Ok(Arc::new(Self { tx, counters }))
+        Ok(Arc::new(Self {
+            queue,
+            thread: handle.thread().clone(),
+            counters,
+        }))
     }
-    pub fn push(&self, bytes: Arc<[u8]>, level: LogLevel) {
-        if bytes.len() > MAX_RECORD_BYTES
-            || self.tx.try_send(Message::Record(bytes, level)).is_err()
-        {
+    fn publish(&self, message: Message) {
+        if self.queue.messages.push(message).is_err() {
             self.counters.dropped.fetch_add(1, Relaxed);
+        } else if self.queue.parked.load(SeqCst) {
+            self.thread.unpark();
+        }
+    }
+    pub fn push_owned(&self, record: Record) {
+        self.publish(Message::Owned(record));
+    }
+    pub fn push(&self, record: Arc<Record>) {
+        self.publish(Message::Record(record));
+    }
+    #[cfg(test)]
+    fn push_bytes(&self, bytes: Arc<[u8]>, level: LogLevel) {
+        if bytes.len() > MAX_RECORD_BYTES {
+            self.counters.dropped.fetch_add(1, Relaxed);
+        } else {
+            self.publish(Message::Raw(bytes, level));
         }
     }
     pub fn status(&self) -> LogSinkStatus {
@@ -91,9 +158,12 @@ impl Worker {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut message = Message::Flush(tx);
         loop {
-            match self.tx.try_send(message) {
-                Ok(()) => break,
-                Err(mpsc::TrySendError::Full(m)) if tokio::time::Instant::now() < deadline => {
+            match self.queue.messages.push(message) {
+                Ok(()) => {
+                    self.thread.unpark();
+                    break;
+                }
+                Err(m) if tokio::time::Instant::now() < deadline => {
                     message = m;
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
@@ -110,6 +180,37 @@ impl Worker {
         }
     }
 }
+fn process(sink: &mut Sink, scratch: &mut Vec<u8>, stats: &Counters, message: Message) {
+    match message {
+        Message::Owned(record) => write_record(sink, scratch, stats, &record),
+        Message::Record(record) => write_record(sink, scratch, stats, &record),
+        #[cfg(test)]
+        Message::Raw(bytes, level) => {
+            let ok = sink.write(&bytes, level).is_ok();
+            if !ok {
+                stats.dropped.fetch_add(1, Relaxed);
+            }
+            update(stats, ok);
+        }
+        Message::Flush(done) => {
+            let ok = sink.flush().is_ok();
+            update(stats, ok);
+            let _ = done.try_send(ok);
+        }
+    }
+}
+fn write_record(sink: &mut Sink, scratch: &mut Vec<u8>, stats: &Counters, record: &Record) {
+    if let Some(bytes) = record.encode(scratch) {
+        let ok = sink.write(bytes, record.level()).is_ok();
+        if !ok {
+            stats.dropped.fetch_add(1, Relaxed);
+        }
+        update(stats, ok);
+    } else {
+        stats.dropped.fetch_add(1, Relaxed);
+    }
+}
+
 fn update(stats: &Counters, ok: bool) {
     stats.healthy.store(ok, Relaxed);
     if !ok {
@@ -325,7 +426,135 @@ impl StateBank {
 
 #[cfg(test)]
 mod tests {
+    use super::super::record::{Event, FormatProbe};
     use super::*;
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+    impl Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn isolated_records_progress_without_flush_and_last_drop_drains_fifo() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let worker = Worker::start(
+            Sink::Stream(Box::new(Captured(captured.clone()))),
+            128,
+            60_000,
+        )
+        .unwrap();
+        let idle_deadline = Instant::now() + Duration::from_secs(2);
+        while !worker.queue.parked.load(SeqCst) && Instant::now() < idle_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(worker.queue.parked.load(SeqCst));
+        worker.push_bytes(Arc::from(&b"first\n"[..]), LogLevel::Info);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while captured.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(captured.lock().unwrap().as_slice(), b"first\n");
+        let mut expected = b"first\n".to_vec();
+        for i in 0..64 {
+            let line = format!("{i}\n");
+            expected.extend_from_slice(line.as_bytes());
+            worker.push_bytes(Arc::from(line.into_bytes()), LogLevel::Info);
+        }
+        assert_eq!(worker.status().dropped, 0);
+        drop(worker);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while captured.lock().unwrap().len() < expected.len() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(*captured.lock().unwrap(), expected);
+    }
+    #[tokio::test]
+    async fn formatting_is_background_and_slow_formatter_does_not_block_producers() {
+        let producer = std::thread::current().id();
+        let (entered, ready) = mpsc::sync_channel(1);
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let probe: Arc<FormatProbe> = Arc::new(move |out| {
+            assert_ne!(std::thread::current().id(), producer);
+            assert_eq!(std::thread::current().name(), Some("restai-log-sink"));
+            let _ = entered.try_send(());
+            let _ = wait.lock().unwrap().recv();
+            out.write_all(b"formatted\n")
+        });
+        let worker = Worker::start(Sink::Stream(Box::new(io::sink())), 1, 100).unwrap();
+        let record = Arc::new(Record::new(Event::Probe(probe), false));
+        worker.push(record.clone());
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        let started = Instant::now();
+        for _ in 0..10000 {
+            worker.push(record.clone());
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(worker.status().dropped > 0);
+        assert!(
+            !worker
+                .flush(tokio::time::Instant::now() + Duration::from_millis(20))
+                .await
+        );
+        drop(release);
+        assert!(
+            worker
+                .flush(tokio::time::Instant::now() + Duration::from_secs(1))
+                .await
+        );
+    }
+    #[tokio::test]
+    async fn fanout_formats_once_in_background_and_reuses_identical_bytes() {
+        let a = Arc::new(Mutex::new(Vec::new()));
+        let b = Arc::new(Mutex::new(Vec::new()));
+        let first = Worker::start(Sink::Stream(Box::new(Captured(a.clone()))), 4, 100).unwrap();
+        let second = Worker::start(Sink::Stream(Box::new(Captured(b.clone()))), 4, 100).unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let count = calls.clone();
+        let producer = std::thread::current().id();
+        let probe: Arc<FormatProbe> = Arc::new(move |out| {
+            assert_ne!(std::thread::current().id(), producer);
+            count.fetch_add(1, Relaxed);
+            out.write_all(b"{\"event\":\"shared\"}\n")
+        });
+        let record = Arc::new(Record::new(Event::Probe(probe), true));
+        first.push(record.clone());
+        second.push(record);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert!(first.flush(deadline).await && second.flush(deadline).await);
+        assert_eq!(calls.load(Relaxed), 1);
+        assert_eq!(*a.lock().unwrap(), *b.lock().unwrap());
+        assert_eq!(a.lock().unwrap().as_slice(), b"{\"event\":\"shared\"}\n");
+    }
+    #[tokio::test]
+    async fn formatter_overflow_and_failure_drop_whole_records_without_poisoning_sink() {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let worker =
+            Worker::start(Sink::Stream(Box::new(Captured(bytes.clone()))), 8, 100).unwrap();
+        let huge: Arc<FormatProbe> = Arc::new(|out| {
+            out.write_all(b"partial")?;
+            out.write_all(&[b'x'; MAX_RECORD_BYTES])
+        });
+        let broken: Arc<FormatProbe> = Arc::new(|_| Err(io::Error::other("format failure")));
+        let valid: Arc<FormatProbe> = Arc::new(|out| out.write_all(b"whole\n"));
+        for probe in [huge, broken, valid] {
+            worker.push(Arc::new(Record::new(Event::Probe(probe), false)));
+        }
+        assert!(
+            worker
+                .flush(tokio::time::Instant::now() + Duration::from_secs(1))
+                .await
+        );
+        assert_eq!(bytes.lock().unwrap().as_slice(), b"whole\n");
+        let status = worker.status();
+        assert!(status.healthy);
+        assert_eq!(status.dropped, 2);
+        assert_eq!(status.write_errors, 0);
+    }
     struct Stalled {
         entered: SyncSender<()>,
         release: mpsc::Receiver<()>,
@@ -343,7 +572,7 @@ mod tests {
     #[tokio::test]
     async fn slow_sink_never_blocks_producers_or_flush_deadline() {
         let (entered, ready) = mpsc::sync_channel(1);
-        let (release, wait) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
         let worker = Worker::start(
             Sink::Stream(Box::new(Stalled {
                 entered,
@@ -353,11 +582,11 @@ mod tests {
             100,
         )
         .unwrap();
-        worker.push(Arc::from(&b"first\n"[..]), LogLevel::Info);
+        worker.push_bytes(Arc::from(&b"first\n"[..]), LogLevel::Info);
         ready.recv_timeout(Duration::from_secs(1)).unwrap();
         let start = Instant::now();
         for _ in 0..10000 {
-            worker.push(Arc::from(&b"line\n"[..]), LogLevel::Info);
+            worker.push_bytes(Arc::from(&b"line\n"[..]), LogLevel::Info);
         }
         assert!(start.elapsed() < Duration::from_secs(1));
         assert!(worker.status().dropped > 0);
@@ -380,8 +609,8 @@ mod tests {
     #[tokio::test]
     async fn failed_sink_is_observable_and_oversized_records_are_dropped_intact() {
         let worker = Worker::start(Sink::Stream(Box::new(Broken)), 4, 100).unwrap();
-        worker.push(Arc::from(vec![b'x'; MAX_RECORD_BYTES + 1]), LogLevel::Error);
-        worker.push(Arc::from(&b"error\n"[..]), LogLevel::Error);
+        worker.push_bytes(Arc::from(vec![b'x'; MAX_RECORD_BYTES + 1]), LogLevel::Error);
+        worker.push_bytes(Arc::from(&b"error\n"[..]), LogLevel::Error);
         assert!(
             !worker
                 .flush(tokio::time::Instant::now() + Duration::from_secs(1))

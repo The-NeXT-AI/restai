@@ -2,19 +2,21 @@
 mod access;
 mod config;
 mod file;
+mod record;
 mod sink;
 #[cfg(test)]
 mod tests;
 use crate::Result;
 pub use access::RequestLog;
-pub(crate) use access::RequestLogState;
+pub(crate) use access::{RequestLogState, request_id_header};
 pub use config::{
     AccessFormat, AccessLogConfig, ErrorFormat, ErrorLogConfig, LogLevel, LogOutput, LogTarget,
     LoggingConfig,
 };
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 pub use sink::LogSinkStatus;
 pub(crate) use sink::StateBank;
+use std::io::{self, Write};
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -24,21 +26,29 @@ pub struct Logs {
     config: LoggingConfig,
     access: Vec<Arc<sink::Worker>>,
     error: Vec<Arc<sink::Worker>>,
+    slots: Option<crossbeam_queue::ArrayQueue<Box<access::AccessSlot>>>,
 }
 #[derive(Serialize)]
-struct ErrorRecord<'a> {
+struct ErrorRecord {
     log_type: &'static str,
     time_unix_ms: u64,
     level: LogLevel,
-    target: &'a str,
+    target: String,
     message: String,
     request_id: Option<u64>,
     status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(serialize_with = "serialize_hex")]
+    trace_id: Option<[u8; 16]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(serialize_with = "serialize_hex")]
+    span_id: Option<[u8; 8]>,
 }
 impl Logs {
     pub(crate) fn prepare(config: &LoggingConfig, bank: &StateBank) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             config: config.clone(),
+            slots: (config.access.enabled || config.error.enabled).then(access::slot_pool),
             access: if config.access.enabled {
                 bank.prepare(&config.access.output)?
             } else {
@@ -66,6 +76,17 @@ impl Logs {
         request_id: Option<u64>,
         status: Option<u16>,
     ) {
+        self.error_context(level, target, message, request_id, status, None);
+    }
+    pub(crate) fn error_context(
+        &self,
+        level: LogLevel,
+        target: &str,
+        message: &str,
+        request_id: Option<u64>,
+        status: Option<u16>,
+        trace: Option<crate::telemetry::TraceContext>,
+    ) {
         if !self.error_enabled(level) {
             return;
         }
@@ -73,26 +94,19 @@ impl Logs {
             log_type: "error",
             time_unix_ms: now_ms(),
             level,
-            target: bounded(target, 256),
+            target: bounded(target, 256).into(),
             message: bounded(message, 2048).into(),
             request_id,
             status,
+            trace_id: trace.map(|t| t.trace_id),
+            span_id: trace.map(|t| t.span_id),
         };
-        let bytes = match self.config.error.format {
-            ErrorFormat::Json => json_line(&record),
-            ErrorFormat::Text => format!(
-                "{} [{}] {}: {} request_id={} status={}\n",
-                record.time_unix_ms,
-                level.as_str(),
-                escaped(record.target),
-                escaped(&record.message),
-                request_id.map_or_else(|| "-".into(), |v| v.to_string()),
-                status.map_or_else(|| "-".into(), |v| v.to_string())
-            )
-            .into_bytes(),
-        };
-        emit(&self.error, bytes, level);
+        emit(
+            &self.error,
+            record::Event::Error(record, self.config.error.format),
+        );
     }
+
     pub fn status(&self) -> Vec<LogSinkStatus> {
         self.access
             .iter()
@@ -109,16 +123,58 @@ impl Logs {
         ok
     }
 }
-fn emit(workers: &[Arc<sink::Worker>], bytes: Vec<u8>, level: LogLevel) {
-    let bytes: Arc<[u8]> = bytes.into();
-    for worker in workers {
-        worker.push(bytes.clone(), level);
+impl ErrorRecord {
+    fn write<W: Write>(&self, format: ErrorFormat, out: &mut W) -> io::Result<()> {
+        match format {
+            ErrorFormat::Json => write_json(out, self),
+            ErrorFormat::Text => writeln!(
+                out,
+                "{} [{}] {}: {} request_id={} status={}",
+                self.time_unix_ms,
+                self.level.as_str(),
+                escaped(&self.target),
+                escaped(&self.message),
+                self.request_id
+                    .map_or_else(|| "-".into(), |v| v.to_string()),
+                self.status.map_or_else(|| "-".into(), |v| v.to_string())
+            ),
+        }
     }
 }
-fn json_line(record: &impl Serialize) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec(record).expect("log record serialization");
-    bytes.push(b'\n');
-    bytes
+fn emit(workers: &[Arc<sink::Worker>], event: record::Event) {
+    if workers.is_empty() {
+        return;
+    }
+    if let [worker] = workers {
+        worker.push_owned(record::Record::new(event, false));
+        return;
+    }
+    let record = Arc::new(record::Record::new(event, true));
+    for worker in workers {
+        worker.push(record.clone());
+    }
+}
+fn write_json<W: Write>(out: &mut W, record: &impl Serialize) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, record).map_err(io::Error::other)?;
+    out.write_all(b"\n")
+}
+fn serialize_hex<S: Serializer, const N: usize>(
+    id: &Option<[u8; N]>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match id {
+        Some(id) => {
+            // Trace/span IDs fit this stack buffer; never build temporary hex Strings.
+            let mut encoded = [b'0'; 32];
+            if let Some(out) = encoded.get_mut(..id.len() * 2) {
+                super::trace::hex_into(id, out);
+                serializer.serialize_str(std::str::from_utf8(out).expect("ASCII hex"))
+            } else {
+                serializer.serialize_str(&super::trace::hex_string(id))
+            }
+        }
+        None => serializer.serialize_none(),
+    }
 }
 fn now_ms() -> u64 {
     SystemTime::now()

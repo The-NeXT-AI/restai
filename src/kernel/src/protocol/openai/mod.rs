@@ -27,6 +27,10 @@ impl Adapter {
     }
 }
 impl ProtocolAdapter for Adapter {
+    fn text_delta_has_no_usage(&self) -> bool {
+        true
+    }
+
     fn decode_response_observed_buffer(
         &self,
         input: &mut [u8],

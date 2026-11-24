@@ -707,6 +707,21 @@ impl PreparedRouting {
     fn group_for<'a>(models: &'a HashMap<String, Group>, model: &str) -> Option<&'a Group> {
         models.get(model).or_else(|| models.get("*"))
     }
+    pub(crate) fn exact_candidates(
+        &self,
+        index: usize,
+        model: &str,
+    ) -> impl Iterator<Item = usize> + '_ {
+        self.groups
+            .get(&index)
+            .and_then(|models| models.get(model))
+            .into_iter()
+            .flat_map(|group| match group.strategy {
+                Strategy::Fixed(index) => &group.deployments[index..=index],
+                _ => &group.deployments[..],
+            })
+            .map(|id| self.deployments[*id].route)
+    }
     pub(crate) fn count_candidates(
         &self,
         index: usize,

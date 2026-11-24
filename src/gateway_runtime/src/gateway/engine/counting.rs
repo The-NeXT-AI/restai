@@ -269,7 +269,7 @@ impl PreparedGateway {
             .as_deref()
             .unwrap_or(&model)
             .to_owned();
-        let (tokens, backend) = if let Some(tokenizer) = local {
+        let (tokens, backend, http_response) = if let Some(tokenizer) = local {
             let job = self
                 .resources
                 .json_jobs
@@ -297,12 +297,16 @@ impl PreparedGateway {
             })
             .await
             .map_err(|_| Error::Protocol("tokenizer count task failed".into()))??;
-            (tokens, "local-tokenizer")
+            (
+                tokens,
+                "local-tokenizer",
+                http_policy::ResponseChanges::default(),
+            )
         } else {
             let _permit = permit;
             let _scope = scope;
             let _upstream = route.upstream_admission.acquire(self.upstream_limit)?;
-            let url = remote.expect("selected count backend");
+            let mut url = remote.expect("selected count backend");
             // Static keys and BYOK are never allowed to migrate to another origin.
             if url.origin() != route.urls[0].origin() {
                 return Err(Error::Config(
@@ -310,7 +314,20 @@ impl PreparedGateway {
                 ));
             }
             let key = route.byok.then_some(credential.as_ref()).flatten();
-            let headers = route.request_headers(key)?.into_owned();
+            let exchange = route.http_policy.as_ref().map(|_| {
+                http_policy::Exchange::new(
+                    route,
+                    endpoint.protocol.name(),
+                    &parts.uri,
+                    &parts.headers,
+                )
+            });
+            let mut headers = route.request_headers(key)?.into_owned();
+            if let Some(exchange) = &exchange {
+                let changes = exchange.request(&url)?;
+                changes.apply_query(&mut url);
+                changes.apply_headers(&mut headers);
+            }
             let job = self
                 .resources
                 .json_jobs
@@ -346,6 +363,23 @@ impl PreparedGateway {
             .await
             .map_err(|_| Error::Protocol("count request conversion task failed".into()))??;
             let outbound_len = output.len();
+            #[cfg(feature = "otel")]
+            let call = parts
+                .extensions
+                .get::<crate::telemetry::otel::RequestObservation>()
+                .map(|o| {
+                    o.begin(
+                        &http::Method::POST,
+                        &url,
+                        &route.config.upstream_protocol,
+                        false,
+                        self.config.max_event_bytes,
+                    )
+                });
+            #[cfg(feature = "otel")]
+            if let Some(trace) = call.as_ref().and_then(|c| c.trace()) {
+                headers.insert("traceparent", trace.header());
+            }
             let (client, lease) = self.http.select(&url, route.pools[0].as_ref());
             let response = timeout(
                 Duration::from_secs(self.config.upstream_header_timeout_secs),
@@ -361,7 +395,26 @@ impl PreparedGateway {
             .map_err(|_| Error::Timeout("upstream token count headers"))?
             .map_err(Error::http)?;
             let response = transport::UpstreamResponse::new(response, lease);
+            #[cfg(feature = "otel")]
+            let response = response.with_observation(call);
+            let http_response = exchange
+                .as_ref()
+                .map(|exchange| exchange.response(response.status(), response.headers()))
+                .unwrap_or_default();
             if !response.status().is_success() {
+                if exchange.is_some() {
+                    let client = self.registry.adapter(endpoint.protocol.name())?;
+                    return Ok(self
+                        .upstream_error_reply(
+                            response,
+                            route,
+                            key,
+                            client.as_ref(),
+                            http_response,
+                            Some(&parts.headers),
+                        )
+                        .await);
+                }
                 return Err(self.upstream_error(response, route, key).await);
             }
             if response
@@ -393,7 +446,7 @@ impl PreparedGateway {
             let response: Value = crate::json::from_slice(&received)
                 .map_err(|_| Error::Protocol("invalid upstream count-token JSON".into()))?;
             let tokens = counting::upstream_tokens(&route.config.upstream_protocol, &response)?;
-            (tokens, "upstream")
+            (tokens, "upstream", http_response)
         };
         let output = crate::json::to_vec(&endpoint.protocol.response(tokens))?;
         if output.len() > self.config.max_response_bytes {
@@ -401,12 +454,14 @@ impl PreparedGateway {
         }
         let mut response_budget = self.resources.bodies.lease();
         response_budget.resize(output.len())?;
-        Ok(Response::builder()
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::CACHE_CONTROL, "no-store")
-            .header("x-restai-token-count-source", backend)
-            .header(header::CONTENT_LENGTH, output.len())
-            .body(body::catalog_body(Bytes::from(output), response_budget))
-            .expect("static count response"))
+        Ok(http_response.apply(
+            Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header("x-restai-token-count-source", backend)
+                .header(header::CONTENT_LENGTH, output.len())
+                .body(body::catalog_body(Bytes::from(output), response_budget))
+                .expect("static count response"),
+        ))
     }
 }

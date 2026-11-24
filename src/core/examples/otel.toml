@@ -1,0 +1,53 @@
+# Build with: cargo build --locked --release --features otel
+# Local mock: cargo run --locked --example mock_upstream
+# Collector: configure an OTLP HTTP receiver on 127.0.0.1:4318.
+listen = "127.0.0.1:8080"
+workers = 2
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "anthropic"
+upstream_url = "http://127.0.0.1:9090/v1/messages"
+upstream_model = "mock-model"
+
+[observability]
+enabled = true
+trace_context = true
+usage = true
+
+[observability.otel]
+enabled = true
+protocol = "http/protobuf"
+endpoint = "http://127.0.0.1:4318"
+service_name = "restai-gateway"
+read_environment = false
+export_timeout_ms = 3000
+shutdown_timeout_ms = 3000
+
+# SecretProvider reference; the value must include the complete authentication
+# scheme, for example: export RESTAI_OTEL_AUTHORIZATION='Bearer ...'
+# [observability.otel.headers]
+# authorization = "RESTAI_OTEL_AUTHORIZATION"
+
+[observability.otel.resource_attributes]
+"deployment.environment.name" = "development"
+
+[observability.otel.traces]
+enabled = true
+incoming_context = "ignore"
+sampler = "parentbased_traceidratio"
+sample_ratio = 0.1
+max_pending_spans = 4096
+max_export_batch_size = 256
+scheduled_delay_ms = 1000
+
+[observability.otel.metrics]
+enabled = true
+export_interval_ms = 15000
+max_cardinality = 4096
+
+[observability.otel.performance]
+ttft_mode = "observe_stream"
+token_rates = true
+generation_rates = true

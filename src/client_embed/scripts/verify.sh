@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 packages=(-p restai-kernel -p restai-client-embed -p restai-client-embed-ffi)
-python3 scripts/check_shared_boundaries.py
+python3 .github/ci/check_shared_boundaries.py
 cargo fmt "${packages[@]}" -- --check
 cargo clippy --locked "${packages[@]}" --all-features --all-targets -- -D warnings
 cargo clippy --locked "${packages[@]}" --no-default-features --all-targets -- -D warnings

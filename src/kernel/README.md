@@ -58,13 +58,9 @@ src/
 ```sh
 cargo test --locked -p restai-kernel --all-features
 cargo check --locked -p restai-kernel --all-features --target wasm32-unknown-unknown
-python3 scripts/check_shared_boundaries.py
+python3 .github/ci/check_shared_boundaries.py
 ```
 
-完整分层与性能验证说明见仓库 `docs/shared-kernel.md`。
+`protocol-openai` 同时启用 `openai-responses`；媒体 operation 的实际 HTTP/上传传输由宿主负责，不能直接放进聊天 Session。
 
-完整目录职责与本轮验证见 [源码结构说明](../../docs/source-layout.md)。
-
-Responses 与 typed media/operation 纯转换能力见 [多模态矩阵](../../docs/multimodal.md)。`protocol-openai` 同时启用 `openai-responses`；媒体 operation 的实际 HTTP/上传传输由宿主负责，不能直接放进聊天 Session。
-
-Gemini Interactions：`protocol-gemini` 另启用 `gemini-interactions`，支持独立 JSON/SSE、文本/函数工具转换和原生 Agent 身份；资源操作需宿主传输。计量/状态/媒体等边界见 [Interactions 支持范围](../../docs/gemini-interactions.md)。
+Gemini Interactions：`protocol-gemini` 另启用 `gemini-interactions`，支持独立 JSON/SSE、文本/函数工具转换和原生 Agent 身份；资源操作需宿主传输。

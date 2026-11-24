@@ -209,6 +209,7 @@ impl Meter {
             }
         }
         match self.protocol {
+            Protocol::OpenaiLive => unreachable!("GPT-Live has its own session relay"),
             Protocol::OpenaiRealtime => {
                 let kind = v["type"]
                     .as_str()
@@ -482,6 +483,7 @@ impl Meter {
             ));
         }
         match self.protocol {
+            Protocol::OpenaiLive => unreachable!("GPT-Live has its own session relay"),
             Protocol::OpenaiRealtime | Protocol::OpenaiResponsesWs => {
                 let terminal = if self.protocol == Protocol::OpenaiRealtime {
                     v["type"] == "response.done"

@@ -164,6 +164,13 @@ pub trait ProtocolAdapter: Send + Sync {
         record.observe(self.name(), input)
     }
 
+    /// Explicit opt-in only: a fully validated canonical single-choice text
+    /// delta with no usage/extension fields cannot update this adapter's usage.
+    /// Custom adapters may have per-event semantics and MUST default to false.
+    fn text_delta_has_no_usage(&self) -> bool {
+        false
+    }
+
     /// Best-effort observation is separate from strict paid metering. Ordinary
     /// token events need no extra parse; the caller must never fail forwarding
     /// merely because optional analytics could not interpret a usage extension.
@@ -175,7 +182,12 @@ pub trait ProtocolAdapter: Send + Sync {
         if event.data.is_empty() || event.data == "[DONE]" {
             return Ok(false);
         }
-        if memchr::memmem::find(&event.data, b"usage").is_none()
+        static USAGE: std::sync::OnceLock<memchr::memmem::Finder<'static>> =
+            std::sync::OnceLock::new();
+        if USAGE
+            .get_or_init(|| memchr::memmem::Finder::new(b"usage"))
+            .find(&event.data)
+            .is_none()
             && memchr::memchr(b'\\', &event.data).is_none()
         {
             return Ok(false);

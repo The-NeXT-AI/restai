@@ -123,6 +123,7 @@ impl Ticket {
             }
             let modalities: &[&str] = match protocol {
                 "openai-responses-ws" => &["text"],
+                "openai-live" => &["text", "audio"],
                 "openai-realtime" => &["text", "audio", "image"],
                 "gemini-live" => &["text", "audio", "image", "video"],
                 "openai-images" | "openai-image-edits" | "gemini-images" | "imagen-images" => {
@@ -165,6 +166,9 @@ impl Ticket {
                 || limits.max_input_tokens.is_some()
                 || limits.max_output_tokens.is_some()
             {
+                if protocol == "openai-live" {
+                    return Err(policy(http::StatusCode::BAD_REQUEST, "transport_has_no_token_bound"));
+                }
                 let (Some(input), Some(output)) = (quote.max_input_tokens, quote.max_output_tokens)
                 else {
                     return Err(policy(

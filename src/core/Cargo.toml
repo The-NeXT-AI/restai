@@ -8,6 +8,7 @@ license = "Apache-2.0"
 readme = "../../README.md"
 
 [features]
+otel = ["restai-gateway-runtime/otel"]
 default = ["protocols", "javascript"]
 local-tokenizers = ["restai-gateway-runtime/local-tokenizers"]
 protocols = ["protocol-openai", "protocol-anthropic", "protocol-gemini", "protocol-typesafe"]
@@ -37,6 +38,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
+libc = "=0.2.190"
 tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect", "handshake"] }
 simd-json = { version = "0.18.1", features = ["value-no-dup-keys"] }
 restai-client-embed = { path = "../client_embed", default-features = false }

@@ -20,6 +20,7 @@ pub(crate) const UPSTREAMS: &[&str] = &[
     "cohere-rerank",
     "openai-responses-ws",
     "openai-realtime",
+    "openai-live",
     "gemini-live",
     "dashscope-asr-ws",
     "dashscope-tts-ws",
@@ -44,6 +45,7 @@ pub(crate) const CLIENTS: &[&str] = &[
     "cohere-rerank",
     "openai-responses-ws",
     "openai-realtime",
+    "openai-live",
     "gemini-live",
     "dashscope-asr-ws",
     "dashscope-tts-ws",
@@ -53,6 +55,7 @@ pub(crate) fn websocket(protocol: &str) -> bool {
         protocol,
         "openai-responses-ws"
             | "openai-realtime"
+            | "openai-live"
             | "gemini-live"
             | "dashscope-asr-ws"
             | "dashscope-tts-ws"
@@ -101,8 +104,8 @@ mod tests {
 
     #[test]
     fn closed_contract_and_conversion_families() {
-        assert_eq!(UPSTREAMS.len(), 23);
-        assert_eq!(CLIENTS.len(), 22);
+        assert_eq!(UPSTREAMS.len(), 24);
+        assert_eq!(CLIENTS.len(), 23);
         for client in CLIENTS {
             assert!(UPSTREAMS.contains(client));
             assert!(compatible(client, client));
@@ -121,6 +124,7 @@ mod tests {
         }
         for (client, upstream) in [
             ("openai", "openai-realtime"),
+            ("openai-realtime", "openai-live"),
             ("openai-responses-ws", "openai-responses"),
             ("openai-images", "openai-videos"),
             ("openai-image-edits", "gemini-images"),

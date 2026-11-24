@@ -18,10 +18,21 @@ use super::{ObservabilityConfig, RequestReport, TraceContext};
 
 const STRIPES: usize = 16;
 const BUCKETS: usize = 32;
+// Only active is updated on both producer and consumer. Keep its cache line
+// separate from worker-only outcomes/statuses so terminal writes cannot evict
+// the producer's line as collateral traffic. Preserve the same exact counter.
+#[repr(align(128))]
+struct Active(AtomicU64);
+impl std::ops::Deref for Active {
+    type Target = AtomicU64;
+    fn deref(&self) -> &AtomicU64 {
+        &self.0
+    }
+}
 #[repr(align(128))]
 struct Stripe {
     statuses: [AtomicU64; 6],
-    active: AtomicU64,
+    active: Active,
     completed: AtomicU64,
     failed: AtomicU64,
     cancelled: AtomicU64,
@@ -42,7 +53,7 @@ impl Default for Stripe {
     fn default() -> Self {
         Self {
             statuses: std::array::from_fn(|_| AtomicU64::new(0)),
-            active: AtomicU64::new(0),
+            active: Active(AtomicU64::new(0)),
             completed: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             cancelled: AtomicU64::new(0),
@@ -138,6 +149,51 @@ impl Metrics {
         });
         map.insert(path.into(), Arc::downgrade(&series));
         Ok(series)
+    }
+    #[cfg(feature = "otel")]
+    pub(crate) fn observe_active(
+        &self,
+        observer: &dyn opentelemetry::metrics::AsyncInstrument<i64>,
+        limit: usize,
+    ) {
+        // Collection-only allocation/locking. Merge labels before observing:
+        // asynchronous SDK overflow assigns values rather than summing updates.
+        // Emit overflow once so a low cardinality limit cannot lose active counts.
+        let mut totals = std::collections::BTreeMap::<Arc<str>, u64>::new();
+        {
+            let registry = self.series.lock().expect("metrics registry");
+            for series in registry.values().filter_map(Weak::upgrade) {
+                let label = if series.path.len() > 256 {
+                    Arc::from("__overflow__")
+                } else {
+                    series.path.clone()
+                };
+                let active = series
+                    .stripes
+                    .iter()
+                    .map(|s| s.active.load(Relaxed))
+                    .sum::<u64>();
+                let total = totals.entry(label).or_default();
+                *total = total.saturating_add(active);
+            }
+        }
+        let mut overflow = None::<u64>;
+        for (i, (route, active)) in totals.into_iter().enumerate() {
+            if i < limit {
+                observer.observe(
+                    active.min(i64::MAX as u64) as i64,
+                    &[opentelemetry::KeyValue::new("route", route)],
+                );
+            } else {
+                overflow = Some(overflow.unwrap_or(0).saturating_add(active));
+            }
+        }
+        if let Some(n) = overflow {
+            observer.observe(
+                n.min(i64::MAX as u64) as i64,
+                &[opentelemetry::KeyValue::new("otel.metric.overflow", true)],
+            );
+        }
     }
     pub(crate) fn render(&self) -> String {
         let series: Vec<_> = self
@@ -256,8 +312,38 @@ impl Metrics {
         out
     }
 }
+/// A moved-out report needs no replacement Arc allocation. The empty state is
+/// only reachable after terminal ownership transfer; public RequestReport stays unchanged.
+#[derive(Default)]
+pub(crate) struct ReportSlot(Option<RequestReport>);
+impl From<RequestReport> for ReportSlot {
+    fn from(report: RequestReport) -> Self {
+        Self(Some(report))
+    }
+}
+impl std::ops::Deref for ReportSlot {
+    type Target = RequestReport;
+    fn deref(&self) -> &RequestReport {
+        self.0.as_ref().expect("live report")
+    }
+}
+impl std::ops::DerefMut for ReportSlot {
+    fn deref_mut(&mut self) -> &mut RequestReport {
+        self.0.as_mut().expect("live report")
+    }
+}
+impl ReportSlot {
+    fn take(&mut self) -> RequestReport {
+        self.0.take().expect("terminal report")
+    }
+}
 pub(crate) struct Observation {
-    pub(crate) report: RequestReport,
+    completed: bool,
+    #[cfg(feature = "otel")]
+    pub(crate) otel: Option<super::otel::RequestObservation>,
+    #[cfg(feature = "otel")]
+    pub(crate) owned: Option<super::otel::OwnedRequest>,
+    pub(crate) report: ReportSlot,
     pub(crate) usage_enabled: bool,
     pub(crate) pricing: Option<Arc<crate::billing::Pricing>>,
     start: Instant,
@@ -267,6 +353,7 @@ pub(crate) struct Observation {
     pub(crate) reporter: Option<Arc<crate::telemetry::FileReporter>>,
 }
 impl Observation {
+    #[cfg(test)]
     pub(crate) fn new(
         id: u64,
         path: Arc<str>,
@@ -276,11 +363,28 @@ impl Observation {
         observer: Option<Arc<dyn crate::Observer>>,
         usage_enabled: bool,
     ) -> Self {
+        Self::new_at(id, path, trace, series, lane, observer, usage_enabled, None)
+    }
+    // Request identity plus the optional immutable access-log clock pair.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_at(
+        id: u64,
+        path: Arc<str>,
+        trace: Option<TraceContext>,
+        series: Option<Arc<Series>>,
+        lane: usize,
+        observer: Option<Arc<dyn crate::Observer>>,
+        usage_enabled: bool,
+        origin: Option<(Instant, std::time::SystemTime)>,
+    ) -> Self {
+        let (start, wall) =
+            origin.unwrap_or_else(|| (Instant::now(), std::time::SystemTime::now()));
         let lane = (lane ^ id as usize) % STRIPES;
         if let Some(s) = &series {
             s.stripes[lane % STRIPES].active.fetch_add(1, Relaxed);
         }
         Self {
+            completed: false,
             report: RequestReport {
                 request_id: id,
                 route: path,
@@ -295,7 +399,7 @@ impl Observation {
                 status: 0,
                 phase: "cancelled",
                 error: None,
-                started_unix_nanos: std::time::SystemTime::now()
+                started_unix_nanos: wall
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_nanos()
@@ -314,14 +418,44 @@ impl Observation {
                 cache_creation_input_tokens: None,
                 estimated_cost: None,
                 cost_currency: None,
-            },
+            }
+            .into(),
             usage_enabled,
             pricing: None,
-            start: Instant::now(),
+            start,
             series,
             lane: lane % STRIPES,
             observer,
             reporter: None,
+            #[cfg(feature = "otel")]
+            otel: None,
+            #[cfg(feature = "otel")]
+            owned: None,
+        }
+    }
+    #[cfg(feature = "otel")]
+    pub(crate) fn start(&self) -> Instant {
+        self.start
+    }
+    #[cfg(feature = "otel")]
+    pub(crate) fn promote_owned(&mut self) -> bool {
+        if let Some(owned) = self.owned.take() {
+            self.otel = Some(owned.promote());
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(feature = "otel")]
+    pub(crate) fn end_upstream(&mut self, complete: bool, failed: bool) {
+        if let Some(owned) = &mut self.owned {
+            owned.call_end(complete, failed);
+        } else if let Some(call) = self.otel.as_ref().and_then(|o| o.current()) {
+            if complete {
+                call.end(true);
+            } else if failed {
+                call.invalidate();
+            }
         }
     }
     pub(crate) fn exports_reports(&self) -> bool {
@@ -383,7 +517,73 @@ fn micros(d: Duration) -> u64 {
 }
 impl Drop for Observation {
     fn drop(&mut self) {
-        self.report.duration_micros = self.elapsed();
+        if self.completed {
+            return;
+        }
+        // A duration in the report and the OTel server end refer to the same
+        // producer event. The worker must never take its own clock for it.
+        let ended = Instant::now();
+        self.report.duration_micros = micros(ended.saturating_duration_since(self.start));
+        #[cfg(feature = "otel")]
+        if self.owned.as_ref().is_some_and(|o| o.admitted()) {
+            self.owned
+                .as_mut()
+                .expect("owned observation")
+                .mark_end_at(ended);
+            let completion = self.take_terminal();
+            super::otel::deferred::Ticket::finish_observation(completion);
+            return;
+        }
+        #[cfg(feature = "otel")]
+        if let Some(task) = self.otel.as_ref().and_then(|o| o.mailbox.clone()) {
+            self.otel
+                .as_ref()
+                .expect("OTel observation")
+                .mark_end_at(ended);
+            let completion = self.take_terminal();
+            task.finish_observation(completion);
+            return;
+        }
+        self.complete();
+    }
+}
+impl Observation {
+    #[cfg(feature = "otel")]
+    fn take_terminal(&mut self) -> Self {
+        self.completed = true;
+        Self {
+            completed: true,
+            report: std::mem::take(&mut self.report),
+            otel: self.otel.take(),
+            owned: self.owned.take(),
+            usage_enabled: self.usage_enabled,
+            pricing: self.pricing.take(),
+            start: self.start,
+            series: self.series.take(),
+            lane: self.lane,
+            observer: self.observer.take(),
+            reporter: self.reporter.take(),
+        }
+    }
+    // OTel normally invokes this only on the consumer. Do not let LTO inline
+    // the large stack-only terminal/aggregation path back into producer Drop
+    // through the non-admitted fallback branch. Native-only builds keep their
+    // existing optimization choice.
+    #[cfg_attr(feature = "otel", cold)]
+    #[cfg_attr(feature = "otel", inline(never))]
+    pub(super) fn complete(&mut self) {
+        self.completed = true;
+        // Keep admission credit until all terminal consumers have completed.
+        #[cfg(feature = "otel")]
+        let mut owned = self.owned.take();
+        #[cfg(feature = "otel")]
+        if let Some(owned) = &mut owned {
+            owned.prepare(&mut self.report);
+        }
+        #[cfg(feature = "otel")]
+        if let Some(otel) = &self.otel {
+            otel.apply_deferred_usage(&mut self.report);
+        }
         if self.report.byok
             && matches!(
                 self.report.error,
@@ -462,14 +662,67 @@ impl Drop for Observation {
                 s.usage_unknown.fetch_add(1, Relaxed);
             }
         }
+        #[cfg(feature = "otel")]
+        let _owned_credit = owned.and_then(|o| o.finish(&self.report));
+        #[cfg(feature = "otel")]
+        if let Some(otel) = &self.otel {
+            otel.finish(&self.report);
+        }
         if let Some(reporter) = &self.reporter {
-            reporter.push(self.report.clone());
+            // Only clone when two independent consumers actually need ownership.
+            let report = if self.observer.is_some() {
+                self.report.clone()
+            } else {
+                self.report.take()
+            };
+            reporter.push(report);
         }
         if let Some(observer) = &self.observer {
-            let report = self.report.clone();
+            let report = self.report.take();
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 observer.on_report(report)
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+    #[test]
+    fn frontend_active_counter_has_its_own_cache_line() {
+        let active = std::mem::offset_of!(Stripe, active);
+        assert_eq!(std::mem::align_of::<Active>(), 128);
+        assert_eq!(std::mem::size_of::<Active>(), 128);
+        assert_eq!(active % 128, 0);
+        for offset in [
+            std::mem::offset_of!(Stripe, statuses),
+            std::mem::offset_of!(Stripe, completed),
+            std::mem::offset_of!(Stripe, latency),
+        ] {
+            assert_ne!(active / 128, offset / 128);
+        }
+    }
+    #[test]
+    fn report_transfer_does_not_allocate_an_empty_arc_replacement() {
+        let route: Arc<str> = "/move".into();
+        let mut reports: Vec<ReportSlot> = (0..1000)
+            .map(|id| {
+                RequestReport {
+                    request_id: id,
+                    route: route.clone(),
+                    ..Default::default()
+                }
+                .into()
+            })
+            .collect();
+        let allocations = allocation_counter::measure(|| {
+            for slot in &mut reports {
+                let mut transferred = std::mem::take(slot);
+                let report = transferred.take();
+                assert!(Arc::ptr_eq(&report.route, &route));
+            }
+        });
+        assert_eq!(allocations.count_total, 0);
     }
 }

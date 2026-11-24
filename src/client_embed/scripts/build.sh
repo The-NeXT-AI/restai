@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
-python3 scripts/check_shared_boundaries.py
+python3 .github/ci/check_shared_boundaries.py
 # PROFILE=release is optional; default remains compatible with native Go/Swift smoke.
 profile="${CLIENT_EMBED_PROFILE:-debug}"
 simd="${CLIENT_EMBED_SIMD:-0}"

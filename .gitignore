@@ -16,4 +16,3 @@ src/core/examples/openrouter-byok-requests.jsonl
 
 # Local editor/merge backups stay on disk, not in releases.
 *.orig
-docs/benchmarks

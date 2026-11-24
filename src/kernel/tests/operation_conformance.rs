@@ -11,7 +11,7 @@ fn spec(n: &str) -> Spec {
 fn every_registered_operation_has_an_explicit_conversion_contract() {
     // Independent allowlist: adding an endpoint cannot accidentally opt it into
     // conversions intended for images, speech or stateless text embeddings.
-    const PAIRS: [(&str, &str); 9] = [
+    const PAIRS: [(&str, &str); 11] = [
         ("openai-images", "gemini-images"),
         ("openai-images", "imagen-images"),
         ("gemini-images", "openai-images"),
@@ -21,6 +21,8 @@ fn every_registered_operation_has_an_explicit_conversion_contract() {
         ("openai-speech", "gemini-speech"),
         ("gemini-speech", "openai-speech"),
         ("openai-embeddings", "cohere-embeddings"),
+        ("openai-embeddings", "dashscope-embeddings"),
+        ("cohere-rerank", "dashscope-rerank"),
     ];
     for source in specs() {
         for target in specs() {

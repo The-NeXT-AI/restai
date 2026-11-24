@@ -91,6 +91,10 @@ impl OriginPool {
 }
 
 impl ClientPool {
+    pub(super) fn ca_pem(&self) -> &[u8] {
+        self.key.ca_pem.as_deref().unwrap_or_default()
+    }
+
     pub(super) fn prepare(config: &Config, previous: Option<&Arc<Self>>) -> Result<Arc<Self>> {
         config.validate_pool()?;
         // Read trust material at preparation, never in the request path. Comparing
@@ -200,18 +204,42 @@ impl ClientPool {
 pub(super) struct UpstreamResponse {
     response: reqwest::Response,
     lease: Option<PoolLease>,
+    #[cfg(feature = "otel")]
+    otel: Option<crate::telemetry::otel::Attempt>,
 }
 impl UpstreamResponse {
     pub(super) fn new(response: reqwest::Response, lease: Option<PoolLease>) -> Self {
-        Self { response, lease }
+        Self {
+            response,
+            lease,
+            #[cfg(feature = "otel")]
+            otel: None,
+        }
+    }
+    #[cfg(feature = "otel")]
+    pub(super) fn with_observation(
+        mut self,
+        otel: Option<crate::telemetry::otel::Attempt>,
+    ) -> Self {
+        if let Some(o) = &otel {
+            o.headers(self.response.status().as_u16());
+        }
+        self.otel = otel;
+        self
     }
     pub(super) fn bytes_stream(
         self,
     ) -> impl Stream<Item = std::result::Result<bytes::Bytes, reqwest::Error>> + Send + Unpin {
-        LeasedStream {
+        let stream = LeasedStream {
             inner: self.response.bytes_stream(),
             lease: self.lease,
-        }
+        };
+        #[cfg(feature = "otel")]
+        let stream = ObservedStream {
+            inner: stream,
+            otel: self.otel,
+        };
+        stream
     }
 }
 impl Deref for UpstreamResponse {
@@ -231,6 +259,38 @@ impl<S: Stream<Item = std::result::Result<T, E>> + Unpin, T, E> Stream for Lease
         let next = Pin::new(&mut this.inner).poll_next(cx);
         if matches!(&next, Poll::Ready(None | Some(Err(_)))) {
             this.lease.take();
+        }
+        next
+    }
+}
+#[cfg(feature = "otel")]
+struct ObservedStream<S> {
+    inner: S,
+    otel: Option<crate::telemetry::otel::Attempt>,
+}
+#[cfg(feature = "otel")]
+impl<S> Drop for ObservedStream<S> {
+    fn drop(&mut self) {
+        if let Some(o) = &self.otel {
+            o.end(false);
+        }
+    }
+}
+#[cfg(feature = "otel")]
+impl<S: Stream<Item = std::result::Result<bytes::Bytes, reqwest::Error>> + Unpin> Stream
+    for ObservedStream<S>
+{
+    type Item = std::result::Result<bytes::Bytes, reqwest::Error>;
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let next = Pin::new(&mut this.inner).poll_next(cx);
+        if let Some(o) = &this.otel {
+            match &next {
+                Poll::Ready(Some(Ok(bytes))) => o.bytes(bytes),
+                Poll::Ready(None) => o.end(true),
+                Poll::Ready(Some(Err(_))) => o.end(false),
+                _ => {}
+            }
         }
         next
     }

@@ -36,6 +36,8 @@ pub struct Capabilities {
 }
 #[derive(Debug, Clone)]
 pub struct Status {
+    #[cfg(feature = "otel")]
+    pub otel: Option<crate::telemetry::OtelStatus>,
     pub telemetry_exporter: Option<crate::telemetry::ExporterStatus>,
     pub accounting: Option<crate::access::AccountingStatus>,
     pub state: InstanceStatus,
@@ -211,6 +213,18 @@ impl Builder {
         {
             return Err(Error::Config(
                 "embedded telemetry report_file must be absolute".into(),
+            ));
+        }
+        if self
+            .config
+            .observability
+            .otel
+            .ca_file
+            .as_ref()
+            .is_some_and(|p| !p.is_absolute())
+        {
+            return Err(Error::Config(
+                "embedded OTel CA file must be absolute".into(),
             ));
         }
         if self.config.logging.file_paths().any(|p| !p.is_absolute()) {
@@ -530,6 +544,8 @@ impl GatewayControl {
             state.state
         };
         Status {
+            #[cfg(feature = "otel")]
+            otel: self.inner.resources.otel.status(),
             telemetry_exporter: self.inner.resources.telemetry.exporter_status(),
             accounting,
             state: mode,
@@ -623,6 +639,11 @@ impl GatewayControl {
                 )));
             }
         }
+        if old.observability.otel != next.observability.otel {
+            return Err(Error::Config(
+                "OTel configuration changes require a new embed instance".into(),
+            ));
+        }
         if old.portal != next.portal {
             return Err(Error::Config(
                 "portal configuration changes require new instance".into(),
@@ -641,6 +662,17 @@ impl GatewayControl {
         {
             return Err(Error::Config(
                 "embedded telemetry report_file must be absolute".into(),
+            ));
+        }
+        if next
+            .observability
+            .otel
+            .ca_file
+            .as_ref()
+            .is_some_and(|p| !p.is_absolute())
+        {
+            return Err(Error::Config(
+                "embedded OTel CA file must be absolute".into(),
             ));
         }
         if next.logging.file_paths().any(|p| !p.is_absolute()) {
@@ -745,13 +777,13 @@ impl GatewayControl {
         })
         .await;
         let telemetry_flushed = if let Some(g) = self.inner.live.load_full() {
-            g.gateway
-                .flush_telemetry(
-                    deadline
-                        .saturating_duration_since(tokio::time::Instant::now())
-                        .min(Duration::from_millis(100)),
-                )
-                .await
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let budget = if g.config.observability.otel.enabled {
+                remaining
+            } else {
+                remaining.min(Duration::from_millis(100))
+            };
+            g.gateway.flush_telemetry(budget).await
         } else {
             true
         };

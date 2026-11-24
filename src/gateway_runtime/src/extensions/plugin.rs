@@ -7,6 +7,7 @@ use crate::{
     state::{Phase, RequestState},
 };
 use futures_util::future::BoxFuture;
+use http::{HeaderMap, StatusCode, Uri};
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
@@ -175,10 +176,58 @@ pub trait Module: Send + Sync {
     fn name(&self) -> &str;
     fn create(&self) -> Box<dyn Filter>;
 }
+
+/// The client URI and the selected protocol pair for a chat or remote count call.
+pub struct HttpContext<'a> {
+    pub uri: &'a Uri,
+    pub client_protocol: &'a str,
+    pub upstream_protocol: &'a str,
+}
+
+/// Handling for an upstream 4xx or 5xx response from an opted-in route.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HttpErrorBody {
+    #[default]
+    Sanitized,
+    /// Relay a complete, bounded, uncompressed JSON object from a trusted
+    /// same-protocol upstream. Invalid bodies and known secret echoes fall
+    /// back to the sanitized gateway error.
+    UpstreamJson,
+}
+
+/// Synchronous HTTP metadata hooks for chat inference and remote token counts.
+/// The shared policy must be nonblocking. It is called once per dispatched
+/// request/received response and never participates in body or SSE processing.
+pub trait HttpPolicy: Send + Sync {
+    /// The query starts with the configured upstream query. Returned headers
+    /// overlay adapter defaults, subject to gateway transport and auth rules.
+    fn request(
+        &self,
+        _context: &HttpContext<'_>,
+        _client_headers: &HeaderMap,
+        _upstream_query: &mut Option<String>,
+        _upstream_headers: &mut HeaderMap,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Choose response headers and optionally request upstream JSON error relay.
+    fn response(
+        &self,
+        _context: &HttpContext<'_>,
+        _status: StatusCode,
+        _upstream_headers: &HeaderMap,
+        _downstream_headers: &mut HeaderMap,
+    ) -> HttpErrorBody {
+        HttpErrorBody::Sanitized
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Registry {
     adapters: HashMap<String, Arc<dyn ProtocolAdapter>>,
     modules: HashMap<String, Arc<dyn Module>>,
+    http_policies: HashMap<String, Arc<dyn HttpPolicy>>,
     selectors: HashMap<String, Arc<dyn crate::routing::DeploymentSelector>>,
     strategies: HashMap<String, Arc<dyn crate::routing::RoutingStrategyFactory>>,
     server_tools: Option<Arc<crate::server_tools::ServerToolsConfig>>,
@@ -321,6 +370,28 @@ impl Registry {
         }
         self.modules.insert(m.name().to_owned(), m);
         Ok(())
+    }
+
+    /// Bind an HTTP policy to an exact inference route path. Native remote
+    /// count requests use the policy of the inference route they resolve to.
+    pub fn register_http_policy(&mut self, path: &str, policy: Arc<dyn HttpPolicy>) -> Result<()> {
+        if !path.starts_with('/')
+            || path
+                .parse::<Uri>()
+                .ok()
+                .is_none_or(|uri| uri.path() != path)
+        {
+            return Err(Error::Config("HTTP policy requires a route path".into()));
+        }
+        if self.http_policies.contains_key(path) {
+            return Err(Error::Config(format!("duplicate HTTP policy for {path}")));
+        }
+        self.http_policies.insert(path.into(), policy);
+        Ok(())
+    }
+
+    pub(crate) fn http_policy(&self, path: &str) -> Option<Arc<dyn HttpPolicy>> {
+        self.http_policies.get(path).cloned()
     }
     pub fn adapter(&self, name: &str) -> Result<Arc<dyn ProtocolAdapter>> {
         self.adapters.get(name).cloned().ok_or_else(|| {

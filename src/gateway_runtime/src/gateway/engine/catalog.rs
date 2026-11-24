@@ -67,7 +67,10 @@ impl CatalogModel {
             }
         }
         for (index, route) in config.routes.iter().enumerate() {
-            if routed_paths.contains(route.path.as_str()) {
+            if routed_paths.contains(route.path.as_str())
+                || (route.portal_models
+                    && crate::config::catalog_protocols::is_pending(&route.upstream_url))
+            {
                 continue;
             }
             let upstream = effective(
@@ -119,7 +122,9 @@ impl PreparedGateway {
         } else {
             None
         };
-        if let Some(key) = &self.gateway_key {
+        if let Some(key) = &self.gateway_key
+            && req.extensions.get::<federation::Caller>().is_none()
+        {
             let mut headers = req.headers.get_all(header::AUTHORIZATION).iter();
             let supplied = headers
                 .next()
@@ -166,11 +171,25 @@ impl PreparedGateway {
                 .expect("static method"));
         }
         let authorization = self.metadata_auth(req).await?;
-        let visible = self.model_catalog.iter().filter(|model| {
-            model.candidates.iter().any(|(route, model)| {
-                self.metadata_allows(&authorization, &self.routes[*route], model)
+        let mut visible = self
+            .model_catalog
+            .iter()
+            .filter(|model| {
+                model.candidates.iter().any(|(route, model)| {
+                    self.metadata_allows(&authorization, &self.routes[*route], model)
+                })
             })
-        });
+            .map(|model| model.id.as_str());
+        let mut merged;
+        let mut merged_iter;
+        let visible: &mut dyn Iterator<Item = &str> = if let Some(federation) = &self.federation {
+            merged = visible.by_ref().map(str::to_owned).collect();
+            federation.add_visible_models(self, &authorization, &mut merged);
+            merged_iter = merged.iter().map(String::as_str);
+            &mut merged_iter
+        } else {
+            &mut visible
+        };
         // Bound the encoded response incrementally, and retain its shared byte
         // reservation until the final output frame is consumed or dropped.
         let prefix = b"{\"object\":\"list\",\"data\":[";
@@ -183,7 +202,7 @@ impl PreparedGateway {
         let mut first = true;
         for model in visible {
             let item = crate::json::to_vec(
-                &json!({"id": model.id, "object": "model", "created": 0, "owned_by": model.id.split_once('/').map_or("restai", |(owner, _)| owner)}),
+                &json!({"id": model, "object": "model", "created": 0, "owned_by": model.split_once('/').map_or("restai", |(owner, _)| owner)}),
             )?;
             let length = bytes.len() + usize::from(!first) + item.len() + 2;
             if length > self.config.max_response_bytes {

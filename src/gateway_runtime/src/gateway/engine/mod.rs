@@ -5,6 +5,9 @@ mod admission;
 mod catalog;
 mod channel;
 mod counting;
+mod federation;
+mod http_policy;
+mod live_webrtc;
 mod upstream_error;
 use admission::RequestTicket;
 pub(crate) mod body;
@@ -55,6 +58,7 @@ use tokio::{
 // uses scatter/gather data so one buffer chain becomes one HTTP chunk.
 pub type Body<D = Bytes> = UnsyncBoxBody<D, Error>;
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+#[derive(Clone)]
 struct PreparedRoute {
     byok: bool,
     /// Any reachable channel of this entry path takes a caller key; the header
@@ -70,6 +74,7 @@ struct PreparedRoute {
     portal_channel: Option<Arc<crate::portal::control::Channel>>,
     client: Arc<dyn ProtocolAdapter>,
     upstream: Arc<dyn ProtocolAdapter>,
+    http_policy: Option<Arc<dyn plugin::HttpPolicy>>,
     headers: http::HeaderMap,
     model_json: Option<Bytes>,
     urls: [reqwest::Url; 2],
@@ -78,6 +83,12 @@ struct PreparedRoute {
     admission: Arc<Scope>,
     reading_admission: Arc<Scope>,
     upstream_admission: Arc<Scope>,
+}
+
+struct InferenceTarget<'a> {
+    route: &'a PreparedRoute,
+    credential: Option<&'a crate::config::Credential>,
+    http: http_policy::RequestChanges,
 }
 impl PreparedRoute {
     fn authorization_model<'a>(&'a self, requested: &'a str) -> &'a str {
@@ -106,9 +117,43 @@ impl PreparedRoute {
         }
     }
 }
+// Keep correlation LAST, including duplicate-value order, and retain reqwest's
+// header validation/error mapping. The ordinary no-correlation path only moves
+// the request; it never constructs another builder or clones the client.
+fn append_correlation(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+    correlation: Option<String>,
+) -> Result<reqwest::Request> {
+    match correlation {
+        Some(id) => reqwest::RequestBuilder::from_parts(client.clone(), request)
+            .header("x-client-request-id", id)
+            .build()
+            .map_err(Error::http),
+        None => Ok(request),
+    }
+}
+#[inline]
+fn observe_response(
+    response: Response<WireBody>,
+    observation: &mut Option<crate::telemetry::Observation>,
+) -> Response<WireBody> {
+    #[cfg(feature = "otel")]
+    {
+        crate::telemetry::otel::hold_report(response, observation)
+    }
+    #[cfg(not(feature = "otel"))]
+    {
+        let _ = observation;
+        response
+    }
+}
 pub struct PreparedGateway {
+    #[cfg(feature = "otel")]
+    otel: Option<Arc<crate::telemetry::otel::Runtime>>,
     logs: Arc<crate::logging::Logs>,
     model_catalog: Vec<catalog::CatalogModel>,
+    federation: Option<federation::Prepared>,
     tokenizers: crate::token_counting::Prepared,
     models_label: Arc<str>,
     models_metrics: Option<Arc<crate::telemetry::Series>>,
@@ -133,6 +178,7 @@ pub struct PreparedGateway {
     reading_limit: usize,
     upstream_limit: usize,
     gateway_key: Option<String>,
+    live_webrtc: Option<Box<live_webrtc::Prepared>>,
     media_store: Option<Arc<crate::storage::Store>>,
     media_admission: Option<Arc<Scope>>,
     access: Option<Arc<crate::access::PreparedAccess>>,
@@ -193,6 +239,11 @@ impl Drop for Lifecycle {
             });
         }
         if let Some(observation) = &mut self.observation {
+            #[cfg(feature = "otel")]
+            observation.end_upstream(
+                self.upstream_complete,
+                self.ctx.state.phase() == Phase::Failed,
+            );
             observation.finish(self.ctx.state.phase());
             if self.ctx.state.phase() == Phase::Failed && observation.report.error.is_none() {
                 observation.report.error = Some("upstream_or_stream_failure");
@@ -317,7 +368,18 @@ impl PreparedGateway {
     /// Native composition hosts must call this only after ALL workers prepare;
     /// an abandoned candidate must never commit its new IDs to shared state.
     pub fn commit_prepared_state(&self) {
+        #[cfg(feature = "otel")]
+        if let Some(runtime) = &self.otel {
+            self.resources.otel.commit(runtime);
+        }
         self.resources.routing.commit(&self.routing);
+        self.start_federation();
+    }
+    #[doc(hidden)]
+    pub fn start_federation(&self) {
+        if let Some(federation) = &self.federation {
+            federation.start();
+        }
     }
     pub fn logs(&self) -> Arc<crate::logging::Logs> {
         self.logs.clone()
@@ -328,17 +390,38 @@ impl PreparedGateway {
     }
     pub async fn flush_telemetry(&self, grace: Duration) -> bool {
         let deadline = Instant::now() + grace;
-        let logs_flushed = self.logs.flush(grace).await;
-        let Some(sink) = &self.reporter else {
-            return logs_flushed;
+        let log_grace = if self.config.observability.otel.enabled {
+            grace.min(Duration::from_millis(100))
+        } else {
+            grace
         };
-        sink.close();
-        while sink.pending() != 0 && sink.healthy() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+        let logs_flushed = self.logs.flush(log_grace).await;
+        let mut flushed = logs_flushed;
+        #[cfg(feature = "otel")]
+        if let Some(runtime) = &self.otel {
+            flushed &= runtime
+                .shutdown(deadline.saturating_duration_since(Instant::now()))
+                .await;
         }
-        logs_flushed && sink.pending() == 0 && sink.healthy()
+        if let Some(sink) = &self.reporter {
+            sink.close();
+            while sink.pending() != 0 && sink.healthy() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            flushed &= sink.pending() == 0 && sink.healthy();
+        }
+        flushed
     }
 
+    pub fn telemetry_shutdown_timeout(&self) -> Duration {
+        Duration::from_millis(
+            100 + if self.config.observability.otel.enabled {
+                self.config.observability.otel.shutdown_timeout_ms
+            } else {
+                0
+            },
+        )
+    }
     pub fn binding_cache_status(
         &self,
     ) -> Result<Option<crate::routing::binding_cache::BindingCacheStatus>> {
@@ -349,6 +432,8 @@ impl PreparedGateway {
     }
     pub fn metrics(&self) -> String {
         let mut text = self.resources.telemetry.render();
+        #[cfg(feature = "otel")]
+        text.push_str(&self.resources.otel.render());
         {
             use std::fmt::Write;
             for (index, status) in self.logs.status().iter().enumerate() {
@@ -463,12 +548,18 @@ impl PreparedGateway {
     }
 
     pub(crate) fn prepare(
-        config: Config,
+        mut config: Config,
         registry: Registry,
         resources: Arc<Resources>,
         previous: Option<&Self>,
         secrets: &crate::config::secrets::ResolvedSecrets,
     ) -> Result<Arc<Self>> {
+        if previous.is_some_and(|old| old.config.observability.otel != config.observability.otel) {
+            return Err(Error::Config(
+                "OTel configuration changes require a new instance".into(),
+            ));
+        }
+        let federation_synthetic_entry = federation::Prepared::add_import_entry(&mut config);
         config.validate(&registry)?;
         let tokenizers = crate::token_counting::Prepared::prepare(
             &config.token_counting,
@@ -592,6 +683,7 @@ impl PreparedGateway {
                         .adapter(&r.client_protocol)?
                         .path_metadata(&r.path)?,
                     client: registry.adapter(&r.client_protocol)?,
+                    http_policy: registry.http_policy(&r.path),
                     upstream,
                     headers,
                     model_json: r
@@ -608,11 +700,29 @@ impl PreparedGateway {
             .as_deref()
             .map(|name| secrets.get(name))
             .transpose()?;
+        let live_webrtc = config
+            .live_webrtc
+            .as_ref()
+            .map(|policy| {
+                live_webrtc::Prepared::new(policy, secrets, &http, &resources).map(Box::new)
+            })
+            .transpose()?;
+        // Live sessions bypass HTTP body admission. Adding a Live route must
+        // also leave the default execution limits for existing routes intact.
+        let existing_routes = config
+            .routes
+            .iter()
+            .filter(|r| r.client_protocol != "openai-live")
+            .count();
+        let limit_route_count = if existing_routes == 0 { base_count } else { existing_routes };
         let origin_count = all_routes
             .iter()
             .copied()
             .enumerate()
-            .filter(|(i, _)| *i >= base_count || !routing.has_path(*i))
+            .filter(|(i, r)| {
+                (*i >= base_count || !routing.has_path(*i))
+                    && (existing_routes == 0 || r.client_protocol != "openai-live")
+            })
             .map(|(_, r)| {
                 reqwest::Url::parse(&r.upstream_url)
                     .expect("validated URL")
@@ -621,13 +731,13 @@ impl PreparedGateway {
             })
             .collect::<std::collections::HashSet<_>>()
             .len();
-        let reading_limit = config.max_reading.div_ceil(config.routes.len());
+        let reading_limit = config.max_reading.div_ceil(limit_route_count.max(1));
         let route_limit = config
             .max_route_inflight
-            .unwrap_or_else(|| config.max_inflight.div_ceil(config.routes.len()));
+            .unwrap_or_else(|| config.max_inflight.div_ceil(limit_route_count.max(1)));
         let upstream_limit = config
             .max_upstream_inflight
-            .unwrap_or_else(|| config.max_inflight.div_ceil(origin_count));
+            .unwrap_or_else(|| config.max_inflight.div_ceil(origin_count.max(1)));
         let access_lane = previous
             .map(|p| p.access_lane)
             .unwrap_or_else(|| resources.next_access_lane.fetch_add(1, Ordering::Relaxed));
@@ -739,6 +849,16 @@ impl PreparedGateway {
         }
 
         let model_catalog = catalog::CatalogModel::prepare(&config, &registry)?;
+        let federation = federation::Prepared::prepare(
+            &config,
+            &resources,
+            secrets,
+            &mut routes,
+            &routing,
+            &http,
+            gateway_key.as_deref(),
+            federation_synthetic_entry,
+        )?;
         let models_metrics = if config.observability.enabled {
             Some(resources.telemetry.series("/v1/models")?)
         } else {
@@ -762,9 +882,16 @@ impl PreparedGateway {
                 }
             }
         }
+        #[cfg(feature = "otel")]
+        let otel = resources
+            .otel
+            .prepare(&config.observability.otel, secrets, resources.telemetry.clone())?;
         Ok(Arc::new(Self {
+            #[cfg(feature = "otel")]
+            otel,
             logs,
             model_catalog,
+            federation,
             tokenizers,
             models_label: "/v1/models".into(),
             models_metrics,
@@ -800,6 +927,7 @@ impl PreparedGateway {
             routes,
             http,
             gateway_key,
+            live_webrtc,
             media_store,
             media_admission,
         }))
@@ -815,11 +943,13 @@ impl PreparedGateway {
     {
         let id = REQUEST_ID.fetch_add(1, Ordering::Relaxed);
         let Some(log) = self.logs.begin_request(&req, id) else {
-            return self.handle_inner(req, observer, id).await;
+            return self.handle_inner(req, observer, id, None).await;
         };
-        let mut req = req.map(|body| log.request_body(body));
-        req.extensions_mut().insert(log.state());
-        let response = self.handle_inner(req, observer, id).await?;
+        let req = req.map(|body| log.request_body(body));
+        // This private state has exactly one engine owner. Move it through the
+        // internal call chain instead of boxing it in Extensions, looking it up
+        // three times and cloning it again into the response lifecycle.
+        let response = self.handle_inner(req, observer, id, Some(log.state())).await?;
         Ok(log.response(response))
     }
     async fn handle_inner<B>(
@@ -827,20 +957,66 @@ impl PreparedGateway {
         req: Request<B>,
         observer: Option<Arc<dyn crate::Observer>>,
         id: u64,
+        log_state: Option<Arc<crate::logging::RequestLogState>>,
     ) -> std::result::Result<Response<WireBody>, Infallible>
     where
         B: HttpBody<Data = Bytes> + Send + 'static,
         B::Error: Send,
     {
-        let index = self.route_index.as_ref().map_or_else(
-            || {
-                self.routes
-                    .iter()
-                    .take(self.config.routes.len())
-                    .position(|r| r.config.path == req.uri().path())
-            },
-            |index| index.get(req.uri().path()).copied(),
-        );
+        use crate::config::federation::{CATALOG, INFERENCE};
+        if req.uri().path() == CATALOG {
+            let (parts, body) = req.into_parts();
+            drop(body);
+            let mut response = if parts.method == http::Method::GET {
+                self.peer_catalog(parts)
+                    .await
+                    .unwrap_or_else(|error| error_response(&error, None))
+            } else {
+                Response::builder()
+                    .status(StatusCode::METHOD_NOT_ALLOWED)
+                    .header(header::ALLOW, "GET")
+                    .body(full(Bytes::new()))
+                    .expect("static response")
+            };
+            response
+                .headers_mut()
+                .insert("x-request-id", crate::logging::request_id_header(id));
+            return Ok(response);
+        }
+        let (req, peer_index) = if req.uri().path() == INFERENCE {
+            let mut req = req;
+            let index = match self.peer_inference(&mut req) {
+                Ok(index) => index,
+                Err(error) => {
+                    let mut response = error_response(&error, None);
+                    response
+                        .headers_mut()
+                        .insert("x-request-id", crate::logging::request_id_header(id));
+                    return Ok(response);
+                }
+            };
+            (req, Some(index))
+        } else {
+            (req, None)
+        };
+        if let Some(live) = self.live_webrtc.as_deref()
+            && let Some(endpoint) = live_webrtc::Endpoint::for_request(req.method(), req.uri().path())
+        {
+            return Ok(Box::pin(live.handle(&self, endpoint, req, id)).await);
+        }
+        #[cfg(feature = "otel")]
+        let mut req = req;
+        let index = peer_index.or_else(|| {
+            self.route_index.as_ref().map_or_else(
+                || {
+                    self.routes
+                        .iter()
+                        .take(self.config.routes.len())
+                        .position(|r| r.config.path == req.uri().path())
+                },
+                |index| index.get(req.uri().path()).copied(),
+            )
+        });
         let index = index.or_else(|| {
             self.routes
                 .iter()
@@ -866,7 +1042,10 @@ impl PreparedGateway {
         let is_models = req.uri().path() == "/v1/models";
         let count_endpoint = crate::protocol::counting::CountEndpoint::parse(req.uri().path());
         let reports = observer.as_ref().is_some_and(|o| o.reports_enabled());
-        let trace = if self.config.observability.trace_context {
+        let trace = if self.config.observability.trace_context
+            && !(self.config.observability.otel.enabled
+                && self.config.observability.otel.traces.enabled)
+        {
             crate::telemetry::TraceContext::from_parent(
                 req.headers()
                     .get("traceparent")
@@ -877,7 +1056,7 @@ impl PreparedGateway {
         };
         let mut observation =
             if self.config.observability.enabled || reports || self.reporter.is_some() {
-                Some(crate::telemetry::Observation::new(
+                Some(crate::telemetry::Observation::new_at(
                     id,
                     if let Some(endpoint) = count_endpoint
                         .as_ref()
@@ -909,6 +1088,7 @@ impl PreparedGateway {
                     self.access_lane,
                     if reports { observer.clone() } else { None },
                     self.config.observability.usage,
+                    log_state.as_ref().and_then(|s| s.origin()),
                 ))
             } else {
                 None
@@ -916,7 +1096,77 @@ impl PreparedGateway {
         if let Some(o) = &mut observation {
             o.report.byok = index.is_some_and(|i| self.routes[i].byok);
             o.reporter = self.reporter.clone();
+            #[cfg(feature = "otel")]
+            if let Some(runtime) = &self.otel {
+                // Only the ordinary native, single-dispatch route starts owned.
+                // Stream metadata is checked before dispatch and promotes with
+                // the same admission credit, original trace IDs and timestamps.
+                let owned = matches!(count_endpoint, Ok(None))
+                    && !is_models
+                    && self.server_tools.is_none()
+                    && self.access.is_none()
+                    && self.portal.is_none()
+                    && index.is_some_and(|i| {
+                        let r = &self.routes[i];
+                        !r.byok
+                            && !self.routing.has_path(i)
+                            && r.config.filters.is_empty()
+                            && r.client.operation().is_none()
+                            && r.upstream.operation().is_none()
+                            && r.config.client_protocol == r.config.upstream_protocol
+                            && r.client.builtin_protocol().is_some()
+                            && r.upstream.builtin_protocol().is_some()
+                            && !r.client.asynchronous()
+                            && !r.upstream.asynchronous()
+                    });
+                let protocol = index
+                    .map(|i| self.routes[i].config.client_protocol.as_str())
+                    .unwrap_or("");
+                let (trace, admitted) = if owned {
+                    let request = crate::telemetry::otel::OwnedRequest::new(
+                        runtime.clone(),
+                        o.report.route.clone(),
+                        req.method(),
+                        req.headers(),
+                        id,
+                        protocol,
+                        (
+                            o.start(),
+                            std::time::SystemTime::UNIX_EPOCH
+                                + Duration::from_nanos(o.report.started_unix_nanos),
+                        ),
+                    );
+                    let result = (request.trace(), request.admitted());
+                    o.owned = Some(request);
+                    result
+                } else {
+                    let request = crate::telemetry::otel::RequestObservation::new(
+                        runtime.clone(),
+                        o.report.route.clone(),
+                        req.method(),
+                        req.headers(),
+                        id,
+                        protocol,
+                    );
+                    let result = (request.trace(), request.admitted());
+                    req.extensions_mut().insert(request.clone());
+                    o.otel = Some(request);
+                    result
+                };
+                if !admitted {
+                    o.usage_enabled = false;
+                    o.report.error = Some("observation_overflow");
+                }
+                if runtime.config.traces.enabled {
+                    o.report.trace = trace;
+                }
+                if let Some(log) = &log_state {
+                    log.set_trace(trace);
+                }
+            }
         }
+        #[cfg(feature = "otel")]
+        let otel_request = observation.as_ref().and_then(|o| o.otel.clone());
         if !matches!(count_endpoint.as_ref(), Ok(None)) {
             let protocol = count_endpoint
                 .as_ref()
@@ -947,9 +1197,9 @@ impl PreparedGateway {
             }
             response.headers_mut().insert(
                 "x-request-id",
-                id.to_string().parse().expect("numeric request id"),
+                crate::logging::request_id_header(id),
             );
-            return Ok(response);
+            return Ok(observe_response(response, &mut observation));
         }
         if is_models {
             let (parts, body) = req.into_parts();
@@ -973,9 +1223,9 @@ impl PreparedGateway {
             }
             response.headers_mut().insert(
                 "x-request-id",
-                id.to_string().parse().expect("numeric request id"),
+                crate::logging::request_id_header(id),
             );
-            return Ok(response);
+            return Ok(observe_response(response, &mut observation));
         }
         let Some(index) = index else {
             if let Some(o) = &mut observation {
@@ -983,27 +1233,44 @@ impl PreparedGateway {
                 o.report.phase = "failed";
                 o.report.error = Some("route_not_found");
             }
-            return Ok(Response::builder()
+            let response = Response::builder()
                 .status(StatusCode::NOT_FOUND)
-                .header("x-request-id", id.to_string())
+                .header("x-request-id", crate::logging::request_id_header(id))
                 .body(full(Bytes::from_static(b"not found")))
-                .expect("static response"));
+                .expect("static response");
+            return Ok(observe_response(response, &mut observation));
         };
         let protocol = self.routes[index].client.clone();
         if protocol
             .operation()
             .is_some_and(|s| s.speech_websocket().is_some())
         {
-            return Ok(
+            return Ok(observe_response(
                 match self
                     .clone()
-                    .speech_websocket(index, req, observation, observer, id)
+                    .speech_websocket(index, req, &mut observation, observer, id)
                     .await
                 {
-                    Ok(response) => response,
-                    Err(error) => error_response(&error, Some(protocol.as_ref())),
+                    Ok(response) => {
+                        if let Some(o) = &mut observation {
+                            o.report.status = response.status().as_u16();
+                            o.report.phase = if response.status().is_success() {
+                                "completed"
+                            } else {
+                                "failed"
+                            };
+                        }
+                        response
+                    }
+                    Err(error) => {
+                        if let Some(o) = &mut observation {
+                            o.error(&error);
+                        }
+                        error_response(&error, Some(protocol.as_ref()))
+                    }
                 },
-            );
+                &mut observation,
+            ));
         }
         if protocol.websocket_protocol().is_some()
             || (self
@@ -1013,20 +1280,36 @@ impl PreparedGateway {
                 .contains(&self.routes[index].config.path)
                 && req.headers().contains_key(header::UPGRADE))
         {
-            return Ok(
+            return Ok(observe_response(
                 match self
                     .clone()
-                    .websocket(index, req, observation, observer, id)
+                    .websocket(index, req, &mut observation, observer, id)
                     .await
                 {
-                    Ok(response) => response,
-                    Err(error) => error_response(&error, Some(protocol.as_ref())),
+                    Ok(response) => {
+                        if let Some(o) = &mut observation {
+                            o.report.status = response.status().as_u16();
+                            o.report.phase = if response.status().is_success() {
+                                "completed"
+                            } else {
+                                "failed"
+                            };
+                        }
+                        response
+                    }
+                    Err(error) => {
+                        if let Some(o) = &mut observation {
+                            o.error(&error);
+                        }
+                        error_response(&error, Some(protocol.as_ref()))
+                    }
                 },
-            );
+                &mut observation,
+            ));
         }
         let result = self
             .clone()
-            .proxy(index, req, observer, &mut observation, id)
+            .proxy(index, req, observer, &mut observation, id, log_state)
             .await;
         let mut response = match result {
             Ok(response) => {
@@ -1060,10 +1343,16 @@ impl PreparedGateway {
         if !response.headers().contains_key("x-request-id") {
             response.headers_mut().insert(
                 "x-request-id",
-                id.to_string().parse().expect("numeric request id"),
+                crate::logging::request_id_header(id),
             );
         }
-        Ok(response)
+        #[cfg(feature = "otel")]
+        let response = if let Some(request) = otel_request {
+            response.map(|body| crate::telemetry::otel::observe_body(body, request))
+        } else {
+            response
+        };
+        Ok(observe_response(response, &mut observation))
     }
     async fn proxy<B>(
         self: Arc<Self>,
@@ -1072,14 +1361,20 @@ impl PreparedGateway {
         observer: Option<Arc<dyn crate::Observer>>,
         observation: &mut Option<crate::telemetry::Observation>,
         id: u64,
+        log_state: Option<Arc<crate::logging::RequestLogState>>,
     ) -> Result<Response<WireBody>>
     where
         B: HttpBody<Data = Bytes> + Send + 'static,
         B::Error: Send,
     {
         let route = &self.routes[index];
+        let peer = req.extensions().get::<federation::Caller>().is_some();
         if route.config.portal_models
             && crate::config::catalog_protocols::is_pending(&route.config.upstream_url)
+            && !self
+                .federation
+                .as_ref()
+                .is_some_and(|f| f.imports_at(index))
         {
             return Err(Error::Policy {
                 status: StatusCode::NOT_FOUND,
@@ -1138,7 +1433,9 @@ impl PreparedGateway {
         } else {
             None
         };
-        if let Some(key) = &self.gateway_key {
+        if let Some(key) = &self.gateway_key
+            && !peer
+        {
             // Same dialect rule as portal credentials: Bearer everywhere,
             // native headers (x-goog-api-key / x-api-key) per entry protocol.
             let supplied =
@@ -1150,9 +1447,14 @@ impl PreparedGateway {
                     .expect("static response"));
             }
         }
-        let byok = if route.byok_exposed {
+        let byok = if route.byok_exposed && !peer {
             let prepared = self.byok.as_ref().expect("prepared BYOK");
-            if route.byok {
+            if route.byok
+                && !self
+                    .federation
+                    .as_ref()
+                    .is_some_and(|f| f.imports_at(index))
+            {
                 // The direct channel has no static fallback: the key is required.
                 Some(prepared.credential(req.headers())?)
             } else {
@@ -1261,10 +1563,7 @@ impl PreparedGateway {
             None
         };
         let mut slot = Some(Lifecycle {
-            log_state: req
-                .extensions()
-                .get::<Arc<crate::logging::RequestLogState>>()
-                .cloned(),
+            log_state,
             byok,
             byok_active: false,
             upstream_complete: false,
@@ -1320,6 +1619,11 @@ impl PreparedGateway {
     {
         let route = &self.routes[index];
         let c = &self.config;
+        let peer = req.extensions().get::<federation::Caller>().copied();
+        let federated = self
+            .federation
+            .as_ref()
+            .filter(|f| peer.is_some() || f.imports_at(index));
         let reading_scope = route.reading_admission.acquire(self.reading_limit)?;
         let reading = self
             .resources
@@ -1336,7 +1640,13 @@ impl PreparedGateway {
             .operation()
             .map(|spec| operations::RequestHead::new(&req, spec))
             .transpose()?;
-        let mut body = Box::pin(req.into_body());
+        let (parts, body) = req.into_parts();
+        let client_head = route
+            .http_policy
+            .is_some()
+            .then_some((parts.uri, parts.headers));
+        drop(parts.extensions);
+        let mut body = Box::pin(body);
         let mut lease = self.pool.checkout();
         timeout(Duration::from_secs(c.body_timeout_secs), async {
             while let Some(frame) = body.frame().await {
@@ -1376,7 +1686,12 @@ impl PreparedGateway {
         if self.routing.has_path(index)
             && let Some(head) = operation_head.take()
         {
-            let model = operations::public_model(&head, lease.data_mut())?;
+            let model = if !route.config.portal_models && route.client.name() == "openai-images" {
+                let default = route.effective_model.as_deref().expect("fixed image model");
+                crate::json::raw::model_or(lease.data_mut(), default)?.into_owned()
+            } else {
+                operations::public_model(&head, lease.data_mut())?
+            };
             if let Some(credential) = life.byok.as_mut() {
                 self.byok.as_ref().expect("BYOK").bind_request(
                     credential,
@@ -1477,6 +1792,17 @@ impl PreparedGateway {
             )?;
         }
         let request_filters = life.filters.iter().any(|f| f.needs_request_json());
+        let peer_original_model = if let Some(peer) = peer
+            && request_filters
+        {
+            let model = crate::json::raw::scan(lease.data_mut(), None)?
+                .model
+                .into_owned();
+            federated.expect("prepared peer").allowed(peer, &model)?;
+            Some(model)
+        } else {
+            None
+        };
         let native_identity = route
             .client
             .passthrough_metadata(lease.data_mut(), &route.config.path)?;
@@ -1530,6 +1856,24 @@ impl PreparedGateway {
                     .is_some_and(|v| v.get("_restai").is_some())
                     && tools.wants_request(&route.config.path, b"_restai"))
         {
+            if peer.is_some() {
+                return Err(Error::Unsupported(
+                    "server tools are unavailable on federation calls".into(),
+                ));
+            }
+            if let Some(federation) = federated {
+                let model = match filtered_input.as_ref() {
+                    Some(input) => std::borrow::Cow::Borrowed(
+                        input.get("model").and_then(Value::as_str).unwrap_or(""),
+                    ),
+                    None => crate::json::raw::model_or(lease.data_mut(), "")?,
+                };
+                if federation.imported_route(&self, index, &model)?.is_some() {
+                    return Err(Error::Unsupported(
+                        "server tools are unavailable on federation calls".into(),
+                    ));
+                }
+            }
             let mut input = if let Some(input) = filtered_input.take() {
                 input
             } else {
@@ -1572,7 +1916,10 @@ impl PreparedGateway {
             None
         };
         let mut routing_scan = None;
-        let selected = if self.routing.has_path(index) {
+        let has_routing = self.routing.has_path(index);
+        let mut imported = false;
+        let mut peer_alias = None;
+        let selected = if has_routing || federated.is_some() {
             let input_bytes: &[u8] = lease.data_mut();
             let filtered_metadata = if let Some(canonical) = &routing_canonical {
                 Some(crate::protocol::RequestMetadata {
@@ -1603,86 +1950,127 @@ impl PreparedGateway {
                 .map(|m| m.model.as_str())
                 .or_else(|| scanned.as_ref().map(|m| m.model.as_ref()))
                 .expect("routing metadata");
-            let output_cap = if self.routing.has_token_limits(index) {
-                if let Some(canonical) = &routing_canonical {
-                    canonical.max_tokens
-                } else if let Some(input) = &filtered_input {
-                    route.client.output_limit(crate::json::Ref::Compat(input))
-                } else {
-                    crate::json::with_slice(input_bytes, |v| Ok(route.client.output_limit(v)))?
-                }
-            } else {
-                None
-            };
-            // BYOK channels only take requests that actually carry a caller
-            // key; otherwise they stay out of the candidate set entirely.
-            let byok_blocked = AtomicBool::new(false);
-            let resolved = self
-                .routing
-                .resolve(
-                    index,
-                    model,
-                    output_cap,
-                    life.routing_identity,
-                    life.manual_channel.as_deref(),
-                    |target| {
-                        let target = &self.routes[target];
-                        let keyed = !target.byok || life.byok.is_some();
-                        if !keyed {
-                            byok_blocked.store(true, Ordering::Relaxed);
-                        }
-                        keyed
-                            && target.portal_channel.as_ref().is_none_or(|c| c.available())
-                            && life.access.as_ref().is_none_or(|a| {
-                                a.allows_channel(target.authorization_model(model), target.byok)
-                            })
-                    },
-                    |target| match self.routes[target]
-                        .upstream_admission
-                        .acquire(self.upstream_limit)
+            let mut allowed = None;
+            let mut remote = None;
+            if let Some(federation) = federated {
+                if let Some(peer) = peer {
+                    if peer_original_model
+                        .as_deref()
+                        .is_some_and(|original| original != model)
                     {
-                        Ok(p) => Ok(Some(p)),
-                        Err(Error::Busy) => Ok(None),
-                        Err(e) => Err(e),
-                    },
-                )
-                .await;
-            let (selection, origin_permit) = match resolved {
-                Ok(ok) => ok,
-                // Every candidate the caller could use needs the key they did
-                // not supply; that is a caller failure, not a pool outage.
-                Err(Error::Policy { status, reason, .. })
-                    if byok_blocked.load(Ordering::Relaxed)
-                        && matches!(
-                            (status, reason),
-                            (StatusCode::SERVICE_UNAVAILABLE, "no_available_deployment")
-                                | (StatusCode::FORBIDDEN, "no_authorized_deployment")
-                        ) =>
-                {
+                        return Err(Error::Invalid(
+                            "request hooks cannot change a federated model".into(),
+                        ));
+                    }
+                    allowed = Some(federation.allowed(peer, model)?);
+                } else {
+                    remote = federation.imported_route(&self, index, model)?;
+                }
+            }
+            if let Some(remote) = remote {
+                imported = true;
+                peer_alias = remote.alias;
+                routing_scan = scanned.map(crate::json::raw::Metadata::into_owned);
+                remote.route
+            } else if !has_routing {
+                if allowed.is_some_and(|routes| !routes.contains(&index)) {
                     return Err(Error::Policy {
-                        status: StatusCode::UNAUTHORIZED,
-                        reason: "invalid_byok_key",
+                        status: StatusCode::NOT_FOUND,
+                        reason: "federation_model_not_shared",
                         retry_after: None,
                     });
                 }
-                Err(e) => return Err(e),
-            };
-            life._scopes.push(origin_permit);
-            if let Some(o) = &mut life.observation {
-                o.report.deployment = Some(selection.lease.id());
-                o.report.client_model = Some(selection.model.clone());
+                if !request_filters
+                    && route.config.client_protocol == route.config.upstream_protocol
+                {
+                    routing_scan = scanned.map(crate::json::raw::Metadata::into_owned);
+                }
+                index
+            } else {
+                let output_cap = if self.routing.has_token_limits(index) {
+                    if let Some(canonical) = &routing_canonical {
+                        canonical.max_tokens
+                    } else if let Some(input) = &filtered_input {
+                        route.client.output_limit(crate::json::Ref::Compat(input))
+                    } else {
+                        crate::json::with_slice(input_bytes, |v| Ok(route.client.output_limit(v)))?
+                    }
+                } else {
+                    None
+                };
+                // BYOK channels only take requests that actually carry a caller
+                // key; otherwise they stay out of the candidate set entirely.
+                let byok_blocked = AtomicBool::new(false);
+                let resolved = self
+                    .routing
+                    .resolve(
+                        index,
+                        model,
+                        output_cap,
+                        life.routing_identity,
+                        life.manual_channel.as_deref(),
+                        |target| {
+                            if allowed.is_some_and(|allowed| !allowed.contains(&target)) {
+                                return false;
+                            }
+                            let target = &self.routes[target];
+                            let keyed = !target.byok || life.byok.is_some();
+                            if !keyed {
+                                byok_blocked.store(true, Ordering::Relaxed);
+                            }
+                            keyed
+                                && target.portal_channel.as_ref().is_none_or(|c| c.available())
+                                && life.access.as_ref().is_none_or(|a| {
+                                    a.allows_channel(target.authorization_model(model), target.byok)
+                                })
+                        },
+                        |target| match self.routes[target]
+                            .upstream_admission
+                            .acquire(self.upstream_limit)
+                        {
+                            Ok(p) => Ok(Some(p)),
+                            Err(Error::Busy) => Ok(None),
+                            Err(e) => Err(e),
+                        },
+                    )
+                    .await;
+                let (selection, origin_permit) = match resolved {
+                    Ok(ok) => ok,
+                    // Every candidate the caller could use needs the key they did
+                    // not supply; that is a caller failure, not a pool outage.
+                    Err(Error::Policy { status, reason, .. })
+                        if byok_blocked.load(Ordering::Relaxed)
+                            && matches!(
+                                (status, reason),
+                                (StatusCode::SERVICE_UNAVAILABLE, "no_available_deployment")
+                                    | (StatusCode::FORBIDDEN, "no_authorized_deployment")
+                            ) =>
+                    {
+                        return Err(Error::Policy {
+                            status: StatusCode::UNAUTHORIZED,
+                            reason: "invalid_byok_key",
+                            retry_after: None,
+                        });
+                    }
+                    Err(e) => return Err(e),
+                };
+                life._scopes.push(origin_permit);
+                if let Some(o) = &mut life.observation {
+                    o.report.deployment = Some(selection.lease.id());
+                    o.report.client_model = Some(selection.model.clone());
+                }
+                life.deployment = Some(selection.lease);
+                let chosen = &self.routes[selection.route];
+                if chosen.config.client_protocol == chosen.config.upstream_protocol
+                    && !request_filters
+                    && chosen.client.builtin_protocol().is_some()
+                    && !chosen.client.asynchronous()
+                    && !chosen.upstream.asynchronous()
+                {
+                    routing_scan = scanned.map(crate::json::raw::Metadata::into_owned);
+                }
+                selection.route
             }
-            life.deployment = Some(selection.lease);
-            let chosen = &self.routes[selection.route];
-            if chosen.config.client_protocol == chosen.config.upstream_protocol
-                && !request_filters
-                && chosen.client.builtin_protocol().is_some()
-                && !chosen.client.asynchronous()
-                && !chosen.upstream.asynchronous()
-            {
-                routing_scan = scanned.map(crate::json::raw::Metadata::into_owned);
-            }
-            selection.route
         } else {
             index
         };
@@ -1694,7 +2082,7 @@ impl PreparedGateway {
             o.report.byok = life.byok_active;
         }
         // Acquire the selected origin, not the legacy placeholder's origin.
-        if !self.routing.has_path(index) {
+        if !has_routing || imported {
             life._scopes
                 .push(route.upstream_admission.acquire(self.upstream_limit)?);
         }
@@ -1778,11 +2166,9 @@ impl PreparedGateway {
                 if model_in_path {
                     None
                 } else {
-                    route
-                        .config
-                        .upstream_model
-                        .as_deref()
-                        .zip(route.model_json.as_ref())
+                    peer_alias.as_ref().map(|alias| (alias.remote_id.as_ref(), &alias.json)).or_else(|| {
+                        route.config.upstream_model.as_deref().zip(route.model_json.as_ref())
+                    })
                 },
                 if model_in_path {
                     None
@@ -1923,7 +2309,7 @@ impl PreparedGateway {
                     input["stream_options"]["include_usage"] = json!(true);
                 }
                 if !model_in_path {
-                    if let Some(model) = &route.config.upstream_model {
+                    if let Some(model) = peer_alias.as_ref().map(|alias| alias.remote_id.as_ref()).or(route.config.upstream_model.as_deref()) {
                         input["model"] = json!(model);
                     }
                     if route.config.stream.is_some() {
@@ -1941,6 +2327,19 @@ impl PreparedGateway {
         let model = metadata.model;
         let stream = route.config.stream.unwrap_or(metadata.stream);
         let include_usage = metadata.include_usage;
+        #[cfg(feature = "otel")]
+        let mut promoted_stream = if stream {
+            let allow_terminal = c.observability.otel.performance.stream_usage_terminal
+                && !convert && !life.strict_metering() && !life.byok_active
+                && life.filters.is_empty() && life.access.is_none();
+            life.observation.as_mut().is_some_and(|o| {
+                let eligible = allow_terminal && o.usage_enabled
+                    && o.owned.as_ref().is_some_and(|owned| owned.supports_terminal_sse(c.max_event_bytes));
+                !eligible && o.promote_owned()
+            })
+        } else {
+            false
+        };
         if model.is_empty() || model.len() > 256 {
             return Err(Error::Invalid("model must have 1..=256 bytes".into()));
         }
@@ -1957,14 +2356,19 @@ impl PreparedGateway {
             });
         }
         if let Some(o) = &mut life.observation {
-            o.report.upstream_model = route.effective_model.clone();
+            o.report.upstream_model = peer_alias.as_ref().map(|alias| alias.remote_id.clone()).or_else(|| route.effective_model.clone());
             o.report.metering_model = route
                 .metering_model
                 .clone()
+                .or_else(|| peer_alias.as_ref().map(|_| Arc::from(model.as_str())))
                 .or_else(|| o.report.upstream_model.clone());
             if o.exports_reports() {
                 if o.report.client_model.is_none() {
-                    o.report.client_model = Some(model.as_str().into());
+                    o.report.client_model = Some(report_client_model(
+                        &model,
+                        o.report.upstream_model.as_ref(),
+                        o.report.metering_model.as_ref(),
+                    ));
                 }
                 if o.report.upstream_model.is_none() {
                     o.report.upstream_model = o.report.client_model.clone();
@@ -1979,6 +2383,14 @@ impl PreparedGateway {
             return Err(Error::Limit("upstream request bytes"));
         }
         request_budget.resize(output_len)?;
+        let exchange = client_head.as_ref().map(|(uri, headers)| {
+            http_policy::Exchange::new(route, &route.config.client_protocol, uri, headers)
+        });
+        let http = exchange
+            .as_ref()
+            .map(|exchange| exchange.request(&route.urls[usize::from(stream)]))
+            .transpose()?
+            .unwrap_or_default();
         if let Some(d) = &mut life.deployment {
             d.reserve_tokens(
                 &chain,
@@ -2016,14 +2428,19 @@ impl PreparedGateway {
         }
         let response = self
             .send_inference(
-                route,
+                InferenceTarget {
+                    route,
+                    credential: life.byok_active.then_some(life.byok.as_ref()).flatten(),
+                    http,
+                },
                 chain,
                 stream,
-                life.observation.as_ref().and_then(|o| o.report.trace),
+                life.observation.as_mut(),
                 life.access.as_ref().and_then(|a| a.correlation()),
-                life.byok_active.then_some(life.byok.as_ref()).flatten(),
             )
             .await?;
+        #[cfg(feature = "otel")]
+        let mut response = response;
         drop(request_owner);
         drop(request_budget);
         if let Some(t) = &mut life.access {
@@ -2051,11 +2468,30 @@ impl PreparedGateway {
                 response.headers().get(header::RETRY_AFTER),
             );
         }
+        let http_response = exchange
+            .as_ref()
+            .map(|exchange| exchange.response(response.status(), response.headers()))
+            .unwrap_or_default();
         if !response.status().is_success() {
-            let error = self
-                .upstream_error(response, route, life.byok.as_ref())
+            // Error bodies may be drained/recycled independently of Lifecycle.
+            // Restore the general observer before that asynchronous ownership
+            // split so their byte/end facts retain the original semantics.
+            #[cfg(feature = "otel")]
+            if let Some(o) = &mut life.observation
+                && o.promote_owned()
+            {
+                response = response.with_observation(o.otel.as_ref().and_then(|r| r.current()));
+            }
+            let reply = self
+                .upstream_error_reply(
+                    response,
+                    route,
+                    life.byok.as_ref(),
+                    route.client.as_ref(),
+                    http_response,
+                    client_head.as_ref().map(|(_, headers)| headers),
+                )
                 .await;
-            let reply = error_response(&error, Some(route.client.as_ref()));
             life.ctx.state.advance(Phase::Failed)?;
             return Ok(reply);
         }
@@ -2101,29 +2537,99 @@ impl PreparedGateway {
             } else {
                 None
             };
+            #[cfg(feature = "otel")]
+            if let Some(o) = &mut life.observation
+                && o.owned.as_ref().is_some_and(|owned| owned.eligible_sse_length(response.content_length(), c.max_event_bytes).is_none())
+                && o.promote_owned()
+            {
+                promoted_stream = true;
+                response = response.with_observation(o.otel.as_ref().and_then(|r| r.current()));
+            }
+            #[cfg(feature = "otel")]
+            let downstream = if promoted_stream {
+                life.observation.as_ref().and_then(|o| o.otel.clone())
+            } else {
+                None
+            };
+            let life = slot.take().expect("request lifecycle");
+            #[cfg(feature = "otel")]
+            let owned_fixed = life.observation.as_ref().and_then(|o| o.owned.as_ref()).and_then(|o|
+                o.eligible_sse_length(response.content_length(), c.max_event_bytes));
+            #[cfg(feature = "otel")]
+            let stream_body = if let Some(len) = owned_fixed {
+                debug_assert!(codecs.is_none() && life.filters.is_empty() && life.access.is_none() && !life.strict_metering() && !life.byok_active);
+                self.fixed_owned_sse_body(response, life, route.upstream.clone(), len)
+            } else {
+                self.clone().stream_body(
+                    response, life, codecs, route.config.upstream_protocol.clone(), route.client.clone(),
+                )
+            };
+            #[cfg(not(feature = "otel"))]
             let stream_body = self.clone().stream_body(
-                response,
-                slot.take().expect("request lifecycle"),
-                codecs,
-                route.config.upstream_protocol.clone(),
-                route.client.clone(),
+                response, life, codecs, route.config.upstream_protocol.clone(), route.client.clone(),
             );
-            Ok(Response::builder()
-                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
-                .header(header::CACHE_CONTROL, "no-cache, no-transform")
-                .header("x-accel-buffering", "no")
-                .header("x-request-id", id.to_string())
-                .body(stream_body)
-                .expect("static headers"))
+            #[cfg(feature = "otel")]
+            let stream_body = if let Some(request) = downstream {
+                crate::telemetry::otel::observe_body(stream_body, request)
+            } else {
+                stream_body
+            };
+            Ok(http_response.apply(
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                    .header(header::CACHE_CONTROL, "no-cache, no-transform")
+                    .header("x-accel-buffering", "no")
+                    .header("x-request-id", crate::logging::request_id_header(id))
+                    .body(stream_body)
+                    .expect("static headers"),
+            ))
         } else {
+            #[cfg(feature = "otel")]
+            if response.content_length().is_none()
+                && let Some(o) = &mut life.observation
+                && o.promote_owned()
+            {
+                response = response.with_observation(o.otel.as_ref().and_then(|r| r.current()));
+            }
             if response
                 .content_length()
                 .is_some_and(|n| n > c.max_response_bytes as u64)
             {
                 return Err(Error::UpstreamLimit("upstream response bytes"));
             }
+            #[cfg(feature = "otel")]
+            let deferred_usage = !convert
+                && !life.strict_metering()
+                && !life.byok_active
+                && !life
+                    .filters
+                    .iter()
+                    .any(|f| f.needs_response_json() || f.needs_billing())
+                && response.content_length().is_some()
+                && life.observation.as_mut().is_some_and(|o| {
+                    if !o.usage_enabled {
+                        return false;
+                    }
+                    if let Some(owned) = &mut o.owned {
+                        return owned.defer_usage(
+                            route.upstream.clone(),
+                            c.max_response_bytes,
+                            response.content_length().unwrap_or(0) as usize,
+                        );
+                    }
+                    o.otel.as_ref().is_some_and(|otel| {
+                        otel.defer_usage(
+                            route.upstream.clone(),
+                            false,
+                            c.max_response_bytes,
+                            response.content_length().unwrap_or(0) as usize,
+                        )
+                    })
+                });
+            #[cfg(not(feature = "otel"))]
+            let deferred_usage = false;
             if !convert
-                && !life.wants_usage()
+                && (!life.wants_usage() || deferred_usage)
                 && !life
                     .filters
                     .iter()
@@ -2131,17 +2637,19 @@ impl PreparedGateway {
                 && let Some(length) = response.content_length()
             {
                 life.ctx.state.advance(Phase::Streaming)?;
-                return Ok(Response::builder()
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::CONTENT_LENGTH, length)
-                    .header("x-request-id", id.to_string())
-                    .body(body::raw_json(
-                        response,
-                        slot.take().expect("request lifecycle"),
-                        length,
-                        Duration::from_secs(c.body_timeout_secs),
-                    ))
-                    .expect("static headers"));
+                return Ok(http_response.apply(
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::CONTENT_LENGTH, length)
+                        .header("x-request-id", crate::logging::request_id_header(id))
+                        .body(body::raw_json(
+                            response,
+                            slot.take().expect("request lifecycle"),
+                            length,
+                            Duration::from_secs(c.body_timeout_secs),
+                        ))
+                        .expect("static headers"),
+                ));
             }
             let mut upstream = response.bytes_stream();
             let mut lease = self.pool.checkout();
@@ -2342,23 +2850,31 @@ impl PreparedGateway {
             let output_len = output.len();
             life.finish_accounting().await?;
             let body = json_body(output, owner, slot.take().expect("request lifecycle"));
-            Ok(Response::builder()
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::CONTENT_LENGTH, output_len)
-                .header("x-request-id", id.to_string())
-                .body(body)
-                .expect("static response"))
+            Ok(http_response.apply(
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_LENGTH, output_len)
+                    .header("x-request-id", crate::logging::request_id_header(id))
+                    .body(body)
+                    .expect("static response"),
+            ))
         }
     }
     async fn send_inference(
         &self,
-        route: &PreparedRoute,
+        target: InferenceTarget<'_>,
         chain: crate::buffer::BufferChain,
         stream: bool,
-        trace: Option<crate::telemetry::TraceContext>,
+        observation: Option<&mut crate::telemetry::Observation>,
         correlation: Option<String>,
-        credential: Option<&crate::config::Credential>,
     ) -> Result<transport::UpstreamResponse> {
+        let InferenceTarget {
+            route,
+            credential,
+            http,
+        } = target;
+        #[cfg(feature = "otel")]
+        let mut observation = observation;
         let output_len = chain.byte_len();
         let output = if chain.len() == 1 {
             reqwest::Body::from(chain.into_iter().next().expect("one segment"))
@@ -2367,40 +2883,77 @@ impl PreparedGateway {
                 chain.into_iter().map(Ok::<_, std::io::Error>),
             ))
         };
-        let url = route.urls[usize::from(stream)].clone();
+        let mut url = route.urls[usize::from(stream)].clone();
+        http.apply_query(&mut url);
         if let Some(credential) = credential {
             credential.authorize(&url)?;
         }
+        #[cfg(feature = "otel")]
+        let call = observation.as_ref().and_then(|o| o.otel.as_ref()).map(|o| {
+            o.begin(
+                &http::Method::POST,
+                &url,
+                &route.config.upstream_protocol,
+                stream,
+                self.config.max_event_bytes,
+            )
+        });
+        let trace = observation.as_ref().and_then(|o| o.report.trace);
+        #[cfg(feature = "otel")]
+        let trace = if let Some(owned) = observation.as_mut().and_then(|o| o.owned.as_mut()) {
+            let identity = owned.begin(&http::Method::POST, &url, &route.config.upstream_protocol);
+            if stream { owned.mark_stream(); }
+            identity.or(trace)
+        } else {
+            call.as_ref().and_then(|c| c.trace()).or(trace)
+        };
         let (client, pool_lease) = self
             .http
             .select(&url, route.pools[usize::from(stream)].as_ref());
-        let mut request = client
-            .post(url)
-            .header(header::CONTENT_LENGTH, output_len)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ACCEPT_ENCODING, "identity")
-            .header(
-                header::ACCEPT,
-                if stream {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                },
-            )
-            .body(output);
-        let headers = route.request_headers(credential)?;
-        for (name, value) in headers.as_ref() {
-            request = request.header(name, value.clone());
+        let route_headers = route.request_headers(credential)?;
+        // Reserve before propagation: four explicit headers, HTTP/1 Host and
+        // one vacant slot. HeaderMap::entry reserves BEFORE looking up even an
+        // existing Content-Length, so a completely full table still grows.
+        // Keep normal reqwest execution, append order and credential sensitivity.
+        let mut request = client.post(url).body(output).build().map_err(Error::http)?;
+        let headers = request.headers_mut();
+        headers.reserve(
+            route_headers.len() + 6 + usize::from(trace.is_some()) + usize::from(correlation.is_some()),
+        );
+        let (length, trace_header) = if let Some(trace) = trace {
+            let (length, parent) = trace.header_with_length(output_len as u64);
+            (length, Some(parent))
+        } else {
+            (http::HeaderValue::from(output_len as u64), None)
+        };
+        headers.append(header::CONTENT_LENGTH, length);
+        headers.append(
+            header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        headers.append(
+            header::ACCEPT_ENCODING,
+            http::HeaderValue::from_static("identity"),
+        );
+        headers.append(
+            header::ACCEPT,
+            http::HeaderValue::from_static(if stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            }),
+        );
+        for (name, value) in route_headers.as_ref() {
+            headers.append(name, value.clone());
         }
-        if let Some(trace) = trace {
-            request = request.header("traceparent", trace.header());
+        http.apply_headers(headers);
+        if let Some(parent) = trace_header {
+            headers.append(http::header::HeaderName::from_static("traceparent"), parent);
         }
-        if let Some(id) = correlation {
-            request = request.header("x-client-request-id", id);
-        }
+        let request = append_correlation(client, request, correlation)?;
         let response = timeout(
             Duration::from_secs(self.config.upstream_header_timeout_secs),
-            request.send(),
+            client.execute(request),
         )
         .await
         .map_err(|_| Error::Timeout("upstream headers"))?
@@ -2409,8 +2962,98 @@ impl PreparedGateway {
             tracing::debug!(error=?error, "upstream request transport failed");
             Error::http(error)
         })?;
-        Ok(transport::UpstreamResponse::new(response, pool_lease))
+        #[cfg(feature = "otel")]
+        if let Some(owned) = observation.as_mut().and_then(|o| o.owned.as_mut()) {
+            owned.headers(response.status().as_u16());
+        }
+        let response = transport::UpstreamResponse::new(response, pool_lease);
+        #[cfg(feature = "otel")]
+        let response = response.with_observation(call);
+        Ok(response)
     }
+    /// An eligible transparent stream has no business decoding, metering,
+    /// filtering or heartbeat output. Keep that machinery out of the boxed
+    /// forwarding future. Only observation can promote on a fragmented read.
+    #[cfg(feature = "otel")]
+    fn fixed_owned_sse_body(
+        &self,
+        response: transport::UpstreamResponse,
+        mut life: Lifecycle,
+        adapter: Arc<dyn ProtocolAdapter>,
+        len: usize,
+    ) -> WireBody {
+        let idle = Duration::from_secs(self.config.stream_idle_timeout_secs);
+        let lifetime = Duration::from_secs(self.config.max_stream_secs);
+        let max_event = self.config.max_event_bytes;
+        let wait_ms = self.config.observability.otel.performance.stream_credit_wait_ms;
+        frames(async_stream::try_stream! {
+            let mut upstream = response.bytes_stream();
+            let total = Instant::now() + lifetime;
+            let mut shared: Option<(crate::telemetry::otel::RequestObservation, crate::telemetry::otel::Attempt, bool)> = None;
+            loop {
+                // Idle is charged only while polling; time in `yield` is
+                // downstream backpressure. Even a full frame must reach EOF.
+                let deadline = (Instant::now() + idle).min(total);
+                let next = tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout("upstream SSE idle or stream lifetime")),
+                    next = upstream.next() => Ok(next),
+                };
+                let next = match next {
+                    Ok(next) => next,
+                    Err(error) => {
+                        life.ctx.state.advance(Phase::Failed)?;
+                        Err::<_, Error>(error)?
+                    }
+                };
+                let o = life.observation.as_mut().expect("owned stream observation");
+                let chunk = match next {
+                    Some(Ok(chunk)) => chunk,
+                    Some(Err(_)) => {
+                        life.ctx.state.advance(Phase::Failed)?;
+                        Err::<Bytes, Error>(Error::Protocol("upstream stream read failed".into()))?
+                    }
+                    None => {
+                        if let Some(owned) = &mut o.owned { owned.call_end(true, false); }
+                        else if let Some((_, call, _)) = &shared {
+                            call.end(true);
+                        }
+                        life.upstream_complete = true;
+                        life.ctx.state.advance(Phase::Completed)?;
+                        break;
+                    }
+                };
+                let arrival = (!chunk.is_empty()).then(std::time::Instant::now);
+                o.chunk(chunk.len(), false);
+                if let Some(at) = arrival {
+                    if let Some(owned) = &mut o.owned {
+                        if owned.capture_sse(adapter.clone(), &chunk, len, at, max_event) {
+                            yield Frame::data(chunk.into());
+                            continue;
+                        }
+                        // Fragmentation or pressure: the existing bounded
+                        // mailbox observes the original first frame too.
+                        o.promote_owned();
+                        let request = o.otel.as_ref().expect("promotion installs observation").clone();
+                        let call = request.current().expect("promoted upstream call");
+                        call.prefer_existing_decoder();
+                        let admitted = request.defer_usage(adapter.clone(), true, max_event, 0);
+                        debug_assert!(admitted, "the owned ticket transfers admission to its mailbox");
+                        let ttft = request.delegate_transparent_delivery(adapter.name(), max_event);
+                        shared = Some((request, call, ttft));
+                    }
+                    if let Some((request, call, ttft)) = &shared {
+                        call.record_stream_arrival(at);
+                        if let Some(wait) = request.stream_chunk(&chunk, Some(call), *ttft, wait_ms) {
+                            Box::pin(wait.retry()).await;
+                        }
+                    }
+                }
+                yield Frame::data(chunk.into());
+            }
+        })
+    }
+
     fn stream_body(
         self: Arc<Self>,
         response: transport::UpstreamResponse,
@@ -2421,8 +3064,10 @@ impl PreparedGateway {
     ) -> WireBody {
         frames(async_stream::try_stream! {
             let version=response.version();
-            let mut upstream=response.bytes_stream();
             let c=&self.config;
+            #[cfg(feature="otel")]
+            let terminal_len=life.observation.as_ref().and_then(|o|o.owned.as_ref()).and_then(|o|o.eligible_sse_length(response.content_length(),c.max_event_bytes));
+            let mut upstream=response.bytes_stream();
             let filter_sse=life.filters.iter().any(|f|f.needs_sse_events());
             let billing=life.filters.iter().any(|f|f.needs_billing());
             let funded=life.strict_metering()||life.byok_active;
@@ -2443,7 +3088,22 @@ impl PreparedGateway {
             }
             let mut discard=MeterOnlyEncoder;
             let parse=transform||billing||funded;
+            #[cfg(feature="otel")]
+            let mut otel_call=life.observation.as_ref().and_then(|o|o.otel.as_ref()).and_then(|o|o.current());
+            #[cfg(feature="otel")]
+            if (parse || observe_only) && let Some(call)=&otel_call {call.prefer_existing_decoder();}
+
+            #[cfg(feature="otel")]
+            let mut deferred_usage=if observe_only && !parse {
+                life.observation.as_ref().and_then(|o|o.otel.as_ref()).filter(|o|
+                    o.defer_usage(usage_adapter.as_ref().expect("usage adapter").clone(),true,c.max_event_bytes,0)).cloned()
+            } else { None };
             let mut analytics_active=observe_only;
+            #[cfg(feature="otel")]
+            if deferred_usage.is_some() {analytics_active=false;}
+            #[cfg(feature="otel")]
+            let mut transparent_ttft=deferred_usage.as_ref().is_some_and(|o|
+                otel_call.is_some() && o.delegate_transparent_delivery(&upstream_protocol, c.max_event_bytes));
             let mut input_events=Vec::new();let mut pending=Vec::new();
             let mut sse=sse::Decoder::new(c.max_event_bytes);
             let mut idle_remaining=Duration::from_secs(c.stream_idle_timeout_secs);
@@ -2467,6 +3127,11 @@ impl PreparedGateway {
                     Some(Ok(chunk))=>chunk,
                     Some(Err(_))=>{life.ctx.state.advance(Phase::Failed)?;let error=Error::Protocol("upstream stream read failed".into());let packet=stream_error_for(&error,Some(client.as_ref()));if !transform{Err::<(),Error>(error)?;}yield Frame::data(packet.into());break;}
                     None=>{
+                        #[cfg(feature="otel")]
+                        if terminal_len.is_some() {
+                            if let Some(o)=life.observation.as_mut().and_then(|o|o.owned.as_mut()) { o.call_end(true,false); }
+                            else if let Some(call)=&otel_call { call.end(true); }
+                        }
                         let finished=async {
                             if !parse{return Ok(Vec::new());}sse.finish()?;
                             let mut out=Vec::new();if let Some((decoder,encoder))=&mut codecs {
@@ -2493,15 +3158,51 @@ impl PreparedGateway {
                         break;
                     }
                 };
+                #[cfg(feature="otel")]
+                let terminal_arrival=(terminal_len.is_some() && !chunk.is_empty()).then(std::time::Instant::now);
                 if let Some(o)=&mut life.observation {o.chunk(chunk.len(),false);}
                 idle_remaining=Duration::from_secs(c.stream_idle_timeout_secs);
                 heartbeat=Instant::now()+Duration::from_secs(c.heartbeat_secs);
                 if !parse {
+                    #[cfg(feature="otel")]
+                    if let Some(len)=terminal_len
+                        && let Some(observation)=&mut life.observation
+                    {
+                        if let Some(at)=terminal_arrival {
+                            if let Some(owned)=&mut observation.owned {
+                                if owned.capture_sse(usage_adapter.as_ref().expect("terminal SSE adapter").clone(),&chunk,len,at,c.max_event_bytes) {
+                                    yield Frame::data(chunk.into());continue;
+                                }
+                                // First nonempty frame was fragmented or could not
+                                // retain credit. Materialize normal streaming state
+                                // before handing off its first fact.
+                                observation.promote_owned();
+                                otel_call=observation.otel.as_ref().and_then(|o|o.current());
+                                if let Some(call)=&otel_call {call.prefer_existing_decoder();}
+                                deferred_usage=observation.otel.as_ref().filter(|o|o.defer_usage(usage_adapter.as_ref().expect("usage adapter").clone(),true,c.max_event_bytes,0)).cloned();
+                                transparent_ttft=deferred_usage.as_ref().is_some_and(|o|otel_call.is_some()&&o.delegate_transparent_delivery(&upstream_protocol,c.max_event_bytes));
+                                if deferred_usage.is_some() {analytics_active=false;}
+                            }
+                            if let Some(call)=&otel_call {call.record_stream_arrival(at);}
+                        } else if observation.owned.is_some() {
+                            yield Frame::data(chunk.into());continue;
+                        }
+                    }
+                    #[cfg(feature="otel")]
+                    if let Some(o)=&deferred_usage && let Some(wait)=o.stream_chunk(&chunk, otel_call.as_ref(), transparent_ttft, c.observability.otel.performance.stream_credit_wait_ms) {
+                        // Do not poll more upstream while holding the current chunk.
+                        // Forwarding continues even when optional telemetry times out.
+                        // Keep timer/waker state out of ordinary response bodies.
+                        Box::pin(wait.retry()).await;
+                    }
                     if analytics_active && let Some(adapter)=&usage_adapter {
                         for start in (0..chunk.len()).step_by(c.buffer_size) {
                             let fragment=chunk.slice(start..chunk.len().min(start+c.buffer_size));
                             if sse.push_bytes_into(fragment,&mut input_events).is_err(){analytics_active=false;sse=sse::Decoder::new(c.max_event_bytes);input_events.clear();if let Some(o)=&mut life.observation{o.report.error=Some("invalid_optional_sse");}break;}
-                            for event in input_events.drain(..){match adapter.observe_stream_usage(&mut observed_record,&event){Ok(complete)=>life.observe_usage(&observed_record,complete)?,Err(_)=>{if let Some(o)=&mut life.observation{o.report.error=Some("invalid_optional_usage");}}}}
+                            for event in input_events.drain(..){
+                                #[cfg(feature = "otel")]
+                                if let Some(call)=&otel_call {call.event(&event);}
+                                match adapter.observe_stream_usage(&mut observed_record,&event){Ok(complete)=>life.observe_usage(&observed_record,complete)?,Err(_)=>{if let Some(o)=&mut life.observation{o.report.error=Some("invalid_optional_usage");}}}}
                         }
                     }
                     yield Frame::data(chunk.into());continue;
@@ -2519,6 +3220,8 @@ impl PreparedGateway {
                             if let Some(adapter)=&usage_adapter && let Ok(complete)=adapter.observe_stream_usage(&mut observed_record,&event) {life.observe_usage(&observed_record,complete)?;}
                             // Retain raw data only for subscribed hooks. Trusted source
                             // decoding/metering precedes fallible presentation hooks.
+                            #[cfg(feature = "otel")]
+                            if let Some(call)=&otel_call {call.event(&event);}
                             let billing_event=billing.then(||event.clone());
                             if let Some((decoder,encoder))=&mut codecs{
                                 let was_complete=decoder.is_complete();
@@ -2559,6 +3262,8 @@ impl PreparedGateway {
                 }
                 let terminal=codecs.as_ref().is_some_and(|(d,_)|d.is_complete())||meter_only.as_ref().is_some_and(|d|d.is_complete());
                 if terminal {
+                    #[cfg(feature = "otel")]
+                    if let Some(call)=life.observation.as_ref().and_then(|o|o.otel.as_ref()).and_then(|o|o.current()){call.end(true);}
                     if life.durable() && let Err(error)=sse.finish() {life.ctx.state.advance(Phase::Failed)?;life.upstream_complete=false;Err::<(),Error>(error)?;}
                     life.upstream_complete=true;
                     life.finish_accounting().await?;
@@ -2611,6 +3316,20 @@ fn stream_error_for(error: &Error, adapter: Option<&dyn ProtocolAdapter>) -> Byt
         crate::json::to_string(&body).expect("serializable stream error")
     ))
 }
+// Reuse an immutable name only when it is the actual client model, not an
+// upstream alias. Dynamic names keep the existing bounded owned fallback.
+fn report_client_model(
+    model: &str,
+    upstream: Option<&Arc<str>>,
+    metering: Option<&Arc<str>>,
+) -> Arc<str> {
+    upstream
+        .filter(|value| value.as_ref() == model)
+        .or_else(|| metering.filter(|value| value.as_ref() == model))
+        .cloned()
+        .unwrap_or_else(|| Arc::from(model))
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
     for i in 0..a.len().max(b.len()) {
@@ -2622,6 +3341,102 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod response_tests {
     use super::*;
+    #[test]
+    fn report_client_model_reuses_only_exact_names_without_allocating() {
+        let upstream: Arc<str> = "model-a".into();
+        let metering: Arc<str> = "model-b".into();
+        let measured = allocation_counter::measure(|| {
+            for _ in 0..1000 {
+                assert!(Arc::ptr_eq(
+                    &report_client_model("model-a", Some(&upstream), Some(&metering)),
+                    &upstream,
+                ));
+                assert!(Arc::ptr_eq(
+                    &report_client_model("model-b", Some(&upstream), Some(&metering)),
+                    &metering,
+                ));
+            }
+        });
+        assert_eq!(measured.count_total, 0);
+        let dynamic = report_client_model("client-alias", Some(&upstream), Some(&metering));
+        assert_eq!(dynamic.as_ref(), "client-alias");
+        assert!(!Arc::ptr_eq(&dynamic, &upstream));
+        assert!(!Arc::ptr_eq(&dynamic, &metering));
+        assert_eq!(report_client_model("dynamic", None, None).as_ref(), "dynamic");
+    }
+
+    #[test]
+    fn correlation_keeps_duplicate_order_and_sensitive_headers() {
+        let client = reqwest::Client::new();
+        let mut auth = http::HeaderValue::from_static("Bearer private-test-key");
+        auth.set_sensitive(true);
+        let request = client
+            .post("http://127.0.0.1/")
+            .header("x-client-request-id", "route-value")
+            .header(header::AUTHORIZATION, auth)
+            .header("traceparent", "original-trace")
+            .build()
+            .unwrap();
+        let request = append_correlation(&client, request, Some("request-value".into())).unwrap();
+        let ids: Vec<_> = request
+            .headers()
+            .get_all("x-client-request-id")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["route-value", "request-value"]);
+        assert!(request.headers()[header::AUTHORIZATION].is_sensitive());
+        assert_eq!(request.headers()["traceparent"], "original-trace");
+    }
+    #[test]
+    fn reserved_upstream_headers_survive_clone_host_and_occupied_entry_without_rehash() {
+        for authenticated in [false, true] {
+            for trace in [false, true] {
+                for correlation in [false, true] {
+                    let mut headers = http::HeaderMap::new();
+                    let route_headers = usize::from(authenticated);
+                    headers.reserve(route_headers + 6 + usize::from(trace) + usize::from(correlation));
+                    for name in ["content-length", "content-type", "accept-encoding", "accept"] {
+                        headers.append(http::header::HeaderName::from_static(name), http::HeaderValue::from_static("value"));
+                    }
+                    if authenticated { headers.append(header::AUTHORIZATION, http::HeaderValue::from_static("value")); }
+                    if trace { headers.append("traceparent", http::HeaderValue::from_static("value")); }
+                    if correlation { headers.append("x-client-request-id", http::HeaderValue::from_static("value")); }
+                    let before = headers.capacity();
+                    let default_lookup = allocation_counter::measure(|| {
+                        headers.entry(header::ACCEPT).or_insert(http::HeaderValue::from_static("*/*"));
+                    });
+                    assert_eq!(default_lookup.count_total, 0);
+                    assert_eq!(headers.capacity(), before);
+                    // reqwest clones the map; Vec::clone compacts the entries.
+                    let mut wire = headers.clone();
+                    wire.entry(header::HOST).or_insert(http::HeaderValue::from_static("example.test"));
+                    let before = wire.capacity();
+                    let existing_lookup = allocation_counter::measure(|| {
+                        wire.entry(header::CONTENT_LENGTH).or_insert(http::HeaderValue::from_static("0"));
+                    });
+                    assert_eq!(existing_lookup.count_total, 0, "occupied entry must not rehash a full propagation table");
+                    assert_eq!(wire.capacity(), before);
+                    assert_eq!(wire.len(), route_headers + 5 + usize::from(trace) + usize::from(correlation));
+                    assert_eq!(wire[header::CONTENT_LENGTH], "value");
+                }
+            }
+        }
+    }
+    #[test]
+    fn correlation_rejects_invalid_values_without_changing_the_error_kind() {
+        let client = reqwest::Client::new();
+        let request = client.post("http://127.0.0.1/").build().unwrap();
+        let error = append_correlation(&client, request, Some("bad\r\nvalue".into())).unwrap_err();
+        let old = client
+            .post("http://127.0.0.1/")
+            .header("x-client-request-id", "bad\r\nvalue")
+            .build()
+            .map_err(Error::http)
+            .unwrap_err();
+        assert_eq!(error.status(), old.status());
+        assert_eq!(error.to_string(), old.to_string());
+    }
     #[test]
     fn transformed_response_returns_upstream_slab_before_output_is_consumed() {
         let pool = BufferPool::new(1024, 1);

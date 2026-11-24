@@ -8,7 +8,9 @@ use crate::{
 /// by the configured SecretProvider; only EnvSecrets interprets them as env vars.
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
+    pub federation: Option<std::sync::Arc<crate::config::federation::FederationConfig>>,
     pub websocket: crate::websocket::WebSocketConfig,
+    pub live_webrtc: Option<crate::config::LiveWebRtcConfig>,
     pub speech_bridge: crate::config::SpeechBridgeConfig,
     pub byok: Option<std::sync::Arc<crate::config::ByokConfig>>,
     pub portal: Option<std::sync::Arc<crate::portal::PortalConfig>>,
@@ -59,7 +61,9 @@ impl From<Config> for GatewayConfig {
     /// settings. Select AuthPolicy separately on the builder.
     fn from(c: Config) -> Self {
         Self {
+            federation: c.federation,
             websocket: c.websocket,
+            live_webrtc: c.live_webrtc,
             speech_bridge: c.speech_bridge,
             byok: c.byok,
             portal: c.portal,
@@ -119,7 +123,9 @@ impl GatewayConfig {
     }
     pub(crate) fn legacy(&self, auth: &AuthPolicy) -> Config {
         Config {
+            federation: self.federation.clone(),
             websocket: self.websocket.clone(),
+            live_webrtc: self.live_webrtc.clone(),
             speech_bridge: self.speech_bridge.clone(),
             byok: self.byok.clone(),
             portal: self.portal.clone(),
