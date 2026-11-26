@@ -146,6 +146,9 @@ impl PreparedGateway {
             crate::protocol::media::reject_shared_references(crate::json::Ref::Compat(&value))?;
         }
         let model = endpoint.request_model(&value)?;
+        if self.config.is_retired_model(&model) {
+            return Err(rejected(StatusCode::NOT_FOUND, "model_retired"));
+        }
         let preferred = self
             .config
             .routes
@@ -223,7 +226,21 @@ impl PreparedGateway {
                 Some(reqwest::Url::parse(url).expect("validated count URL"))
             } else {
                 counting::upstream_url(&route.config.upstream_protocol, &route.urls[0]).ok()
-            };
+            }.filter(|url| {
+                // A loopback inference bridge provides no independent tokenizer.
+                // Re-entering this listener's count handler can recurse until
+                // route admission is exhausted, instead of reporting no backend.
+                let listener = self.config.listen;
+                let host = url.host_str().unwrap_or_default();
+                let listener_ip = listener.ip().to_canonical();
+                let own_host = host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.to_canonical() == listener_ip
+                        || (listener_ip.is_unspecified() && ip.to_canonical().is_loopback()))
+                    || (host == "localhost" && (listener_ip.is_loopback() || listener_ip.is_unspecified()));
+                !(own_host && url.port_or_known_default() == Some(listener.port())
+                    && CountEndpoint::parse(url.path()).is_ok_and(|path| path.is_some()))
+            });
             if local.is_some() || remote.is_some() {
                 selected = Some((target, local, remote));
                 break;

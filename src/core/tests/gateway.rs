@@ -196,6 +196,23 @@ async fn anthropic_conversion_accepts_empty_openai_annotations() {
     }
 }
 
+#[tokio::test]
+async fn token_count_never_reenters_its_inference_bridge() {
+    let mut c = config("http://127.0.0.1:18090", "anthropic", "openai");
+    c.listen = "127.0.0.1:18090".parse().unwrap();
+    c.routes[0].path = "/v1/messages".into();
+    c.routes[0].upstream_url = "http://127.0.0.1:18090/v1/chat/completions".into();
+    c.retired_model_prefixes = vec!["glm".into()];
+    let proxy = gateway(c, Registry::builtins()).await;
+    let client = reqwest::Client::new();
+    for (model, expected) in [("gpt-6-luna", StatusCode::NOT_IMPLEMENTED), ("glm-5.3", StatusCode::NOT_FOUND)] {
+        let response = client.post(format!("{}/v1/messages/count_tokens", proxy.url))
+            .json(&json!({"model":model,"messages":[{"role":"user","content":"Count this."}]}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), expected);
+    }
+}
+
 fn anthropic_reply() -> Value {
     json!({"id":"msg_a","type":"message","role":"assistant","model":"provider-model","content":[{"type":"text","text":"你好"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":2}})
 }
