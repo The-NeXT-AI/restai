@@ -120,7 +120,7 @@ async fn chat_model_retirement_and_tool_compatibility_are_scoped() {
     let mut c = config(&upstream.url, "openai", "openai");
     c.retired_model_prefixes = vec!["glm".into(), "chatglm".into()];
     c.chat_completions_tools_without_reasoning = vec!["gpt-6-luna".into()];
-    let proxy = gateway(c, Registry::default()).await;
+    let proxy = gateway(c, Registry::builtins()).await;
     let url = format!("{}/v1/chat/completions", proxy.url);
     let client = reqwest::Client::new();
     for name in ["glm-5.3", "z-ai/GLM-5.4", "do/glm54", "chatglm3"] {
