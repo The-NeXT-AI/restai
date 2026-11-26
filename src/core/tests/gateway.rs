@@ -165,6 +165,37 @@ async fn chat_model_retirement_and_tool_compatibility_are_scoped() {
         }
     }
 }
+#[tokio::test]
+async fn anthropic_conversion_accepts_empty_openai_annotations() {
+    let upstream = mock(|request| async move {
+        let raw = request.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&raw).unwrap();
+        let annotations = if body["messages"][0]["content"] == "with citation" {
+            json!([{"type":"url_citation","url_citation":{"url":"https://example.test"}}])
+        } else {
+            json!([])
+        };
+        Response::new(full(json!({
+            "id":"chat_completion_test", "model":"gpt-6-luna",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"LUNA_OK",
+                       "refusal":null,"annotations":annotations},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":20,"completion_tokens":5}
+        })))
+    }).await;
+    let proxy = gateway(config(&upstream.url, "anthropic", "openai"), Registry::builtins()).await;
+    let client = reqwest::Client::new();
+    for (text, status) in [("plain answer", StatusCode::OK), ("with citation", StatusCode::BAD_GATEWAY)] {
+        let response = client.post(format!("{}/v1/chat/completions", proxy.url))
+            .json(&json!({"model":"gpt-6-luna","max_tokens":100,"messages":[{"role":"user","content":text}]}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), status);
+        if status == StatusCode::OK {
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["content"][0]["text"], "LUNA_OK");
+        }
+    }
+}
+
 fn anthropic_reply() -> Value {
     json!({"id":"msg_a","type":"message","role":"assistant","model":"provider-model","content":[{"type":"text","text":"你好"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":2}})
 }

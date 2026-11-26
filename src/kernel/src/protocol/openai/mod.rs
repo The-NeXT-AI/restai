@@ -4,6 +4,10 @@ pub(crate) use billing::observe as observe_billing;
 mod request;
 pub(super) mod response;
 mod stream;
+
+fn empty_annotations(value: crate::json::Ref<'_>) -> bool {
+    value.is_null() || value.as_array().is_some_and(|items| items.is_empty())
+}
 use super::{
     Completion, GenerateRequest, ProtocolAdapter, RequestMetadata, StreamDecoder, StreamEncoder,
     WireProtocol,

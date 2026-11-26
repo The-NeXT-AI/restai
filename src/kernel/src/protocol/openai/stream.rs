@@ -119,6 +119,9 @@ impl Decoder {
             let d = choice.at("delta");
             if let Some(fields) = d.as_object() {
                 for key in fields.keys() {
+                    if key == "annotations" && super::empty_annotations(d.at(key)) {
+                        continue;
+                    }
                     if ![
                         "role",
                         "content",
