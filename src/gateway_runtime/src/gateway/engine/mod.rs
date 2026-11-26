@@ -1815,7 +1815,7 @@ impl PreparedGateway {
             route.client.name(),
             "openai" | "openai-responses" | "anthropic" | "gemini" | "gemini-interactions"
         );
-        let normalize_tools = if chat_surface
+        let normalize_chat = if chat_surface
             && (!c.retired_model_prefixes.is_empty()
                 || (route.client.name() == "openai"
                     && !c.chat_completions_tools_without_reasoning.is_empty()))
@@ -1839,8 +1839,7 @@ impl PreparedGateway {
         } else {
             false
         };
-        let request_filters =
-            normalize_tools || life.filters.iter().any(|f| f.needs_request_json());
+        let request_filters = normalize_chat || life.filters.iter().any(|f| f.needs_request_json());
         let peer_original_model = if let Some(peer) = peer
             && request_filters
         {
@@ -1880,16 +1879,27 @@ impl PreparedGateway {
             if !input.is_object() {
                 return Err(Error::Invalid("plugin request must remain object".into()));
             }
-            if normalize_tools
-                && input["tools"].as_array().is_some_and(|tools| {
-                    tools
-                        .iter()
-                        .any(|tool| tool["type"].as_str() == Some("function"))
-                })
-            {
+            if normalize_chat {
                 let body = input.as_object_mut().expect("validated object");
-                body.remove("reasoning");
-                body.insert("reasoning_effort".into(), json!("none"));
+                if let Some(limit) = body.remove("max_tokens") {
+                    body.entry("max_completion_tokens").or_insert(limit);
+                }
+                let disabled = body.remove("thinking").is_some_and(|thinking| {
+                    thinking["type"].as_str() == Some("disabled")
+                });
+                let functions = body.get("tools").and_then(Value::as_array).is_some_and(|tools| {
+                    tools.iter().any(|tool| tool["type"].as_str() == Some("function"))
+                });
+                if disabled || functions {
+                    body.remove("reasoning");
+                    body.insert("reasoning_effort".into(), json!("none"));
+                }
+                if body.get("reasoning_effort").and_then(Value::as_str) != Some("none")
+                    && body.get("temperature").is_some_and(|value| value.as_f64() != Some(1.0))
+                {
+                    // Preserve the requested reasoning level with the supported default sampler.
+                    body.remove("temperature");
+                }
             }
             Some(input)
         } else {

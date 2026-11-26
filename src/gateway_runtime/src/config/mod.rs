@@ -19,9 +19,9 @@ pub struct Config {
     /// Reject retired chat model families before fallback routing. Prefixes
     /// match at the start of a model component, including provider aliases.
     pub retired_model_prefixes: Vec<String>,
-    /// Some Chat Completions models only accept function tools with reasoning
-    /// disabled. These exact public IDs are normalized without affecting
-    /// native Responses or requests that do not use function tools.
+    /// These exact Chat Completions models use max_completion_tokens and
+    /// accept function tools only with reasoning disabled. Their legacy
+    /// request options are normalized without affecting native Responses.
     pub chat_completions_tools_without_reasoning: Vec<String>,
     pub websocket: crate::websocket::WebSocketConfig,
     pub live_webrtc: Option<LiveWebRtcConfig>,

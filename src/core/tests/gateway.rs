@@ -139,6 +139,7 @@ async fn chat_model_retirement_and_tool_compatibility_are_scoped() {
         let mut body = chat(false);
         body["model"] = json!(model);
         body["reasoning_effort"] = json!("medium");
+        body["temperature"] = json!(0.2);
         if tools {
             body["tools"] = json!([{"type":"function","function":{"name":"check"}}]);
         }
@@ -154,6 +155,14 @@ async fn chat_model_retirement_and_tool_compatibility_are_scoped() {
             .await
             .unwrap();
         assert_eq!(result["observed"]["reasoning_effort"], expected);
+        if model == "gpt-6-luna" {
+            assert_eq!(result["observed"]["max_completion_tokens"], 32);
+            assert!(result["observed"].get("max_tokens").is_none());
+            assert_eq!(result["observed"].get("temperature").is_some(), tools);
+        } else {
+            assert_eq!(result["observed"]["max_tokens"], 32);
+            assert_eq!(result["observed"]["temperature"], 0.2);
+        }
     }
 }
 fn anthropic_reply() -> Value {
