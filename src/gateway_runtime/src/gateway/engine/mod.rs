@@ -1811,7 +1811,36 @@ impl PreparedGateway {
                 crate::protocol::media::reject_shared_references,
             )?;
         }
-        let request_filters = life.filters.iter().any(|f| f.needs_request_json());
+        let chat_surface = matches!(
+            route.client.name(),
+            "openai" | "openai-responses" | "anthropic" | "gemini" | "gemini-interactions"
+        );
+        let normalize_tools = if chat_surface
+            && (!c.retired_model_prefixes.is_empty()
+                || (route.client.name() == "openai"
+                    && !c.chat_completions_tools_without_reasoning.is_empty()))
+        {
+            let request_model = crate::json::raw::model_or(lease.data_mut(), "")?;
+            let path_model = route.path_metadata.as_ref().map(|meta| meta.model.as_str());
+            if c.is_retired_model(&request_model)
+                || path_model.is_some_and(|model| c.is_retired_model(model))
+            {
+                return Err(Error::Policy {
+                    status: StatusCode::NOT_FOUND,
+                    reason: "model_retired",
+                    retry_after: None,
+                });
+            }
+            !request_model.is_empty()
+                && route.client.name() == "openai"
+                && c.chat_completions_tools_without_reasoning
+                    .iter()
+                    .any(|model| model == request_model.as_ref())
+        } else {
+            false
+        };
+        let request_filters =
+            normalize_tools || life.filters.iter().any(|f| f.needs_request_json());
         let peer_original_model = if let Some(peer) = peer
             && request_filters
         {
@@ -1850,6 +1879,17 @@ impl PreparedGateway {
             }
             if !input.is_object() {
                 return Err(Error::Invalid("plugin request must remain object".into()));
+            }
+            if normalize_tools
+                && input["tools"].as_array().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool["type"].as_str() == Some("function"))
+                })
+            {
+                let body = input.as_object_mut().expect("validated object");
+                body.remove("reasoning");
+                body.insert("reasoning_effort".into(), json!("none"));
             }
             Some(input)
         } else {

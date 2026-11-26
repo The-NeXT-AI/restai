@@ -109,6 +109,53 @@ async fn gateway(c: Config, r: Registry) -> Server {
 fn chat(stream: bool) -> Value {
     json!({"model":"client-model","messages":[{"role":"system","content":"brief"},{"role":"user","content":"hi"}],"max_tokens":32,"stream":stream,"stream_options":{"include_usage":true}})
 }
+#[tokio::test]
+async fn chat_model_retirement_and_tool_compatibility_are_scoped() {
+    let upstream = mock(|request| async move {
+        let bytes = request.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        Response::new(full(json!({"observed":body})))
+    })
+    .await;
+    let mut c = config(&upstream.url, "openai", "openai");
+    c.retired_model_prefixes = vec!["glm".into(), "chatglm".into()];
+    c.chat_completions_tools_without_reasoning = vec!["gpt-6-luna".into()];
+    let proxy = gateway(c, Registry::default()).await;
+    let url = format!("{}/v1/chat/completions", proxy.url);
+    let client = reqwest::Client::new();
+    for name in ["glm-5.3", "z-ai/GLM-5.4", "do/glm54", "chatglm3"] {
+        let mut body = chat(false);
+        body["model"] = json!(name);
+        assert_eq!(
+            client.post(&url).json(&body).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    for (model, tools, expected) in [
+        ("gpt-6-luna", true, "none"),
+        ("gpt-6-luna", false, "medium"),
+        ("other-model", true, "medium"),
+    ] {
+        let mut body = chat(false);
+        body["model"] = json!(model);
+        body["reasoning_effort"] = json!("medium");
+        if tools {
+            body["tools"] = json!([{"type":"function","function":{"name":"check"}}]);
+        }
+        let result: Value = client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(result["observed"]["reasoning_effort"], expected);
+    }
+}
 fn anthropic_reply() -> Value {
     json!({"id":"msg_a","type":"message","role":"assistant","model":"provider-model","content":[{"type":"text","text":"你好"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":2}})
 }
