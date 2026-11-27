@@ -4,6 +4,7 @@
 mod admission;
 mod catalog;
 mod channel;
+mod chat_compat;
 mod counting;
 mod federation;
 mod http_policy;
@@ -2413,6 +2414,16 @@ impl PreparedGateway {
         if model.is_empty() || model.len() > 256 {
             return Err(Error::Invalid("model must have 1..=256 bytes".into()));
         }
+        let upstream_model = peer_alias
+            .as_ref()
+            .map(|alias| alias.remote_id.as_ref())
+            .or(route.effective_model.as_deref())
+            .unwrap_or(&model);
+        let chain = if route.upstream.name() == "openai" && chat_compat::is_gpt(upstream_model) {
+            chat_compat::fit_tool_call_ids(chain)?
+        } else {
+            chain
+        };
         life.ctx.client_model = model.clone();
         if life.byok_active
             && let Some(o) = &mut life.observation

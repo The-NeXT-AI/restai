@@ -166,6 +166,76 @@ async fn chat_model_retirement_and_tool_compatibility_are_scoped() {
     }
 }
 #[tokio::test]
+async fn gpt_history_shortens_only_overlong_linked_tool_ids() {
+    let upstream = mock(|request| async move {
+        let raw = request.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&raw).unwrap();
+        Response::new(full(json!({"observed":body})))
+    })
+    .await;
+    let prefix = format!("call_{}", "a".repeat(59));
+    let first = format!("{prefix}001");
+    let second = format!("{prefix}002");
+    let function = json!({"name":"check","arguments":"{\"id\":\"keep this unchanged\"}"});
+    let mut body = chat(false);
+    body["messages"] = json!([
+        {"role":"user","content":"test"},
+        {"role":"assistant","content":null,"tool_calls":[
+            {"type":"function","id":first,"function":function},
+            {"type":"function","id":second,"function":function},
+            {"type":"function","id":prefix,"function":function}
+        ]},
+        {"role":"tool","tool_call_id":second,"content":"second"},
+        {"role":"tool","tool_call_id":prefix,"content":"short"},
+        {"role":"tool","tool_call_id":first,"content":"first"}
+    ]);
+    for (upstream_model, normalize) in [("openai/gpt-6-luna", true), ("other-model", false)] {
+        let mut c = config(&upstream.url, "openai", "openai");
+        c.routes[0].upstream_model = Some(upstream_model.into());
+        let proxy = gateway(c, Registry::builtins()).await;
+        let url = format!("{}/v1/chat/completions", proxy.url);
+        let client = reqwest::Client::new();
+        let observe = || async {
+            let response: Value = client
+                .post(&url)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            response["observed"]["messages"].clone()
+        };
+        let messages = observe().await;
+        if !normalize {
+            assert_eq!(messages, body["messages"]);
+            continue;
+        }
+        let first_alias = &messages[1]["tool_calls"][0]["id"];
+        let second_alias = &messages[1]["tool_calls"][1]["id"];
+        assert_ne!(first_alias, second_alias);
+        for alias in [first_alias, second_alias] {
+            assert!(alias.as_str().unwrap().len() <= 64);
+            assert_ne!(alias, &prefix);
+        }
+        assert_eq!(first_alias, &messages[4]["tool_call_id"]);
+        assert_eq!(second_alias, &messages[2]["tool_call_id"]);
+        assert_eq!(messages[1]["tool_calls"][2]["id"], prefix);
+        assert_eq!(messages[3]["tool_call_id"], prefix);
+        let mut expected = body["messages"].clone();
+        expected[1]["tool_calls"][0]["id"] = first_alias.clone();
+        expected[1]["tool_calls"][1]["id"] = second_alias.clone();
+        expected[4]["tool_call_id"] = first_alias.clone();
+        expected[2]["tool_call_id"] = second_alias.clone();
+        assert_eq!(messages, expected);
+        assert_eq!(observe().await, messages);
+    }
+}
+
+#[tokio::test]
 async fn anthropic_conversion_accepts_empty_openai_annotations() {
     let upstream = mock(|request| async move {
         let raw = request.into_body().collect().await.unwrap().to_bytes();

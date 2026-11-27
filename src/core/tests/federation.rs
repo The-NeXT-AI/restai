@@ -189,7 +189,15 @@ async fn upstream() -> Upstream {
                                 let data = request.into_body().collect().await.unwrap().to_bytes();
                                 let request: Value = serde_json::from_slice(&data).unwrap();
                                 let model = request["model"].as_str().unwrap().to_owned();
-                                let response = if model == "b-primary" && failure.load(Ordering::Relaxed) {
+                                let valid_gpt_history = || {
+                                    let id = request["messages"][0]["tool_calls"][0]["id"].as_str();
+                                    id.is_some_and(|id| !id.is_empty() && id.len() <= 64
+                                        && request["messages"][1]["tool_call_id"] == id)
+                                };
+                                let response = if model == "gpt-6-luna" && !valid_gpt_history() {
+                                    Response::builder().status(StatusCode::BAD_REQUEST)
+                                        .body(Full::new(Bytes::new()).boxed_unsync()).unwrap()
+                                } else if model == "b-primary" && failure.load(Ordering::Relaxed) {
                                     Response::builder().status(StatusCode::SERVICE_UNAVAILABLE)
                                         .body(Full::new(Bytes::new()).boxed_unsync()).unwrap()
                                 } else if request["stream"] == true {
@@ -532,6 +540,67 @@ accept_token_env = "TEST_A_TO_C"
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(call(&client, &a, "a.a").await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn gpt_replays_work_through_a_federated_model_alias() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    let upstream = upstream().await;
+    let (mut a, mut b) = (Gateway::new(), Gateway::new());
+    a.write(&format!(
+        r#"{}
+[[federation.peers]]
+id = "b"
+url = "{}"
+import = true
+import_model_alias_prefix = "do/"
+dial_token_env = "TEST_A_TO_B"
+share = true
+share_models = ["a.a"]
+accept_token_env = "TEST_B_TO_A"
+{}"#,
+        a.config("a"),
+        b.url(""),
+        fixed(&upstream, "a.a")
+    ));
+    // Neither the caller's alias nor the shared model ID identifies the
+    // upstream as GPT. The owner adapts the request after selecting its route.
+    b.write(
+        &owner_config(&b, &a, &upstream, "b.compat", true)
+            .replace("b-primary", "gpt-6-luna"),
+    );
+    a.start(&client).await;
+    b.start(&client).await;
+    wait_models(&client, &a, &["a.a", "do/b.compat"]).await;
+    let id = format!("call_{}", "a".repeat(62));
+    for stream in [false, true] {
+        let response = client
+            .post(a.url(CHAT))
+            .bearer_auth("public-client-key")
+            .json(&json!({
+                "model":"do/b.compat","stream":stream,
+                "messages":[
+                    {"role":"assistant","tool_calls":[{"id":id,"type":"function",
+                        "function":{"name":"check","arguments":"{}"}}]},
+                    {"role":"tool","tool_call_id":id,"content":"ok"}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        if stream {
+            upstream.release.add_permits(1);
+            assert!(response.text().await.unwrap().contains("data: [DONE]"));
+        } else {
+            assert_eq!(response.json::<Value>().await.unwrap()["model"], "gpt-6-luna");
+        }
+    }
 }
 
 #[tokio::test]
