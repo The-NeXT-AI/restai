@@ -27,10 +27,11 @@ const MAX_MESSAGE: u64 = 8192;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Load and validate a file and its JS exports, without requiring API secrets.
+/// Load a file and its JS exports. Environment credentials are validated at startup.
 pub async fn load_config(path: impl AsRef<Path>) -> Result<(Config, Registry)> {
     let path = path.as_ref();
-    let (config, tools) = crate::server_tools::load_config(path)?;
+    let (mut config, tools) = crate::server_tools::load_config(path)?;
+    load_upstream_key_files(&mut config, path.parent().unwrap_or_else(|| Path::new(".")))?;
     let mut registry = Registry::builtins();
     if let Some(tools) = tools {
         registry.register_server_tools(tools)?;
@@ -44,6 +45,55 @@ pub async fn load_config(path: impl AsRef<Path>) -> Result<(Config, Registry)> {
     config.validate(&registry)?;
     crate::token_counting::validate_files(&config.token_counting)?;
     Ok((config, registry))
+}
+
+fn load_upstream_key_files(config: &mut Config, directory: &Path) -> Result<()> {
+    const PREFIX: &str = "HOLI_PROVIDER_KEY_";
+    let names = config
+        .routes
+        .iter()
+        .filter_map(|route| route.api_key_env.as_ref())
+        .chain(
+            config
+                .routing
+                .deployments
+                .iter()
+                .filter_map(|deployment| deployment.api_key_env.as_ref()),
+        );
+    for name in names {
+        let Some(id) = name.strip_prefix(PREFIX) else {
+            continue;
+        };
+        let invalid = || Error::Config("invalid managed upstream credential file".into());
+        if id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')) {
+            return Err(invalid());
+        }
+        if config.portal_secrets.0.contains_key(name) {
+            continue;
+        }
+        let file = fs::File::open(directory.join(".restai-upstream-keys").join(name))
+            .map_err(|_| invalid())?;
+        let metadata = file.metadata().map_err(|_| invalid())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err(invalid());
+            }
+        }
+        if !metadata.is_file() {
+            return Err(invalid());
+        }
+        let mut key = String::new();
+        file.take(4097)
+            .read_to_string(&mut key)
+            .map_err(|_| invalid())?;
+        if key.is_empty() || key.len() > 4096 || !key.bytes().all(|b| (b'!'..=b'~').contains(&b)) {
+            return Err(invalid());
+        }
+        config.portal_secrets.0.insert(name.clone(), key);
+    }
+    Ok(())
 }
 
 // Canonicalize the directory, not the file: atomic-save/rename and temporarily

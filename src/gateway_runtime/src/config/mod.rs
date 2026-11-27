@@ -85,9 +85,8 @@ pub struct Config {
     /// have zero channels while the catalog is empty (portal-managed entries).
     #[serde(skip)]
     pub portal_catalog_applied: bool,
-    /// Catalog-borne upstream credentials keyed by synthetic references.
-    /// Filled only by the portal catalog merge; never deserialized from TOML
-    /// and redacted in Debug output.
+    /// Upstream credentials loaded from private files or the portal catalog.
+    /// Never deserialized from TOML and redacted in Debug output.
     #[serde(skip)]
     pub portal_secrets: secrets::MapSecrets,
     #[serde(skip)]
@@ -651,7 +650,9 @@ impl Config {
             .chain(self.live_webrtc.iter().flat_map(|live| live.secret_refs()))
             .chain(self.federation.iter().flat_map(|f| f.secret_refs()))
         {
-            secret(name)?;
+            if !self.portal_secrets.0.contains_key(name) {
+                secret(name)?;
+            }
         }
         if let Some(a) = &self.access {
             for reference in a.secret_refs() {
