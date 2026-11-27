@@ -93,7 +93,8 @@ impl PreparedGateway {
             .trim()
             .eq_ignore_ascii_case("multipart/form-data");
         let owner = lease.freeze();
-        let operation_stream = !multipart
+        let operation_stream = source.format != Format::Cloudflare
+            && !multipart
             && !owner.bytes().is_empty()
             && crate::json::with_slice(owner.bytes(), |v| {
                 Ok(v.at("stream").to_owned() == Value::Bool(true))
@@ -193,6 +194,21 @@ impl PreparedGateway {
                 ));
             }
             (crate::buffer::BufferChain::default(), None)
+        } else if source.format == Format::Cloudflare {
+            #[cfg(feature = "protocol-cloudflare")]
+            {
+                (
+                    api::clairic::rewrite_json(
+                        owner.bytes().clone(),
+                        model,
+                        route.model_json.as_ref().expect("operation model JSON"),
+                        c.max_request_bytes,
+                    )?,
+                    Some(http::HeaderValue::from_static("application/json")),
+                )
+            }
+            #[cfg(not(feature = "protocol-cloudflare"))]
+            return Err(Error::Config("protocol cloudflare is not compiled".into()));
         } else if source.format == Format::Typesafe {
             #[cfg(feature = "protocol-typesafe")]
             {
@@ -387,12 +403,14 @@ impl PreparedGateway {
             o.report.client_model = Some(life.ctx.client_model.as_str().into());
             o.report.upstream_model = Some(model.into());
             o.report.metering_model = Some(route.authorization_model(model).into());
-            if life.byok_active {
-                o.pricing = self
-                    .byok
+            o.report.byok = life.byok_active;
+            o.pricing = if life.byok_active {
+                self.byok
                     .as_ref()
-                    .and_then(|b| b.price(route.upstream.name(), model, &route.urls[0]));
-            }
+                    .and_then(|b| b.price(target.name, model, &route.urls[0]))
+            } else {
+                route.operation_price.clone()
+            };
         }
         let resource = if source.name == "veo-video-get" {
             api::veo_resource_id(&route.config.path, &head.path)
@@ -614,10 +632,11 @@ impl PreparedGateway {
         {
             return Err(Error::UpstreamLimit("operation response bytes"));
         }
-        let observe_native = source.format == Format::Typesafe && life.wants_usage();
+        let observe_usage = target.observes_json_usage() && life.wants_usage();
+        let native = source.format == target.format;
         let portal_operation =
             matches!(life.access.as_ref(),Some(RequestTicket::Portal(t)) if t.metered());
-        if source.format == target.format && !observe_native && !portal_operation {
+        if native && !observe_usage && !portal_operation {
             let content_type = response
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -708,58 +727,59 @@ impl PreparedGateway {
                 )?;
             }
         }
-        if observe_native || (portal_operation && source.format == target.format) {
-            let content_type = native_content_type
-                .unwrap_or_else(|| http::HeaderValue::from_static("application/octet-stream"));
-            let is_json = content_type.to_str().ok().is_some_and(|ct| {
-                ct.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("application/json")
-            });
-            if observe_native {
-                let observed = if bytes.data_mut().len() >= c.json_offload_threshold_bytes {
-                    let job = self
-                        .resources
-                        .json_jobs
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| Error::Busy)?;
-                    let activity = self
-                        .resources
-                        .tasks
-                        .enter(crate::integrations::tasks::Kind::Json);
-                    let adapter = route.upstream.clone();
-                    let budget =
-                        std::mem::replace(&mut life._body_budget, self.resources.bodies.lease());
-                    let (returned, budget, observed) = tokio::task::spawn_blocking(move || {
-                        let _job = job;
-                        let _activity = activity;
-                        let observed =
-                            observe_native_usage(adapter.as_ref(), bytes.data_mut(), is_json);
-                        (bytes, budget, observed)
-                    })
+        if observe_usage && !portal_operation {
+            let is_json = native_content_type
+                .as_ref()
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| {
+                    ct.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .eq_ignore_ascii_case("application/json")
+                });
+            let observed = if bytes.data_mut().len() >= c.json_offload_threshold_bytes {
+                let job = self
+                    .resources
+                    .json_jobs
+                    .clone()
+                    .acquire_owned()
                     .await
-                    .map_err(|_| {
-                        Error::Protocol("operation usage observation job failed".into())
-                    })?;
-                    bytes = returned;
-                    life._body_budget = budget;
-                    observed
-                } else {
-                    observe_native_usage(route.upstream.as_ref(), bytes.data_mut(), is_json)
-                };
-                match observed {
-                    Ok(trusted) => life.observe_usage(&trusted, true)?,
-                    Err(_) => {
-                        if let Some(o) = &mut life.observation {
-                            o.report.error = Some("invalid_optional_usage");
-                        }
+                    .map_err(|_| Error::Busy)?;
+                let activity = self
+                    .resources
+                    .tasks
+                    .enter(crate::integrations::tasks::Kind::Json);
+                let adapter = route.upstream.clone();
+                let budget =
+                    std::mem::replace(&mut life._body_budget, self.resources.bodies.lease());
+                let (returned, budget, observed) = tokio::task::spawn_blocking(move || {
+                    let _job = job;
+                    let _activity = activity;
+                    let observed =
+                        observe_native_usage(adapter.as_ref(), bytes.data_mut(), is_json);
+                    (bytes, budget, observed)
+                })
+                .await
+                .map_err(|_| Error::Protocol("operation usage observation job failed".into()))?;
+                bytes = returned;
+                life._body_budget = budget;
+                observed
+            } else {
+                observe_native_usage(route.upstream.as_ref(), bytes.data_mut(), is_json)
+            };
+            match observed {
+                Ok(trusted) => life.observe_usage(&trusted, true)?,
+                Err(_) => {
+                    if let Some(o) = &mut life.observation {
+                        o.report.error = Some("invalid_optional_usage");
                     }
                 }
             }
+        }
+        if native {
+            let content_type = native_content_type
+                .unwrap_or_else(|| http::HeaderValue::from_static("application/octet-stream"));
             // Supplier completion is independent of downstream cancellation.
             // Keep native bytes, pooled owner and budget until delivery/drop.
             life.upstream_complete = true;
@@ -778,7 +798,7 @@ impl PreparedGateway {
                 ))
                 .expect("observed native operation response"));
         }
-        if portal_operation {
+        if portal_operation || observe_usage {
             life.upstream_complete = true;
         }
         let original = request_json.take().expect("conversion request");

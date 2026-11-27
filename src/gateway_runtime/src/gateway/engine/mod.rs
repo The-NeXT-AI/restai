@@ -77,6 +77,7 @@ struct PreparedRoute {
     http_policy: Option<Arc<dyn plugin::HttpPolicy>>,
     headers: http::HeaderMap,
     model_json: Option<Bytes>,
+    operation_price: Option<Arc<crate::billing::Pricing>>,
     urls: [reqwest::Url; 2],
     pools: [Option<Arc<transport::OriginPool>>; 2],
     path_metadata: Option<crate::protocol::RequestMetadata>,
@@ -604,6 +605,19 @@ impl PreparedGateway {
             &resources.routing,
             Some(secrets),
         )?;
+        let operation_prices: std::collections::HashMap<_, _> = config
+            .observability
+            .operation_prices
+            .iter()
+            .map(|p| {
+                let origin =
+                    crate::config::price_origin(&p.origin).expect("validated price origin");
+                (
+                    (p.protocol.as_str(), p.model.as_str(), origin),
+                    Arc::new(p.pricing.clone()),
+                )
+            })
+            .collect();
         let base_count = config.routes.len();
         let all_routes: Vec<_> = config.routes.iter().chain(expanded.iter()).collect();
         let mut routes = all_routes
@@ -649,7 +663,21 @@ impl PreparedGateway {
                     value.set_sensitive(true);
                     headers.insert("x-restai-upstream-key", value);
                 }
+                let operation_price = if r.byok || operation_prices.is_empty() {
+                    None
+                } else {
+                    r.upstream_model.as_deref().and_then(|model| {
+                        operation_prices
+                            .get(&(
+                                upstream.name(),
+                                model,
+                                urls[0].origin().ascii_serialization(),
+                            ))
+                            .cloned()
+                    })
+                };
                 Ok(PreparedRoute {
+                    operation_price,
                     byok: r.byok,
                     byok_exposed: r.byok
                         || config

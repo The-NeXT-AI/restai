@@ -389,6 +389,7 @@ impl Config {
         }
         self.routing.validate(self, registry)?;
         self.observability.validate(self)?;
+        self.observability.validate_prices(registry)?;
         self.logging.validate(self)?;
         if self.javascript.len() > 64 {
             return Err(Error::Config("too many JavaScript modules".into()));
@@ -657,7 +658,7 @@ mod simplified;
 pub use byok::{ByokConfig, ByokPrice};
 pub use catalog::{Catalog, CatalogModel, CatalogProvider, CatalogRouting, CatalogUpstream};
 
-pub(crate) use byok::{Credential, PreparedByok};
+pub(crate) use byok::{Credential, PreparedByok, price_origin, validate_input_only_price};
 pub(crate) mod policy;
 pub(crate) mod secrets;
 

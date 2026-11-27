@@ -190,14 +190,14 @@ impl ByokConfig {
             {
                 return Err(fail("invalid/duplicate BYOK model price"));
             }
-            if !registry
-                .adapter(&price.protocol)?
-                .metering_capabilities()
-                .trusted_usage
-            {
+            let adapter = registry.adapter(&price.protocol)?;
+            if !adapter.metering_capabilities().trusted_usage {
                 return Err(fail("BYOK price protocol lacks trusted usage"));
             }
             price.pricing.validate()?;
+            if adapter.operation().is_some_and(|s| s.input_only_pricing()) {
+                validate_input_only_price(&price.pricing)?;
+            }
         }
         Ok(())
     }
@@ -229,8 +229,8 @@ fn validate_channel(
             use crate::protocol::operations::{Format, Operation};
             (source.operation == Operation::SystemOne
                 && target.operation == Operation::SystemOne
-                && source.format == Format::Typesafe
-                && target.format == Format::Typesafe)
+                && matches!(source.format, Format::Typesafe | Format::Cloudflare)
+                && source.format == target.format)
                 || crate::config::catalog_protocols::compatible(client_protocol, upstream_protocol)
         }
         _ => false,
@@ -270,7 +270,7 @@ fn validate_channel(
     Ok(url)
 }
 
-fn price_origin(text: &str) -> Result<String> {
+pub(crate) fn price_origin(text: &str) -> Result<String> {
     let url =
         reqwest::Url::parse(text).map_err(|_| Error::Config("invalid BYOK price origin".into()))?;
     if !matches!(url.scheme(), "http" | "https")
@@ -287,6 +287,31 @@ fn price_origin(text: &str) -> Result<String> {
         ));
     }
     Ok(url.origin().ascii_serialization())
+}
+
+pub(crate) fn validate_input_only_price(price: &Pricing) -> Result<()> {
+    let invalid = || {
+        Error::Config(
+            "input-only operation price requires a flat input rate and zero output rate".into(),
+        )
+    };
+    if price.context_tiers.is_some()
+        || price.media_tiers.is_some()
+        || price.cached_input_per_million.is_some()
+        || price.cache_creation_per_million.is_some()
+        || price.cache_writes.is_some()
+    {
+        return Err(invalid());
+    }
+    let sample = crate::billing::BillingRecord {
+        input_tokens: Some(0),
+        output_tokens: Some(1),
+        ..Default::default()
+    };
+    if price.estimate(&sample)?.as_deref() != Some("0") {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 type OriginPrices = HashMap<String, Arc<Pricing>>;

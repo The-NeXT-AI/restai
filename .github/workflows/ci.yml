@@ -60,6 +60,8 @@ jobs:
       - run: cargo test --locked -p restai --test tokenizer_features
       - name: Test standalone Jev feature and native HTTP contracts
         run: cargo test --locked -p restai-kernel -p restai-embed -p restai --no-default-features --features protocol-typesafe --test typesafe
+      - name: Test standalone Clairic feature and native HTTP contracts
+        run: cargo test --locked -p restai-kernel -p restai-embed -p restai --no-default-features --features protocol-cloudflare --test clairic
       - run: cargo build --locked --bins --examples
       - run: cargo run --locked -- --config src/core/examples/host_protocol.toml --check
       - run: cargo run --locked -- --config src/core/examples/standard_library.toml --check

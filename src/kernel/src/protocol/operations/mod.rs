@@ -1,8 +1,12 @@
 //! Endpoint operations separate model semantics from transport/body framing.
 //! Fixed configured destinations only; provider-owned jobs are never replayed.
+#[cfg(feature = "protocol-cloudflare")]
+pub mod clairic;
 mod convert;
 mod dashscope_retrieval;
 pub mod multipart;
+#[cfg(feature = "protocol-openai")]
+pub mod retrieval_usage;
 pub mod speech_ws;
 #[cfg(feature = "protocol-typesafe")]
 pub mod typesafe;
@@ -48,6 +52,7 @@ pub enum Format {
     Cohere,
     Typesafe,
     Dashscope,
+    Cloudflare,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Spec {
@@ -109,11 +114,32 @@ impl Spec {
         }
     }
     pub const fn model_in_body(self) -> bool {
-        matches!(
+        (matches!(
             self.format,
-            Format::Openai | Format::Cohere | Format::Typesafe
-        ) && !self.resource()
+            Format::Openai | Format::Cohere | Format::Typesafe | Format::Cloudflare
+        ) || matches!(
+            (self.format, self.operation),
+            (Format::Dashscope, Operation::Embeddings | Operation::Rerank)
+        )) && !self.resource()
             && !matches!(self.operation, Operation::VideoList)
+    }
+    /// Usage observable from a successful JSON operation, not a prepaid bound.
+    pub const fn observes_json_usage(self) -> bool {
+        match (self.format, self.operation) {
+            (Format::Typesafe, Operation::SystemOne) => cfg!(feature = "protocol-typesafe"),
+            (Format::Cloudflare, Operation::SystemOne) => cfg!(feature = "protocol-cloudflare"),
+            (Format::Openai | Format::Cohere | Format::Dashscope, Operation::Embeddings) => {
+                cfg!(feature = "protocol-openai")
+            }
+            _ => false,
+        }
+    }
+    /// These observers report input-only token charges; generated tokens, if any, are informational.
+    pub const fn input_only_pricing(self) -> bool {
+        matches!(
+            (self.format, self.operation),
+            (Format::Cloudflare, Operation::SystemOne) | (_, Operation::Embeddings)
+        )
     }
     pub const fn upload(self) -> bool {
         matches!(
@@ -123,8 +149,8 @@ impl Spec {
                 | Operation::Translation
                 | Operation::VideoCreate
                 | Operation::VideoRemix
-                | Operation::SystemOne
-        )
+        ) || (matches!(self.operation, Operation::SystemOne)
+            && matches!(self.format, Format::Typesafe))
     }
     pub const fn resource(self) -> bool {
         matches!(
@@ -181,6 +207,13 @@ impl Spec {
 }
 pub fn specs() -> Vec<Spec> {
     let mut out = Vec::new();
+    if cfg!(feature = "protocol-cloudflare") {
+        out.push(Spec {
+            name: "cloudflare-clairic",
+            operation: Operation::SystemOne,
+            format: Format::Cloudflare,
+        });
+    }
     if cfg!(feature = "protocol-typesafe") {
         out.push(Spec {
             name: "typesafe-systemone",
@@ -312,16 +345,16 @@ impl ProtocolAdapter for Adapter {
         super::MeteringCapabilities {
             // Supplier token observation is not a prepaid or bounded TPM proof.
             bounded_text_tools: false,
-            trusted_usage: cfg!(feature = "protocol-typesafe")
-                && self.0.operation == Operation::SystemOne
-                && self.0.format == Format::Typesafe,
+            trusted_usage: self.0.observes_json_usage(),
         }
     }
     fn error_body(&self, _: http::StatusCode, message: &str) -> Value {
-        if self.0.format == Format::Typesafe {
-            serde_json::json!({"detail": message})
-        } else {
-            serde_json::json!({"error":{"type":"gateway_error","message":message}})
+        match self.0.format {
+            Format::Typesafe => serde_json::json!({"detail": message}),
+            Format::Cloudflare => serde_json::json!({
+                "success": false, "result": null, "errors": [{"message": message}], "messages": []
+            }),
+            _ => serde_json::json!({"error":{"type":"gateway_error","message":message}}),
         }
     }
     fn decode_request(&self, _: Value) -> Result<GenerateRequest> {
@@ -341,6 +374,25 @@ impl ProtocolAdapter for Adapter {
     }
     fn stream_encoder(&self, _: &str, _: bool, _: usize) -> Box<dyn StreamEncoder> {
         Box::new(NoStream)
+    }
+    fn upstream_urls(&self, url: url::Url, model: Option<&str>) -> Result<[url::Url; 2]> {
+        if self.0.format == Format::Cloudflare {
+            let model = model.unwrap_or_default();
+            let selector = model.strip_prefix("@cf/cloudflare/").unwrap_or(model);
+            if !matches!(selector, "clairic" | "clairic-flash") {
+                return Err(Error::Config(
+                    "Clairic upstream_model must select clairic or clairic-flash".into(),
+                ));
+            }
+            if let Some((_, endpoint)) = url.path().rsplit_once("/ai/run/@cf/cloudflare/")
+                && endpoint != selector
+            {
+                return Err(Error::Config(
+                    "Clairic endpoint and upstream_model must select the same model".into(),
+                ));
+            }
+        }
+        Ok([url.clone(), url])
     }
     fn upstream_headers(&self, key: Option<&str>) -> Result<http::HeaderMap> {
         let mut headers = http::HeaderMap::new();

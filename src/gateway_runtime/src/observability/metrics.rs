@@ -584,16 +584,13 @@ impl Observation {
         if let Some(otel) = &self.otel {
             otel.apply_deferred_usage(&mut self.report);
         }
-        if self.report.byok
-            && matches!(
-                self.report.error,
-                Some("invalid_optional_usage" | "invalid_optional_sse")
-            )
-        {
+        if matches!(
+            self.report.error,
+            Some("invalid_optional_usage" | "invalid_optional_sse")
+        ) {
             self.report.usage_complete = false;
         }
-        if self.report.byok
-            && self.report.usage_complete
+        if self.report.usage_complete
             && let Some(pricing) = &self.pricing
         {
             let usage = crate::billing::BillingRecord {

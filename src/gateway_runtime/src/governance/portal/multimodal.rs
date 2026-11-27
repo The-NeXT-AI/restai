@@ -57,6 +57,38 @@ impl Model {
     }
 }
 
+fn validate_cohere_text_input(value: crate::json::Ref<'_>) -> Result<()> {
+    let invalid =
+        || Error::Unsupported("funded Cohere embeddings require a text-only texts array".into());
+    let object = value.as_object().ok_or_else(invalid)?;
+    let mut texts = None;
+    for (key, val) in object.iter() {
+        if ![
+            "model",
+            "texts",
+            "input_type",
+            "embedding_types",
+            "output_dimension",
+            "truncate",
+            "max_tokens",
+        ]
+        .contains(&key)
+        {
+            return Err(invalid());
+        }
+        if key == "texts" && texts.replace(val).is_some() {
+            return Err(invalid());
+        }
+    }
+    if texts
+        .and_then(crate::json::Ref::as_array)
+        .is_none_or(|a| a.is_empty() || a.iter().any(|v| !v.is_string()))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 impl Ticket {
     pub(crate) fn speech_unit_bound(&self, name: &str) -> Option<u64> {
         let m = self
@@ -268,6 +300,9 @@ impl Ticket {
         let Some(r) = &self.reservation else {
             return Ok(());
         };
+        if protocol == "cohere-embeddings" {
+            crate::json::with_slice(bytes, validate_cohere_text_input)?;
+        }
         if r.model.metered_plan.is_some() {
             return metering::validate_input(&r.model, protocol, bytes, content_type);
         }
@@ -454,25 +489,17 @@ impl Ticket {
         let json = mime.eq_ignore_ascii_case("application/json");
         let audio = mime.to_ascii_lowercase().starts_with("audio/")
             || mime.eq_ignore_ascii_case("application/octet-stream");
-        let value = if json {
-            Some(crate::json::from_slice::<serde_json::Value>(bytes)?)
-        } else {
-            None
-        };
         let mut record = BillingRecord::default();
         if !r.model.media {
-            let v = value
-                .as_ref()
-                .ok_or_else(|| Error::Protocol("embedding usage must be JSON".into()))?;
-            record.input_tokens = v
-                .pointer("/usage/prompt_tokens")
-                .or_else(|| v.pointer("/usage/tokens/input_tokens"))
-                .and_then(|v| v.as_u64());
-            if record.input_tokens.is_none() {
-                return Ok(());
+            if !json || record.observe(protocol, bytes).is_err() || record.input_tokens.is_none() {
+                return Ok(()); // No valid final evidence: keep the reservation UNKNOWN.
             }
-            record.output_tokens = Some(0); // Embeddings have no generated output tokens.
         } else {
+            let value = if json {
+                Some(crate::json::from_slice::<serde_json::Value>(bytes)?)
+            } else {
+                None
+            };
             let units = match protocol {
                 "openai-images" | "openai-image-edits" => value
                     .as_ref()
@@ -810,5 +837,29 @@ mod tests {
             model.compiled.as_ref().unwrap().cost(&usage).unwrap(),
             Some(500_000_000_000_000)
         );
+    }
+}
+
+#[cfg(test)]
+mod operation_input_tests {
+    use super::*;
+
+    #[test]
+    fn funded_cohere_rejects_mixed_media_and_ambiguous_texts() {
+        assert!(
+            crate::json::with_slice(
+                br#"{"model":"embed","texts":["test"],"input_type":"search_document"}"#,
+                validate_cohere_text_input
+            )
+            .is_ok()
+        );
+        for data in [
+            br#"{"images":["data:image/png;base64,AA=="]}"#.as_slice(),
+            br#"{"texts":["test"],"inputs":[{"content":[{"type":"image_url"}]}]}"#,
+            br#"{"texts":["test"],"texts":["another"]}"#,
+            br#"{"texts":[{"text":"test"}]}"#,
+        ] {
+            assert!(crate::json::with_slice(data, validate_cohere_text_input).is_err());
+        }
     }
 }

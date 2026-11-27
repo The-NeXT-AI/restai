@@ -393,11 +393,11 @@ pub fn convert_json_response(
                     .as_array()
                     .or_else(|| v["embeddings"].as_array())
                     .ok_or_else(|| Error::Protocol("Cohere embeddings".into()))?;
-                let tokens = v["meta"]["billed_units"]["input_tokens"]
-                    .as_u64()
-                    .ok_or_else(|| {
-                        Error::Protocol("Cohere embedding token usage missing".into())
-                    })?;
+                let mut usage = crate::billing::BillingRecord::default();
+                usage.observe_ref(source.name, crate::json::Ref::Compat(v))?;
+                let tokens = usage.input_tokens.ok_or_else(|| {
+                    Error::Protocol("Cohere billed text embedding token usage missing".into())
+                })?;
                 Ok(
                     json!({"object":"list","model":model,"data":vectors.iter().enumerate().map(|(i,e)|json!({"object":"embedding","index":i,"embedding":e})).collect::<Vec<_>>(),"usage":{"prompt_tokens":tokens,"total_tokens":tokens}}),
                 )

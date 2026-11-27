@@ -337,6 +337,13 @@ pub(super) fn operation_measurements(
         .unwrap_or("")
         .trim()
         .eq_ignore_ascii_case("application/json");
+    if m.metering_profile.as_deref() == Some("text-tokens-v1") {
+        let mut record = BillingRecord::default();
+        if !json || record.observe(protocol, bytes).is_err() {
+            return Ok(None);
+        }
+        return text_measurements(&record);
+    }
     let v = if json {
         Some(crate::json::from_slice::<Value>(bytes)?)
     } else {
@@ -397,18 +404,6 @@ pub(super) fn operation_measurements(
         // A valid supplier success may contain only a URL. Return it, retain UNKNOWN,
         // and do not trigger another generation just because financial evidence is missing.
         return proof.or(Ok(None));
-    }
-    if m.metering_profile.as_deref() == Some("text-tokens-v1") {
-        let Some(v) = v else { return Ok(None) };
-        let input = v
-            .pointer("/usage/prompt_tokens")
-            .or_else(|| v.pointer("/usage/tokens/input_tokens"))
-            .and_then(Value::as_u64);
-        return text_measurements(&BillingRecord {
-            input_tokens: input,
-            output_tokens: Some(0),
-            ..Default::default()
-        });
     }
     let meter = m
         .metered_plan

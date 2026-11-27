@@ -10,6 +10,8 @@ pub struct ObservabilityConfig {
     pub trace_context: bool,
     /// Parse trusted usage even without accounting. Off preserves opaque paths.
     pub usage: bool,
+    /// Supplier cost estimates for static JSON operation routes, never tenant charges.
+    pub operation_prices: Vec<OperationPrice>,
     /// Opt-in; default readiness does not fail just because one model is down.
     pub readiness_requires_deployments: bool,
     /// CLI only. No endpoint is installed unless a separate scrape key is set.
@@ -26,6 +28,7 @@ impl Default for ObservabilityConfig {
             enabled: false,
             trace_context: false,
             usage: false,
+            operation_prices: Vec::new(),
             readiness_requires_deployments: false,
             metrics_path: None,
             metrics_key_env: None,
@@ -35,7 +38,53 @@ impl Default for ObservabilityConfig {
         }
     }
 }
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationPrice {
+    pub protocol: String,
+    pub origin: String,
+    pub model: String,
+    pub pricing: crate::billing::Pricing,
+}
+
 impl ObservabilityConfig {
+    pub(crate) fn validate_prices(&self, registry: &crate::plugin::Registry) -> Result<()> {
+        if self.operation_prices.len() > 4096 || (!self.operation_prices.is_empty() && !self.usage)
+        {
+            return Err(Error::Config(
+                "operation prices require enabled usage observation and at most 4096 prices".into(),
+            ));
+        }
+        let mut keys = std::collections::HashSet::new();
+        for price in &self.operation_prices {
+            let spec = registry
+                .adapter(&price.protocol)?
+                .operation()
+                .filter(|s| s.observes_json_usage())
+                .ok_or_else(|| {
+                    Error::Config("operation price requires trusted JSON usage".into())
+                })?;
+            if price.model.is_empty()
+                || price.model.len() > 256
+                || !keys.insert((
+                    &price.protocol,
+                    &price.model,
+                    crate::config::price_origin(&price.origin)?,
+                ))
+                || price.pricing.media_tiers.is_some()
+            {
+                return Err(Error::Config(
+                    "invalid or duplicate token operation price".into(),
+                ));
+            }
+            price.pricing.validate()?;
+            if spec.input_only_pricing() {
+                crate::config::validate_input_only_price(&price.pricing)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self, c: &crate::config::Config) -> Result<()> {
         self.otel.validate(self)?;
         if (self.trace_context

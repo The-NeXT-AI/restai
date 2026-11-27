@@ -16,7 +16,7 @@ mod metrics;
 mod reports;
 mod trace;
 
-pub use config::ObservabilityConfig;
+pub use config::{ObservabilityConfig, OperationPrice};
 pub(crate) use file::FileReporter;
 pub use metrics::ExporterStatus;
 pub(crate) use metrics::{Metrics, Observation, Series};

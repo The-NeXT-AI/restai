@@ -58,16 +58,22 @@ pub(super) fn embed_response(value: &Value, model: &str) -> Result<Value> {
         .ok_or_else(bad_response)?;
     let vector = &vectors[0];
     if vector["index"].as_u64() != Some(0)
-        || vector["embedding"]
-            .as_array()
-            .is_none_or(|values| {
-                values.is_empty() || values.iter().any(|n| n.as_f64().is_none_or(|f| !f.is_finite()))
-            })
+        || vector["embedding"].as_array().is_none_or(|values| {
+            values.is_empty()
+                || values
+                    .iter()
+                    .any(|n| n.as_f64().is_none_or(|f| !f.is_finite()))
+        })
     {
         return Err(bad_response());
     }
     let mut response = json!({"object":"list","model":model,"data":[{"object":"embedding","index":0,"embedding":vector["embedding"]}]});
-    if let Some(tokens) = value["usage"]["input_tokens"].as_u64() {
+    let mut usage = crate::billing::BillingRecord::default();
+    if usage
+        .observe_ref("dashscope-embeddings", crate::json::Ref::Compat(value))
+        .is_ok()
+        && let Some(tokens) = usage.input_tokens
+    {
         response["usage"] = json!({"prompt_tokens":tokens,"total_tokens":tokens});
     }
     Ok(response)

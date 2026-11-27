@@ -199,6 +199,7 @@ fn provider_message(value: &Value) -> Option<&str> {
         .or_else(|| value.get("detail").and_then(Value::as_str))
         .or_else(|| value.pointer("/detail/message").and_then(Value::as_str))
         .or_else(|| value.pointer("/detail/0/msg").and_then(Value::as_str))
+        .or_else(|| value.pointer("/errors/0/message").and_then(Value::as_str))
 }
 
 fn sanitize(mut message: String, secrets: &[&str]) -> String {

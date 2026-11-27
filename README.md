@@ -18,6 +18,21 @@
 
 新增 `typesafe-systemone` 原生结构化决策端点，由独立 `protocol-typesafe` feature 启用并包含在默认协议集合。支持 JSON、图片 multipart、官方 opt-in 请求头、客户端 BYOK 与可选 token 费用估算，typed answers/usage 原样返回，不伪装成聊天协议。示例见 `src/core/examples/typesafe.toml`。
 
+## Cloudflare Workers AI Clairic
+
+`cloudflare-clairic` 是原生 `POST` JSON 端点，由 `protocol-cloudflare` feature 启用（包含在默认协议集合）。将 `src/core/examples/clairic.toml` 中的 `YOUR_ACCOUNT_ID` 替换为 Cloudflare 账户 ID，设置 `CLOUDFLARE_API_TOKEN`，再运行：
+
+```sh
+cargo run --locked -- --config src/core/examples/clairic.toml
+curl http://127.0.0.1:8080/v1/clairic \
+  -H 'Content-Type: application/json' \
+  -d '{"state":"Invoice INV-2291, total 1080 USD.","fields":{"invoice":{"type":"text"},"total":{"type":"number","unit":"USD"}}}'
+```
+
+同一协议支持 `clairic` 和 `clairic-flash`；Workers AI REST 的 URL 和 `upstream_model` 要选同一个模型。网关仅改写固定模型选择器，透传 `fields`、内嵌图片、PDF 和 `options`，并保留成功响应原有的 `answers`、置信度和 `result` 封装。
+
+按上游最终 `usage.input_tokens` 估价；它已包含重复处理的状态/媒体及重试，不再叠加 `passes`、`image_tokens` 或其他拆分。`usage.output_tokens` 仍记录，但价格必须为零。静态密钥用 `[[observability.operation_prices]]`（按上游 origin、协议和模型匹配），直接 BYOK 用 `[[byok.prices]]`。没配价或缺乏可信用量时，费用留空。费率由部署者配置，不随厂商促销自动切换。此处只产出成本报告，不是租户扣款；不支持 SSE、multipart 或聊天/Jev 转换。
+
 ## Gemini Interactions API
 
 新增独立 `gemini-interactions` 适配器（由 `protocol-gemini` 启用），支持模型/Agent 原生 JSON/SSE、无状态文本/函数工具双向转换，以及 get/delete/cancel 资源路由。它使用 `/interactions`、JSON model/agent 和 `step.*` SSE，不复用 GenerateContent 格式。状态归属、严格财务计量、媒体/思考等转换及流恢复保持明确边界。离线配置示例为 `src/core/examples/gemini-interactions.toml`。
@@ -77,7 +92,7 @@ cargo test --locked -p restai-kernel --all-features --test conformance --test op
 
 每种协议是独立的静态模块，位于 `src/kernel/src/protocol/{openai,anthropic,gemini}/`，各自维护请求、响应、SSE 状态机、用量提取和 HTTP 规则。共享层只提供 canonical 类型、SIMD JSON、SSE framing 与借用输出支持，不再在每个 token 上切换三套协议分支。这里是 **Cargo feature 控制的 Rust 源码模块**，不是独立 crate 或运行时 `.so` 插件。
 
-默认启用三个聊天协议、TypeSafe System One 和 JavaScript；本地 tokenizer 默认不编入，需要时显式添加 `--features local-tokenizers`。裁剪构建示例：
+默认启用三个聊天协议、TypeSafe System One、Cloudflare Clairic 和 JavaScript；本地 tokenizer 默认不编入，需要时显式添加 `--features local-tokenizers`。裁剪构建示例：
 
 ```sh
 # 仅 OpenAI，不包含其他协议或 JavaScript
@@ -286,6 +301,18 @@ cargo build --locked --release
 新增编译式 model/deployment 路由、供应商账户共享并发/RPM/TPM、熔断/半开与发送前 fallback；固定维度指标、W3C trace、独立鉴权 metrics、readiness、有界异步报告；三协议文本/函数工具可信计量及无预付费独立 TPM。默认固定上游与关闭观测的路径保留。
 
 可运行示例为 `src/core/examples/gateway.toml`。未知模型不落到隐藏默认上游；已发送的推理请求不自动重放。
+
+## 协议覆盖审计
+
+原生透传、可转换字段、供应商用量、供应商成本估算和网关租户扣款是不同能力。原生可用不意味着可做跨协议转换或预付费。
+
+| 协议族 | 已接入 / 本轮修复 | 尚未覆盖 |
+| --- | --- | --- |
+| Clairic / Clairic Flash、TypeSafe System One | 原生结构化请求和回答；共享密钥/BYOK 可按可信 token 生成成本报告 | 本地或 Portal 扣费与严格 TPM：未确认整次请求的可验证上界；不做 Jev ↔ Clairic 转换 |
+| OpenAI / Cohere / DashScope Embeddings | 文本用量观测和显式成本估算；Cohere Portal 文本结算读取 `meta.billed_units.input_tokens`，不会把图片单位当作文本单位 | 混合媒体计价和批处理协议未覆盖；不同任务类型、批量约束、向量编码不能通用转换 |
+| Cohere / DashScope Rerank | 原生调用；DashScope 使用固定模型，Cohere → DashScope 仅转换审计过的文本输入 | 搜索单位、不同模型返回的 token 及多媒体单位没有统一扣费策略 |
+| OpenAI Chat / Responses、Anthropic Messages、Gemini GenerateContent / Interactions | 原生 JSON/SSE 与受限跨协议转换，部分文本模式可付费 | Interactions 没有有界文本扣费证明；状态资源、厂商工具及专属参数不能普遍跨协议转换 |
+| 图像、HTTP/WS 语音、视频、实时协议 | 原生及若干转换组合；按请求或按模态使用显式计量配置 | 并非所有格式、异步资源、实时回合或上游 usage 都能结算；无对应计量证据时不按零费处理 |
 
 ## 支持范围与限制
 

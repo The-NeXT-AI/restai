@@ -1,0 +1,24 @@
+# Replace YOUR_ACCOUNT_ID before running. --check does not contact Cloudflare.
+listen = "127.0.0.1:8080"
+workers = 1
+max_request_bytes = 16777216
+
+[[routes]]
+path = "/v1/clairic"
+client_protocol = "cloudflare-clairic"
+upstream_protocol = "cloudflare-clairic"
+upstream_url = "https://api.cloudflare.com/client/v4/accounts/YOUR_ACCOUNT_ID/ai/run/@cf/cloudflare/clairic"
+upstream_model = "clairic"
+api_key_env = "CLOUDFLARE_API_TOKEN"
+
+# Optional supplier cost estimates, not wallet debits. Set the current rate for
+# the selected model/account; there is no automatic price sync.
+# [observability]
+# enabled = true
+# usage = true
+# report_file = "clairic-requests.jsonl"
+# [[observability.operation_prices]]
+# protocol = "cloudflare-clairic"
+# origin = "https://api.cloudflare.com"
+# model = "clairic"
+# pricing = {currency = "USD", input_per_million = "0.10", output_per_million = "0"}

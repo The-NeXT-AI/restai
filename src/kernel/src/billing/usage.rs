@@ -91,10 +91,25 @@ impl BillingRecord {
             "typesafe-systemone" => {
                 crate::protocol::operations::typesafe::observe_billing_ref(self, value)
             }
+            #[cfg(feature = "protocol-cloudflare")]
+            "cloudflare-clairic" => {
+                crate::protocol::operations::clairic::observe_billing_ref(self, value)
+            }
+            #[cfg(feature = "protocol-openai")]
+            "openai-embeddings" | "cohere-embeddings" | "dashscope-embeddings" => {
+                crate::protocol::operations::retrieval_usage::observe(protocol, self, value)
+            }
             _ => Ok(()),
         }
     }
     pub fn observe(&mut self, protocol: &str, data: &[u8]) -> Result<()> {
+        #[cfg(feature = "protocol-openai")]
+        if matches!(
+            protocol,
+            "openai-embeddings" | "cohere-embeddings" | "dashscope-embeddings"
+        ) {
+            return crate::json::with_slice(data, |v| self.observe_ref(protocol, v));
+        }
         // Billing is opt-in. Avoid JSON parsing for ordinary text deltas. Escapes
         // fall back to parsing so escaped usage keys cannot disappear silently.
         if data.is_empty()
@@ -106,6 +121,7 @@ impl BillingRecord {
                 "gemini",
                 "gemini-interactions",
                 "typesafe-systemone",
+                "cloudflare-clairic",
             ]
             .contains(&protocol)
         {
@@ -132,6 +148,10 @@ impl BillingRecord {
             #[cfg(feature = "protocol-typesafe")]
             "typesafe-systemone" => crate::json::with_slice(data, |v| {
                 crate::protocol::operations::typesafe::observe_billing_ref(self, v)
+            }),
+            #[cfg(feature = "protocol-cloudflare")]
+            "cloudflare-clairic" => crate::json::with_slice(data, |v| {
+                crate::protocol::operations::clairic::observe_billing_ref(self, v)
             }),
             _ => Ok(()),
         }
