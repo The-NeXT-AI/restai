@@ -109,6 +109,110 @@ async fn gateway(c: Config, r: Registry) -> Server {
 fn chat(stream: bool) -> Value {
     json!({"model":"client-model","messages":[{"role":"system","content":"brief"},{"role":"user","content":"hi"}],"max_tokens":32,"stream":stream,"stream_options":{"include_usage":true}})
 }
+#[tokio::test]
+async fn chat_model_retirement_and_tool_compatibility_are_scoped() {
+    let upstream = mock(|request| async move {
+        let bytes = request.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        Response::new(full(json!({"observed":body})))
+    })
+    .await;
+    let mut c = config(&upstream.url, "openai", "openai");
+    c.retired_model_prefixes = vec!["glm".into(), "chatglm".into()];
+    c.chat_completions_tools_without_reasoning = vec!["gpt-6-luna".into()];
+    let proxy = gateway(c, Registry::builtins()).await;
+    let url = format!("{}/v1/chat/completions", proxy.url);
+    let client = reqwest::Client::new();
+    for name in ["glm-5.3", "z-ai/GLM-5.4", "do/glm54", "chatglm3"] {
+        let mut body = chat(false);
+        body["model"] = json!(name);
+        assert_eq!(
+            client.post(&url).json(&body).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    for (model, tools, expected) in [
+        ("gpt-6-luna", true, "none"),
+        ("gpt-6-luna", false, "medium"),
+        ("other-model", true, "medium"),
+    ] {
+        let mut body = chat(false);
+        body["model"] = json!(model);
+        body["reasoning_effort"] = json!("medium");
+        body["temperature"] = json!(0.2);
+        if tools {
+            body["tools"] = json!([{"type":"function","function":{"name":"check"}}]);
+        }
+        let result: Value = client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(result["observed"]["reasoning_effort"], expected);
+        if model == "gpt-6-luna" {
+            assert_eq!(result["observed"]["max_completion_tokens"], 32);
+            assert!(result["observed"].get("max_tokens").is_none());
+            assert_eq!(result["observed"].get("temperature").is_some(), tools);
+        } else {
+            assert_eq!(result["observed"]["max_tokens"], 32);
+            assert_eq!(result["observed"]["temperature"], 0.2);
+        }
+    }
+}
+#[tokio::test]
+async fn anthropic_conversion_accepts_empty_openai_annotations() {
+    let upstream = mock(|request| async move {
+        let raw = request.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&raw).unwrap();
+        let annotations = if body["messages"][0]["content"] == "with citation" {
+            json!([{"type":"url_citation","url_citation":{"url":"https://example.test"}}])
+        } else {
+            json!([])
+        };
+        Response::new(full(json!({
+            "id":"chat_completion_test", "model":"gpt-6-luna",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"LUNA_OK",
+                       "refusal":null,"annotations":annotations},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":20,"completion_tokens":5}
+        })))
+    }).await;
+    let proxy = gateway(config(&upstream.url, "anthropic", "openai"), Registry::builtins()).await;
+    let client = reqwest::Client::new();
+    for (text, status) in [("plain answer", StatusCode::OK), ("with citation", StatusCode::BAD_GATEWAY)] {
+        let response = client.post(format!("{}/v1/chat/completions", proxy.url))
+            .json(&json!({"model":"gpt-6-luna","max_tokens":100,"messages":[{"role":"user","content":text}]}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), status);
+        if status == StatusCode::OK {
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["content"][0]["text"], "LUNA_OK");
+        }
+    }
+}
+
+#[tokio::test]
+async fn token_count_never_reenters_its_inference_bridge() {
+    let mut c = config("http://127.0.0.1:18090", "anthropic", "openai");
+    c.listen = "127.0.0.1:18090".parse().unwrap();
+    c.routes[0].path = "/v1/messages".into();
+    c.routes[0].upstream_url = "http://127.0.0.1:18090/v1/chat/completions".into();
+    c.retired_model_prefixes = vec!["glm".into()];
+    let proxy = gateway(c, Registry::builtins()).await;
+    let client = reqwest::Client::new();
+    for (model, expected) in [("gpt-6-luna", StatusCode::NOT_IMPLEMENTED), ("glm-5.3", StatusCode::NOT_FOUND)] {
+        let response = client.post(format!("{}/v1/messages/count_tokens", proxy.url))
+            .json(&json!({"model":model,"messages":[{"role":"user","content":"Count this."}]}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), expected);
+    }
+}
+
 fn anthropic_reply() -> Value {
     json!({"id":"msg_a","type":"message","role":"assistant","model":"provider-model","content":[{"type":"text","text":"你好"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":2}})
 }

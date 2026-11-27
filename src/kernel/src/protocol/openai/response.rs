@@ -22,6 +22,11 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
         .as_object()
         .ok_or_else(|| Error::Protocol("completion message must be object".into()))?;
     for key in fields.keys() {
+        // Native Chat Completions attaches an empty annotations array even
+        // to plain text replies. It carries no metadata to translate.
+        if key == "annotations" && super::empty_annotations(m.at(key)) {
+            continue;
+        }
         if ![
             "role",
             "content",

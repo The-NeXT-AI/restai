@@ -16,6 +16,13 @@ pub const DEFAULT_CONFIG_PATH: &str = "restai.toml";
 #[serde(remote = "Self", default, deny_unknown_fields)]
 pub struct Config {
     pub federation: Option<std::sync::Arc<federation::FederationConfig>>,
+    /// Reject retired chat model families before fallback routing. Prefixes
+    /// match at the start of a model component, including provider aliases.
+    pub retired_model_prefixes: Vec<String>,
+    /// These exact Chat Completions models use max_completion_tokens and
+    /// accept function tools only with reasoning disabled. Their legacy
+    /// request options are normalized without affecting native Responses.
+    pub chat_completions_tools_without_reasoning: Vec<String>,
     pub websocket: crate::websocket::WebSocketConfig,
     pub live_webrtc: Option<LiveWebRtcConfig>,
     pub speech_bridge: SpeechBridgeConfig,
@@ -106,6 +113,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             federation: None,
+            retired_model_prefixes: Vec::new(),
+            chat_completions_tools_without_reasoning: Vec::new(),
             websocket: Default::default(),
             live_webrtc: None,
             speech_bridge: Default::default(),
@@ -180,6 +189,21 @@ pub struct Route {
     pub filters: Vec<String>,
 }
 impl Config {
+    pub(crate) fn is_retired_model(&self, model: &str) -> bool {
+        if self.retired_model_prefixes.is_empty() {
+            return false;
+        }
+        let model = model.to_ascii_lowercase();
+        model.split(['/', ':', '.', '_', '-']).any(|part| {
+            self.retired_model_prefixes.iter().any(|prefix| {
+                !prefix.is_empty()
+                    && part.strip_prefix(prefix).is_some_and(|suffix| {
+                        suffix.is_empty() || suffix.as_bytes()[0].is_ascii_digit()
+                    })
+            })
+        })
+    }
+
     pub(crate) fn speech_model(
         &self,
         path: &str,
