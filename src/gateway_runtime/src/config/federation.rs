@@ -10,6 +10,8 @@ pub(crate) const CHAT: &str = "/v1/chat/completions";
 pub(crate) const PREFIX: &str = "/_restai/federation/";
 pub(crate) const CATALOG: &str = "/_restai/federation/v1/catalog";
 pub(crate) const INFERENCE: &str = "/_restai/federation/v1/chat/completions";
+pub(crate) const RESPONSES: &str = "/v1/responses";
+pub(crate) const RESPONSES_INFERENCE: &str = "/_restai/federation/v1/responses";
 pub(crate) const MAX_MODELS: usize = 4096;
 pub(crate) const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 
@@ -52,6 +54,9 @@ pub struct PeerConfig {
     pub share: bool,
     #[serde(default)]
     pub share_models: ShareModels,
+    /// Explicit subset of shared chat models also available for stateless native Responses.
+    #[serde(default)]
+    pub share_responses_models: Vec<String>,
     #[serde(default)]
     pub share_providers: Vec<String>,
     pub accept_token_env: Option<String>,
@@ -203,6 +208,22 @@ impl FederationConfig {
                     peer.dial_token_env.as_deref(),
                     "an importing peer requires dial_token_env",
                 )?;
+            }
+            if !peer.share_responses_models.is_empty()
+                && (!peer.share
+                    || peer.share_responses_models.len() > MAX_MODELS
+                    || peer
+                        .share_responses_models
+                        .iter()
+                        .any(|model| !valid_model(model))
+                    || peer
+                        .share_responses_models
+                        .iter()
+                        .collect::<HashSet<_>>()
+                        .len()
+                        != peer.share_responses_models.len())
+            {
+                return Err(invalid("invalid federation Responses model selector"));
             }
             if peer.share {
                 require_ref(

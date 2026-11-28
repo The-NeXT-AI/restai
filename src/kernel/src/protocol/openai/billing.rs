@@ -23,6 +23,8 @@ pub(crate) fn observe_ref(previous: &mut BillingRecord, v: crate::json::Ref<'_>)
     record.output_tokens = crate::billing::count(usage, "completion_tokens")?;
     record.cached_input_tokens =
         crate::billing::count(usage.at("prompt_tokens_details"), "cached_tokens")?;
+    record.cache_creation_input_tokens =
+        crate::billing::count(usage.at("prompt_tokens_details"), "cache_write_tokens")?;
     previous.merge(record);
     Ok(())
 }

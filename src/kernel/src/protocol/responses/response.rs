@@ -26,6 +26,10 @@ pub(super) fn usage(b: &mut BillingRecord, v: Ref<'_>) -> Result<()> {
             input_tokens: input,
             output_tokens: output,
             cached_input_tokens: cached,
+            cache_creation_input_tokens: crate::billing::count(
+                u.at("input_tokens_details"),
+                "cache_write_tokens",
+            )?,
             ..Default::default()
         });
     }
@@ -87,8 +91,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<Completion> {
                 {
                     if p.at("type") != "summary_text" || !p.at("text").is_string() {
                         return Err(Error::Unsupported(
-                            "Responses reasoning summary part requires native passthrough"
-                                .into(),
+                            "Responses reasoning summary part requires native passthrough".into(),
                         ));
                     }
                     c.content.push(Content::Reasoning {

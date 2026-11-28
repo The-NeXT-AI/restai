@@ -1011,7 +1011,7 @@ impl PreparedGateway {
         B: HttpBody<Data = Bytes> + Send + 'static,
         B::Error: Send,
     {
-        use crate::config::federation::{CATALOG, INFERENCE};
+        use crate::config::federation::{CATALOG, INFERENCE, RESPONSES_INFERENCE};
         if req.uri().path() == CATALOG {
             let (parts, body) = req.into_parts();
             drop(body);
@@ -1031,7 +1031,7 @@ impl PreparedGateway {
                 .insert("x-request-id", crate::logging::request_id_header(id));
             return Ok(response);
         }
-        let (req, peer_index) = if req.uri().path() == INFERENCE {
+        let (req, peer_index) = if matches!(req.uri().path(), INFERENCE | RESPONSES_INFERENCE) {
             let mut req = req;
             let index = match self.peer_inference(&mut req) {
                 Ok(index) => index,
@@ -1712,6 +1712,9 @@ impl PreparedGateway {
         })
         .await
         .map_err(|_| Error::Timeout("request body"))??;
+        if let Some(caller) = peer {
+            caller.validate_request(lease.data_mut())?;
+        }
         drop(reading);
         drop(reading_scope);
         if let Some(access) = &mut life.access {
@@ -1933,6 +1936,11 @@ impl PreparedGateway {
         } else {
             None
         };
+        if let Some(caller) = peer
+            && let Some(input) = &filtered_input
+        {
+            caller.validate_value(input)?;
+        }
         if (self.access.is_some() || self.portal.is_some())
             && let Some(input) = &filtered_input
         {

@@ -203,8 +203,13 @@ async fn upstream() -> Upstream {
                                     Response::builder().header("content-type", "text/event-stream")
                                         .body(StreamBody::new(stream).boxed_unsync()).unwrap()
                                 } else {
+                                    let mut response = json!({"model":model,"auth":auth});
+                                    if let Some(options) = request.get("prompt_cache_options") {
+                                        response["prompt_cache_options"] = options.clone();
+                                        response["input"] = request["input"].clone();
+                                    }
                                     let body: Body = Full::new(Bytes::from(
-                                        serde_json::to_vec(&json!({"model":model,"auth":auth})).unwrap()
+                                        serde_json::to_vec(&response).unwrap()
                                     )).boxed_unsync();
                                     Response::builder().header("content-type", "application/json").body(body).unwrap()
                                 };
@@ -676,5 +681,119 @@ models = ["lab/other"]
             .await
             .status(),
         StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn native_responses_federation_preserves_breakpoints_and_enforces_peer_scope() {
+    let client = reqwest::Client::builder().timeout(WAIT).build().unwrap();
+    let upstream = upstream().await;
+    let mut owner = Gateway::new();
+    let mut importer = Gateway::new();
+    let endpoint = "/_restai/federation/v1/responses";
+    owner.write(&format!(
+        r#"{}
+[[federation.peers]]
+id = "a"
+share = true
+share_models = ["luna"]
+share_responses_models = ["luna"]
+accept_token_env = "TEST_A_TO_B"
+{}
+[[routes]]
+path = "/v1/responses"
+client_protocol = "openai-responses"
+upstream_protocol = "openai-responses"
+upstream_url = "http://{}/upstream"
+upstream_model = "luna"
+api_key_env = "TEST_UPSTREAM"
+"#,
+        owner.config("b"),
+        fixed(&upstream, "luna"),
+        upstream.address
+    ));
+    importer.write(&format!(
+        r#"{}
+[[routes]]
+path = "/models/device/v1/responses"
+client_protocol = "openai-responses"
+upstream_protocol = "openai-responses"
+upstream_url = "{}"
+upstream_model = "luna"
+api_key_env = "TEST_A_TO_B"
+"#,
+        importer.config("a"),
+        owner.url(endpoint)
+    ));
+    owner.start(&client).await;
+    importer.start(&client).await;
+    let mut payload = json!({
+        "model":"luna", "store":false, "stream":false,
+        "prompt_cache_options":{"mode":"explicit"},
+        "input":[{"role":"developer","content":[{
+            "type":"input_text","text":"stable facts","prompt_cache_breakpoint":{"mode":"explicit"}
+        }]}]
+    });
+    let response = client
+        .post(importer.url("/models/device/v1/responses"))
+        .bearer_auth("public-client-key")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        response.text().await.unwrap()
+    );
+    let response: Value = client
+        .post(importer.url("/models/device/v1/responses"))
+        .bearer_auth("public-client-key")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        response["prompt_cache_options"],
+        payload["prompt_cache_options"]
+    );
+    assert_eq!(response["input"], payload["input"]);
+    for (token, model, expected) in [
+        ("wrong-peer", "luna", StatusCode::UNAUTHORIZED),
+        ("peer-a-to-b", "private-luna", StatusCode::NOT_FOUND),
+    ] {
+        payload["model"] = json!(model);
+        let result = client
+            .post(owner.url(endpoint))
+            .bearer_auth(token)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            result.status(),
+            expected,
+            "{}",
+            result.text().await.unwrap()
+        );
+    }
+    payload["model"] = json!("luna");
+    payload["previous_response_id"] = json!("resp_external");
+    let result = client
+        .post(owner.url(endpoint))
+        .bearer_auth("peer-a-to-b")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status(),
+        StatusCode::BAD_REQUEST,
+        "{}",
+        result.text().await.unwrap()
     );
 }

@@ -281,6 +281,7 @@ impl Import {
 pub(super) struct Prepared {
     node_id: String,
     entry: Option<usize>,
+    responses_entry: Option<usize>,
     synthetic: bool,
     imports: Vec<(usize, Arc<Import>)>,
     exports: Vec<Export>,
@@ -290,11 +291,80 @@ struct Export {
     token: [u8; 32],
     service: Option<HeaderValue>,
     models: BTreeMap<String, Vec<usize>>,
+    responses_models: BTreeMap<String, Vec<usize>>,
     catalog: Option<(Bytes, HeaderValue)>,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Caller(usize);
+pub(super) struct Caller(usize, bool);
+
+impl Caller {
+    pub(super) fn validate_request(self, bytes: &[u8]) -> Result<()> {
+        if !self.1 {
+            return Ok(());
+        }
+        let object: serde_json::Value = crate::json::from_slice(bytes)?;
+        self.validate_value(&object)
+    }
+
+    pub(super) fn validate_value(self, object: &serde_json::Value) -> Result<()> {
+        if !self.1 {
+            return Ok(());
+        }
+        crate::protocol::media::reject_shared_references(crate::json::Ref::Compat(object))?;
+        let allowed_fields = [
+            "model",
+            "input",
+            "tools",
+            "store",
+            "stream",
+            "reasoning",
+            "max_output_tokens",
+            "parallel_tool_calls",
+            "tool_choice",
+            "prompt_cache_options",
+            "prompt_cache_key",
+        ];
+        let permitted = object.as_object().is_some_and(|map| {
+            map.keys().all(|key| allowed_fields.contains(&key.as_str()))
+                && map.get("store").and_then(serde_json::Value::as_bool) == Some(false)
+                && map
+                    .get("input")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|items| {
+                        items.iter().all(|item| {
+                            item.get("id").is_none()
+                                && matches!(
+                                    item.get("type").and_then(serde_json::Value::as_str),
+                                    None | Some(
+                                        "message" | "function_call" | "function_call_output"
+                                    )
+                                )
+                        })
+                    })
+                && map.get("tools").is_none_or(|tools| {
+                    tools.as_array().is_some_and(|tools| {
+                        tools.iter().all(|tool| {
+                            tool.get("type").and_then(serde_json::Value::as_str) == Some("function")
+                        })
+                    })
+                })
+                && map.get("prompt_cache_options").is_none_or(|options| {
+                    options.as_object().is_some_and(|options| {
+                        options
+                            .keys()
+                            .all(|key| matches!(key.as_str(), "mode" | "ttl"))
+                    })
+                })
+        });
+        if !permitted {
+            return Err(Error::Invalid(
+                "federation Responses requires stateless text/image and function inputs".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 impl Prepared {
     pub(super) fn add_import_entry(config: &mut Config) -> bool {
@@ -333,6 +403,10 @@ impl Prepared {
             return Ok(None);
         };
         let entry = config.routes.iter().position(|r| r.path == wire::CHAT);
+        let responses_entry = config
+            .routes
+            .iter()
+            .position(|r| r.path == wire::RESPONSES && r.client_protocol == "openai-responses");
         if federation
             .peers
             .iter()
@@ -479,10 +553,45 @@ impl Prepared {
             } else {
                 None
             };
+            let mut responses_models = BTreeMap::new();
+            if !peer.share_responses_models.is_empty() {
+                let index = responses_entry.ok_or_else(|| {
+                    Error::Config(
+                        "federation Responses requires a native /v1/responses entry".into(),
+                    )
+                })?;
+                for model in &peer.share_responses_models {
+                    if !models.contains_key(model) {
+                        return Err(Error::Config(
+                            "federation Responses model must already be shared for chat".into(),
+                        ));
+                    }
+                    let mut candidates: Vec<_> = routing.exact_candidates(index, model).collect();
+                    if candidates.is_empty()
+                        && !routing.has_path(index)
+                        && routes[index].effective_model.as_deref() == Some(model)
+                    {
+                        candidates.push(index);
+                    }
+                    candidates.retain(|candidate| {
+                        let route = &routes[*candidate];
+                        !route.byok
+                            && !route.config.portal_models
+                            && route.config.upstream_protocol == "openai-responses"
+                    });
+                    if candidates.is_empty() {
+                        return Err(Error::Config(
+                            "federation Responses model requires a native upstream".into(),
+                        ));
+                    }
+                    responses_models.insert(model.clone(), candidates);
+                }
+            }
             exports.push(Export {
                 token: signature,
                 service,
                 models,
+                responses_models,
                 catalog,
             });
         }
@@ -494,6 +603,7 @@ impl Prepared {
         Ok(Some(Self {
             node_id: federation.node_id.clone(),
             entry,
+            responses_entry,
             synthetic,
             imports,
             exports,
@@ -522,7 +632,7 @@ impl Prepared {
         self.exports
             .iter()
             .position(|e| constant_time_eq(&signature, &e.token))
-            .map(Caller)
+            .map(|index| Caller(index, false))
             .ok_or_else(unauthorized)
     }
 
@@ -545,8 +655,13 @@ impl Prepared {
     }
 
     pub(super) fn allowed(&self, caller: Caller, model: &str) -> Result<&[usize]> {
-        self.exports[caller.0]
-            .models
+        let export = &self.exports[caller.0];
+        let models = if caller.1 {
+            &export.responses_models
+        } else {
+            &export.models
+        };
+        models
             .get(model)
             .map(Vec::as_slice)
             .ok_or_else(|| policy(StatusCode::NOT_FOUND, "federation_model_not_shared"))
@@ -677,10 +792,16 @@ impl PreparedGateway {
 
     pub(super) fn peer_inference<B>(&self, req: &mut Request<B>) -> Result<usize> {
         let federation = self.federation.as_ref().ok_or_else(unauthorized)?;
-        let caller = federation.authenticate(req.headers())?;
-        let index = federation
-            .entry
-            .ok_or_else(|| policy(StatusCode::NOT_FOUND, "federation_route_unavailable"))?;
+        let mut caller = federation.authenticate(req.headers())?;
+        caller.1 = req.uri().path() == wire::RESPONSES_INFERENCE;
+        let index = if caller.1 {
+            (!federation.exports[caller.0].responses_models.is_empty())
+                .then_some(federation.responses_entry)
+                .flatten()
+        } else {
+            federation.entry
+        }
+        .ok_or_else(|| policy(StatusCode::NOT_FOUND, "federation_route_unavailable"))?;
         *req.headers_mut() = federation.owner_headers(req.headers(), caller);
         req.extensions_mut().insert(caller);
         Ok(index)
