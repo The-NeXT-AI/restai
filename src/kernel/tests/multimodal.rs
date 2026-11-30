@@ -137,6 +137,27 @@ fn responses_inputs_functions_and_limits_roundtrip() {
     }
 }
 #[test]
+fn responses_conversion_accepts_named_chat_tool_results() {
+    let chat = protocol::openai::Adapter.decode_request(json!({
+        "model": "test",
+        "messages": [
+            {"role":"user","content":"Check the weather"},
+            {"role":"assistant","tool_calls":[{"id":"call_weather","type":"function","function":{"name":"weather","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call_weather","name":"weather","content":"sunny"}
+        ]
+    })).unwrap();
+    assert!(matches!(
+        &chat.messages[2].content[..],
+        [Content::ToolResult { name: Some(name), .. }] if name == "weather"
+    ));
+    let wire = response_adapter().encode_request(&chat).unwrap();
+    assert_eq!(wire["input"][2], json!({
+        "type":"function_call_output",
+        "call_id":"call_weather",
+        "output":"sunny"
+    }));
+}
+#[test]
 fn stateful_provider_tools_and_options_are_not_silently_discarded() {
     let a = response_adapter();
     for (name, value) in [

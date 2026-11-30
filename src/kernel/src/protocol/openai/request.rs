@@ -73,6 +73,7 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
                 "content",
                 "tool_calls",
                 "tool_call_id",
+                "name",
                 "reasoning_content",
                 "reasoning",
                 "reasoning_details",
@@ -82,6 +83,15 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
         if !["system", "user", "assistant", "tool"].contains(&role.as_str()) {
             return Err(unsupported(format!("role {role}")));
         }
+        let tool_name = match m.get("name") {
+            Some(_) if role == "tool" => Some(string(m, "name")?),
+            Some(_) => {
+                return Err(unsupported(
+                    "field name; use same-protocol passthrough or a custom adapter",
+                ));
+            }
+            None => None,
+        };
         let mut reasoning = Vec::new();
         super::super::reasoning::chat_content(m, &mut reasoning)?;
         let cv = m.at("content");
@@ -97,7 +107,7 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
         if role == "tool" {
             content = vec![Content::ToolResult {
                 id: string(m, "tool_call_id")?,
-                name: None,
+                name: tool_name,
                 result: m.at("content").to_owned(),
             }];
         }
