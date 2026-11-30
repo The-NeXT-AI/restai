@@ -23,6 +23,9 @@ pub struct Config {
     /// accept function tools only with reasoning disabled. Their legacy
     /// request options are normalized without affecting native Responses.
     pub chat_completions_tools_without_reasoning: Vec<String>,
+    /// These Chat Completions models require reasoning and use
+    /// max_completion_tokens. Explicitly disabled reasoning maps to low.
+    pub chat_completions_required_reasoning: Vec<String>,
     pub websocket: crate::websocket::WebSocketConfig,
     pub live_webrtc: Option<LiveWebRtcConfig>,
     pub speech_bridge: SpeechBridgeConfig,
@@ -114,6 +117,7 @@ impl Default for Config {
             federation: None,
             retired_model_prefixes: Vec::new(),
             chat_completions_tools_without_reasoning: Vec::new(),
+            chat_completions_required_reasoning: Vec::new(),
             websocket: Default::default(),
             live_webrtc: None,
             speech_bridge: Default::default(),

@@ -1846,10 +1846,11 @@ impl PreparedGateway {
             route.client.name(),
             "openai" | "openai-responses" | "anthropic" | "gemini" | "gemini-interactions"
         );
-        let normalize_chat = if chat_surface
+        let (without_reasoning, required_reasoning) = if chat_surface
             && (!c.retired_model_prefixes.is_empty()
                 || (route.client.name() == "openai"
-                    && !c.chat_completions_tools_without_reasoning.is_empty()))
+                    && (!c.chat_completions_tools_without_reasoning.is_empty()
+                        || !c.chat_completions_required_reasoning.is_empty())))
         {
             let request_model = crate::json::raw::model_or(lease.data_mut(), "")?;
             let path_model = route.path_metadata.as_ref().map(|meta| meta.model.as_str());
@@ -1862,14 +1863,23 @@ impl PreparedGateway {
                     retry_after: None,
                 });
             }
-            !request_model.is_empty()
-                && route.client.name() == "openai"
-                && c.chat_completions_tools_without_reasoning
+            if route.client.name() == "openai" && !request_model.is_empty() {
+                let required = c
+                    .chat_completions_required_reasoning
                     .iter()
-                    .any(|model| model == request_model.as_ref())
+                    .any(|model| model == request_model.as_ref());
+                let without = !required
+                    && c.chat_completions_tools_without_reasoning
+                        .iter()
+                        .any(|model| model == request_model.as_ref());
+                (without, required)
+            } else {
+                (false, false)
+            }
         } else {
-            false
+            (false, false)
         };
+        let normalize_chat = without_reasoning || required_reasoning;
         let request_filters = normalize_chat || life.filters.iter().any(|f| f.needs_request_json());
         let peer_original_model = if let Some(peer) = peer
             && request_filters
@@ -1921,9 +1931,15 @@ impl PreparedGateway {
                 let functions = body.get("tools").and_then(Value::as_array).is_some_and(|tools| {
                     tools.iter().any(|tool| tool["type"].as_str() == Some("function"))
                 });
-                if disabled || functions {
+                if without_reasoning && (disabled || functions) {
                     body.remove("reasoning");
                     body.insert("reasoning_effort".into(), json!("none"));
+                }
+                if required_reasoning
+                    && (disabled || body.get("reasoning_effort").and_then(Value::as_str) == Some("none"))
+                {
+                    body.remove("reasoning");
+                    body.insert("reasoning_effort".into(), json!("low"));
                 }
                 if body.get("reasoning_effort").and_then(Value::as_str) != Some("none")
                     && body.get("temperature").is_some_and(|value| value.as_f64() != Some(1.0))

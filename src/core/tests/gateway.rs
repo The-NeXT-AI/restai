@@ -120,6 +120,7 @@ async fn chat_model_retirement_and_tool_compatibility_are_scoped() {
     let mut c = config(&upstream.url, "openai", "openai");
     c.retired_model_prefixes = vec!["glm".into(), "chatglm".into()];
     c.chat_completions_tools_without_reasoning = vec!["gpt-6-luna".into()];
+    c.chat_completions_required_reasoning = vec!["gpt-6.2-sol".into()];
     let proxy = gateway(c, Registry::builtins()).await;
     let url = format!("{}/v1/chat/completions", proxy.url);
     let client = reqwest::Client::new();
@@ -131,14 +132,16 @@ async fn chat_model_retirement_and_tool_compatibility_are_scoped() {
             StatusCode::NOT_FOUND
         );
     }
-    for (model, tools, expected) in [
-        ("gpt-6-luna", true, "none"),
-        ("gpt-6-luna", false, "medium"),
-        ("other-model", true, "medium"),
+    for (model, tools, requested, expected) in [
+        ("gpt-6-luna", true, "medium", "none"),
+        ("gpt-6-luna", false, "medium", "medium"),
+        ("gpt-6.2-sol", true, "medium", "medium"),
+        ("gpt-6.2-sol", true, "none", "low"),
+        ("other-model", true, "medium", "medium"),
     ] {
         let mut body = chat(false);
         body["model"] = json!(model);
-        body["reasoning_effort"] = json!("medium");
+        body["reasoning_effort"] = json!(requested);
         body["temperature"] = json!(0.2);
         if tools {
             body["tools"] = json!([{"type":"function","function":{"name":"check"}}]);
@@ -155,10 +158,13 @@ async fn chat_model_retirement_and_tool_compatibility_are_scoped() {
             .await
             .unwrap();
         assert_eq!(result["observed"]["reasoning_effort"], expected);
-        if model == "gpt-6-luna" {
+        if model == "gpt-6-luna" || model == "gpt-6.2-sol" {
             assert_eq!(result["observed"]["max_completion_tokens"], 32);
             assert!(result["observed"].get("max_tokens").is_none());
-            assert_eq!(result["observed"].get("temperature").is_some(), tools);
+            assert_eq!(
+                result["observed"].get("temperature").is_some(),
+                expected == "none"
+            );
         } else {
             assert_eq!(result["observed"]["max_tokens"], 32);
             assert_eq!(result["observed"]["temperature"], 0.2);
