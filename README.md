@@ -128,9 +128,9 @@ registry.register_adapter(Arc::new(openai::Adapter)).expect("unique adapter");
 
 可选 `otel` feature 为 CLI/embed 提供实例级 OTLP/HTTP Traces、Metrics，以及 Duration、TTFT、TTFB、TPS 和条件式 TPOT 估算。默认关闭；保留原有 Prometheus、JSONL 和 Observer。开发示例见 `src/core/examples/otel.toml`。
 
-## 下载与自动发布
+## 下载与发布
 
-每次更新 `main`，完整 GitHub CI 通过后自动发布唯一版本。提供 **Linux / macOS / Windows 的 x64 和 ARM64** CLI、网关 Rust Embed、客户端 C ABI 动态/静态库，以及 baseline/SIMD WASM/JS 和 Cargo source SDK。每个版本附构建来源、版本/target 信息和 SHA256 校验和。Rust 网关 Embed 不冒充稳定 C ABI；一般 Cargo 集成优先使用 source SDK。构建和校验流程见 [发布工作流](.github/workflows/release.yml)。
+发布时在 `main` 手动运行工作流（`gh workflow run release.yml --ref main`），产物构建和校验通过后发布唯一版本。提供 **Linux / macOS / Windows 的 x64 和 ARM64** CLI、网关 Rust Embed、客户端 C ABI 动态/静态库，以及 baseline/SIMD WASM/JS 和 Cargo source SDK。每个版本附构建来源、版本/target 信息和 SHA256 校验和。Rust 网关 Embed 不冒充稳定 C ABI；一般 Cargo 集成优先使用 source SDK。构建和校验流程见 [发布工作流](.github/workflows/release.yml)。
 
 ## 快速开始：不需要真实 API 密钥
 
@@ -366,11 +366,9 @@ python3 .github/ci/smoke.py
 cargo run --locked --release --example codec_bench -- 1000000
 ```
 
-测试包含真实本地 HTTP 上游：增量转发、终止后及时回收、半事件透明转发、超限、截断、脱敏、取消/并发名额释放、插件生命周期，以及三协议转换矩阵。不会调用外部模型。CI 已定义 Linux/macOS/Windows 三平台检查；本机 macOS 的成功结果不等于 Windows IOCP 或 Linux epoll 已实测。
+测试包含真实本地 HTTP 上游：增量转发、终止后及时回收、半事件透明转发、超限、截断、脱敏、取消/并发名额释放、插件生命周期，以及三协议转换矩阵。不会调用外部模型。请在目标系统上验证平台专属行为，包括 Windows IOCP 和 Linux epoll。
 
 microbenchmark 仅测 SSE codec，不代表代理并发吞吐、尾延迟、TLS 或与 NGINX 的对比结论。
-
-完整检查矩阵见 [CI 工作流](.github/workflows/ci.yml)。
 
 ## JSON 极限优化路径
 
