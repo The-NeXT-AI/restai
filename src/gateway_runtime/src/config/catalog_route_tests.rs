@@ -203,6 +203,7 @@ fn malformed_routes_and_unsafe_billing_modes_are_rejected() {
         upstream_protocol: None,
         request_path: None,
         client_protocols: Vec::new(),
+        retry: None,
         routing: None,
     });
     routing(&mut s).upstreams[0].model = "byok/x".into();

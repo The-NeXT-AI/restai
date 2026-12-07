@@ -67,7 +67,7 @@ impl<'a> Exchange<'a> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct RequestChanges {
     query: Option<Option<String>>,
     headers: HeaderMap,

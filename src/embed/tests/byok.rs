@@ -527,6 +527,7 @@ async fn model_routing_prices_the_selected_upstream_not_the_client_alias() {
         path: c.routes[0].path.clone(),
         model: "fixture-model".into(),
         deployments: vec!["d".into()],
+        retry: None,
         strategy: "priority".into(),
     }];
     let req = call(&c, false, Some("provider-secret"));
@@ -670,6 +671,7 @@ async fn mixed_channel_path_bills_caller_key_only_on_the_byok_deployment() {
         path: c.routes[0].path.clone(),
         model: "fixture-model".into(),
         deployments: vec!["caller-keyed".into(), "static-pool".into()],
+        retry: None,
         strategy: "fixed".into(),
     }];
     // fixed strategies come from routing.policies; pin the caller channel first.
@@ -768,6 +770,7 @@ async fn wildcard_rule_routes_unlisted_models_to_the_byok_channel() {
             path: c.routes[0].path.clone(),
             model: "fixture-model".into(),
             deployments: vec!["static-pool".into()],
+            retry: None,
             strategy: "weighted".into(),
         },
         // Every unlisted model belongs to the caller-keyed channel.
@@ -775,6 +778,7 @@ async fn wildcard_rule_routes_unlisted_models_to_the_byok_channel() {
             path: c.routes[0].path.clone(),
             model: "*".into(),
             deployments: vec!["wildcard-caller".into()],
+            retry: None,
             strategy: "weighted".into(),
         },
     ];

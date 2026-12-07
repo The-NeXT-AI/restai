@@ -109,6 +109,7 @@ fn typesafe_byok_preserves_existing_configuration_guards() {
                 path: "/v1/systemone".into(),
                 model: "alias".into(),
                 deployments: vec!["absent".into()],
+                retry: None,
                 strategy: "priority".into(),
             }),
             _ => unreachable!(),

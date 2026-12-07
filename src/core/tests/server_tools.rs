@@ -1216,6 +1216,7 @@ fn routed_config(a: &str, b: &str, limited: bool) -> GatewayConfig {
             path: "/v1/chat/completions".into(),
             model: "client-model".into(),
             deployments: vec!["a".into(), "b".into()],
+            retry: None,
             strategy: "weighted".into(),
         }],
         quotas: vec![QuotaConfig {

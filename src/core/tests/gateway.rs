@@ -2928,6 +2928,7 @@ async fn gemini_url_routes_resolve_provider_prefixed_public_ids() {
                 path: "/v1beta/models/bigmodel/glm-5.3:generateContent".into(),
                 model: "bigmodel/glm-5.3".into(),
                 deployments: vec!["bigmodel-glm53".into()],
+                retry: None,
                 strategy: "weighted".into(),
             }],
             ..Default::default()
@@ -3031,4 +3032,240 @@ async fn protocol_native_credentials_authenticate_their_own_entries() {
 
 fn chat_body(stream: bool) -> Value {
     json!({"model":"client-model","messages":[{"role":"user","content":"hi"}],"max_tokens":32,"stream":stream})
+}
+
+fn inference_retry_gateway(upstream: &str, protocol: &str, path: &str) -> Config {
+    serde_json::from_value(json!({
+        "inference_retry": {
+            "defaults": {"enabled": true, "max_retries": 2},
+            "protocols": { (protocol): {"enabled": false} }
+        },
+        "routes": [{
+            "path": path,
+            "client_protocol": protocol,
+            "upstream_protocol": protocol,
+            "upstream_url": format!("{upstream}/upstream")
+        }],
+        "routing": {
+            "deployments": [{
+                "id": "primary",
+                "protocol": protocol,
+                "url": format!("{upstream}/upstream"),
+                "model": "provider-model",
+                "cooldown_ms": 15
+            }],
+            "models": [{
+                "path": path,
+                "model": "client-model",
+                "deployments": ["primary"],
+                "retry": {"enabled": true, "max_retries": 1}
+            },{
+                "path": path,
+                "model": "disabled-model",
+                "deployments": ["primary"]
+            }]
+        }
+    }))
+    .unwrap()
+}
+
+fn rate_limit_reply(code: &str, retry_after: &str) -> Response<Body> {
+    Response::builder()
+        .status(429)
+        .header("content-type", "application/json")
+        .header("retry-after", retry_after)
+        .body(full(json!({"error":{"code":code,"message":"limited"}})))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn inference_retry_replays_exact_body_after_reentering_the_circuit() {
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let attempts = bodies.clone();
+    let upstream = mock(move |request| {
+        let attempts = attempts.clone();
+        async move {
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            let mut attempts = attempts.lock().unwrap();
+            attempts.push(body.clone());
+            if attempts.len() == 1 {
+                return rate_limit_reply("rate_limit_exceeded", "1");
+            }
+            assert_eq!(attempts[0], body);
+            Response::new(full(json!({"ok":true})))
+        }
+    })
+    .await;
+    let server = gateway(
+        inference_retry_gateway(&upstream.url, "openai", "/v1/chat/completions"),
+        Registry::builtins(),
+    )
+    .await;
+    let begin = std::time::Instant::now();
+    let result = client()
+        .post(format!("{}/v1/chat/completions", server.url))
+        .json(&chat(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.status(), 200);
+    assert_eq!(bodies.lock().unwrap().len(), 2);
+    assert!(begin.elapsed() >= Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn inference_retry_honors_count_budget_and_permanent_errors() {
+    for (model, code, hint, expected) in [
+        ("client-model", "rate_limit_exceeded", "0", 2),
+        ("client-model", "rate_limit_exceeded", "30", 1),
+        ("client-model", "insufficient_quota", "0", 1),
+        ("disabled-model", "rate_limit_exceeded", "0", 1),
+    ] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let attempts = count.clone();
+        let upstream = mock(move |_| {
+            let attempts = attempts.clone();
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                rate_limit_reply(code, hint)
+            }
+        })
+        .await;
+        let server = gateway(
+            inference_retry_gateway(&upstream.url, "openai", "/v1/chat/completions"),
+            Registry::builtins(),
+        )
+        .await;
+        let mut payload = chat(false);
+        payload["model"] = json!(model);
+        let result = client()
+            .post(format!("{}/v1/chat/completions", server.url))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), 429);
+        if hint == "30" {
+            assert!(
+                result.headers()["retry-after"]
+                    .to_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+                    >= 29
+            );
+        }
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            expected,
+            "{model} {code} {hint}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn inference_retry_leaves_started_streams_to_the_stream_handler() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let attempts = count.clone();
+    let upstream = mock(move |_| {
+        let attempts = attempts.clone();
+        async move {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(stream(futures_util::stream::once(async {
+                    Ok(Frame::data(Bytes::from_static(
+                        b"data: {\"type\":\"response.failed\"}\n\n",
+                    )))
+                })))
+                .unwrap()
+        }
+    })
+    .await;
+    let server = gateway(
+        inference_retry_gateway(&upstream.url, "openai-responses", "/v1/responses"),
+        Registry::builtins(),
+    )
+    .await;
+    let result = client()
+        .post(format!("{}/v1/responses", server.url))
+        .json(&json!({"model":"client-model","input":"hello","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.status(), 200);
+    assert!(result.text().await.unwrap().contains("response.failed"));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn inference_retry_shares_one_half_open_probe() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let attempts = calls.clone();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let upstream = mock(move |_| {
+        let attempts = attempts.clone();
+        let barrier = barrier.clone();
+        async move {
+            if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+                barrier.wait().await;
+                return rate_limit_reply("rate_limit_exceeded", "1");
+            }
+            // Both retry timers expire while this probe owns the half-open slot.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Response::new(full(json!({"ok":true})))
+        }
+    })
+    .await;
+    let server = gateway(
+        inference_retry_gateway(&upstream.url, "openai", "/v1/chat/completions"),
+        Registry::builtins(),
+    )
+    .await;
+    let url = format!("{}/v1/chat/completions", server.url);
+    let http = client();
+    let (first, second) = tokio::join!(
+        http.post(&url).json(&chat(false)).send(),
+        http.post(&url).json(&chat(false)).send(),
+    );
+    let mut statuses = [
+        first.unwrap().status().as_u16(),
+        second.unwrap().status().as_u16(),
+    ];
+    statuses.sort();
+    assert_eq!(statuses, [200, 429]);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn inference_retry_is_cancelled_when_the_caller_disconnects() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let attempts = calls.clone();
+    let first_attempt = Arc::new(tokio::sync::Notify::new());
+    let notify = first_attempt.clone();
+    let upstream = mock(move |_| {
+        let attempts = attempts.clone();
+        let notify = notify.clone();
+        async move {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            notify.notify_one();
+            rate_limit_reply("rate_limit_exceeded", "1")
+        }
+    })
+    .await;
+    let server = gateway(
+        inference_retry_gateway(&upstream.url, "openai", "/v1/chat/completions"),
+        Registry::builtins(),
+    )
+    .await;
+    let url = format!("{}/v1/chat/completions", server.url);
+    let task = tokio::spawn(async move { client().post(url).json(&chat(false)).send().await });
+    timeout(Duration::from_secs(2), first_attempt.notified())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

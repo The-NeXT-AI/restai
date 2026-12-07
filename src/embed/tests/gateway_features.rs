@@ -61,6 +61,7 @@ fn route(c: &mut GatewayConfig, ds: Vec<DeploymentConfig>) {
             path: "/custom".into(),
             model: "alias".into(),
             deployments: ds.iter().map(|d| d.id.clone()).collect(),
+            retry: None,
             strategy: "priority".into(),
         }],
         deployments: ds,

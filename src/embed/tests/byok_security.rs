@@ -47,6 +47,7 @@ fn routed(c: &mut GatewayConfig, deployments: Vec<routing::DeploymentConfig>) {
         path: PATH.into(),
         model: "public".into(),
         deployments: deployments.iter().map(|d| d.id.clone()).collect(),
+        retry: None,
         strategy: "priority".into(),
     }];
     c.routing.deployments = deployments;
@@ -503,6 +504,7 @@ async fn explicit_origin_and_original_model_bindings_prevent_cross_provider_rewr
         path: PATH.into(),
         model: "other".into(),
         deployments: vec!["b".into()],
+        retry: None,
         strategy: "priority".into(),
     });
     let (g, _) = build(c.clone()).await;
@@ -547,6 +549,7 @@ async fn supplier_origin_prices_are_distinct_for_identical_protocol_and_model() 
         path: PATH.into(),
         model: "other".into(),
         deployments: vec!["b".into()],
+        retry: None,
         strategy: "priority".into(),
     });
     let prices=[(&a.url,"1"),(&b.url,"10")].into_iter().map(|(origin,rate)|serde_json::from_value(json!({"protocol":"openai","model":"actual","origin":origin,"pricing":{"currency":"USD","input_per_million":rate,"output_per_million":rate}})).unwrap()).collect();

@@ -118,6 +118,8 @@ pub struct ModelRoute {
     pub path: String,
     pub model: String,
     pub deployments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<crate::config::inference_retry::RetryOverride>,
     #[serde(default = "strategy")]
     pub strategy: String,
 }

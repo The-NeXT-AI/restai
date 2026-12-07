@@ -1,4 +1,5 @@
 pub mod federation;
+pub mod inference_retry;
 mod live_webrtc;
 mod speech_bridge;
 pub mod websocket;
@@ -80,6 +81,7 @@ pub struct Config {
     pub access: Option<std::sync::Arc<crate::access::AccessConfig>>,
     pub media_storage: Option<std::sync::Arc<crate::storage::S3Config>>,
     pub routing: crate::routing::RoutingConfig,
+    pub inference_retry: inference_retry::InferenceRetryConfig,
     pub token_counting: crate::token_counting::TokenCountingConfig,
     pub observability: crate::telemetry::ObservabilityConfig,
     pub logging: crate::logging::LoggingConfig,
@@ -159,6 +161,7 @@ impl Default for Config {
             access: None,
             media_storage: None,
             routing: Default::default(),
+            inference_retry: Default::default(),
             token_counting: Default::default(),
             observability: Default::default(),
             logging: Default::default(),
@@ -324,6 +327,9 @@ impl Config {
         Ok(())
     }
     pub fn validate(&self, registry: &Registry) -> Result<()> {
+        for protocol in self.inference_retry.protocols.keys() {
+            registry.adapter(protocol)?;
+        }
         if let Some(federation) = &self.federation {
             federation.validate(self)?;
             if federation.imports() {

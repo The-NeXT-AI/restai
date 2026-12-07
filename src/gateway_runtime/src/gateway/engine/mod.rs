@@ -7,6 +7,7 @@ mod channel;
 mod counting;
 mod federation;
 mod http_policy;
+mod inference_retry;
 mod live_webrtc;
 mod upstream_error;
 use admission::RequestTicket;
@@ -90,6 +91,7 @@ struct InferenceTarget<'a> {
     route: &'a PreparedRoute,
     credential: Option<&'a crate::config::Credential>,
     http: http_policy::RequestChanges,
+    header_timeout: Duration,
 }
 impl PreparedRoute {
     fn authorization_model<'a>(&'a self, requested: &'a str) -> &'a str {
@@ -2040,6 +2042,7 @@ impl PreparedGateway {
         let mut routing_scan = None;
         let has_routing = self.routing.has_path(index);
         let mut imported = false;
+        let mut retry_output_cap = None;
         let mut peer_alias = None;
         let selected = if has_routing || federated.is_some() {
             let input_bytes: &[u8] = lease.data_mut();
@@ -2120,6 +2123,7 @@ impl PreparedGateway {
                 } else {
                     None
                 };
+                retry_output_cap = output_cap;
                 // BYOK channels only take requests that actually carry a caller
                 // key; otherwise they stay out of the candidate set entirely.
                 let byok_blocked = AtomicBool::new(false);
@@ -2542,81 +2546,56 @@ impl PreparedGateway {
                 .await?;
         }
         life.ctx.state.advance(Phase::Connecting)?;
-        if let Some(d) = &mut life.deployment {
-            d.dispatched();
-        }
         if let Some(access) = &mut life.access {
             access.dispatched();
         }
-        let response = self
-            .send_inference(
-                InferenceTarget {
+        let protocol = &route.config.upstream_protocol;
+        let target_url = &route.urls[usize::from(stream)];
+        let federation_forward = imported
+            || matches!(
+                target_url.path(),
+                crate::config::federation::INFERENCE
+                    | crate::config::federation::RESPONSES_INFERENCE
+            );
+        let max_retries = if federation_forward {
+            0
+        } else {
+            c.inference_retry
+                .retry_limit(protocol, self.routing.retry_override(index, &model))
+        };
+        let response = match self
+            .dispatch_inference(
+                inference_retry::Dispatch {
                     route,
-                    credential: life.byok_active.then_some(life.byok.as_ref()).flatten(),
+                    exchange: exchange.as_ref(),
+                    client_headers: client_head.as_ref().map(|(_, headers)| headers),
+                    model: &model,
+                    stream,
+                    chain,
+                    request_owner,
+                    request_budget,
                     http,
+                    max_retries,
+                    routing: has_routing.then_some(inference_retry::SelectedRoute {
+                        entry: index,
+                        target: selected,
+                        output_cap: retry_output_cap,
+                    }),
                 },
-                chain,
-                stream,
-                life.observation.as_mut(),
-                life.access.as_ref().and_then(|a| a.correlation()),
+                life,
             )
-            .await?;
-        #[cfg(feature = "otel")]
-        let mut response = response;
-        drop(request_owner);
-        drop(request_budget);
-        if let Some(t) = &mut life.access {
-            t.upstream_headers(response.headers());
-        }
-        life.ctx.state.advance(Phase::Headers)?;
-        if let Some(o) = &mut life.observation {
-            o.report.status = if response.status().is_success() {
-                200
-            } else {
-                response.status().as_u16()
-            };
-            o.headers(
-                response
-                    .headers()
-                    .get("x-request-id")
-                    .or_else(|| response.headers().get("request-id")),
-            );
-        }
-        if !response.status().is_success()
-            && let Some(d) = &mut life.deployment
+            .await?
         {
-            d.rejected(
-                response.status(),
-                response.headers().get(header::RETRY_AFTER),
-            );
-        }
+            inference_retry::Outcome::Accepted(response) => response,
+            inference_retry::Outcome::Rejected(response) => return Ok(response),
+        };
         let http_response = exchange
             .as_ref()
             .map(|exchange| exchange.response(response.status(), response.headers()))
             .unwrap_or_default();
-        if !response.status().is_success() {
-            // Error bodies may be drained/recycled independently of Lifecycle.
-            // Restore the general observer before that asynchronous ownership
-            // split so their byte/end facts retain the original semantics.
-            #[cfg(feature = "otel")]
-            if let Some(o) = &mut life.observation
-                && o.promote_owned()
-            {
-                response = response.with_observation(o.otel.as_ref().and_then(|r| r.current()));
-            }
-            let reply = self
-                .upstream_error_reply(
-                    response,
-                    route,
-                    life.byok.as_ref(),
-                    route.client.as_ref(),
-                    http_response,
-                    client_head.as_ref().map(|(_, headers)| headers),
-                )
-                .await;
-            life.ctx.state.advance(Phase::Failed)?;
-            return Ok(reply);
-        }
+        #[cfg(feature = "otel")]
+        let mut response = response;
+        life.ctx.state.advance(Phase::Headers)?;
         if response
             .headers()
             .get(header::CONTENT_ENCODING)
@@ -2994,6 +2973,7 @@ impl PreparedGateway {
             route,
             credential,
             http,
+            header_timeout,
         } = target;
         #[cfg(feature = "otel")]
         let mut observation = observation;
@@ -3073,17 +3053,14 @@ impl PreparedGateway {
             headers.append(http::header::HeaderName::from_static("traceparent"), parent);
         }
         let request = append_correlation(client, request, correlation)?;
-        let response = timeout(
-            Duration::from_secs(self.config.upstream_header_timeout_secs),
-            client.execute(request),
-        )
-        .await
-        .map_err(|_| Error::Timeout("upstream headers"))?
-        .map_err(|error| {
-            let error = error.without_url();
-            tracing::debug!(error=?error, "upstream request transport failed");
-            Error::http(error)
-        })?;
+        let response = timeout(header_timeout, client.execute(request))
+            .await
+            .map_err(|_| Error::Timeout("upstream headers"))?
+            .map_err(|error| {
+                let error = error.without_url();
+                tracing::debug!(error=?error, "upstream request transport failed");
+                Error::http(error)
+            })?;
         #[cfg(feature = "otel")]
         if let Some(owned) = observation.as_mut().and_then(|o| o.owned.as_mut()) {
             owned.headers(response.status().as_u16());

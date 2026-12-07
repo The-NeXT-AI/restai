@@ -582,6 +582,7 @@ impl PreparedGateway {
                     route,
                     credential: life.byok_active.then_some(life.byok.as_ref()).flatten(),
                     http: http_policy::RequestChanges::default(),
+                    header_timeout: Duration::from_secs(self.config.upstream_header_timeout_secs),
                 },
                 chain,
                 false,

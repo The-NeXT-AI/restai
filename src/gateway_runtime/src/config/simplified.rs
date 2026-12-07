@@ -16,6 +16,20 @@ struct Provider {
     api_key_env: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RouteModel {
+    Name(String),
+    Config(RouteModelConfig),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteModelConfig {
+    model: String,
+    retry: Option<super::inference_retry::RetryOverride>,
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::Config(message.into())
 }
@@ -174,12 +188,16 @@ pub(super) fn expand(value: &mut Value) -> Result<()> {
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("route requires path"))?
             .to_owned();
-        let models: Vec<String> = serde_json::from_value(models)?;
+        let models: Vec<RouteModel> = serde_json::from_value(models)?;
         if models.is_empty() {
             return Err(invalid("routes.models must not be empty"));
         }
         let mut seen = HashSet::new();
-        for (index, reference) in models.into_iter().enumerate() {
+        for (index, entry) in models.into_iter().enumerate() {
+            let (reference, retry) = match entry {
+                RouteModel::Name(model) => (model, None),
+                RouteModel::Config(config) => (config.model, config.retry),
+            };
             if reference.len() > 256 || !seen.insert(reference.clone()) {
                 return Err(invalid("invalid/duplicate route model"));
             }
@@ -235,6 +253,7 @@ pub(super) fn expand(value: &mut Value) -> Result<()> {
                 path: path.clone(),
                 model: reference,
                 deployments: vec![deployment.id.clone()],
+                retry,
                 strategy: "weighted".into(),
             });
         }

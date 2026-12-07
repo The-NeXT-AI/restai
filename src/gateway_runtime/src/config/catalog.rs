@@ -60,6 +60,7 @@ pub struct CatalogModel {
     pub client_protocols: Vec<String>,
     /// Absent on older portals: preserve default single-channel routing.
     pub routing: Option<CatalogRouting>,
+    pub retry: Option<super::inference_retry::RetryOverride>,
 }
 
 /// A public model's scheduling policy, applied to every local portal_models entry.
@@ -481,6 +482,7 @@ impl Config {
                         path: route.path.clone(),
                         model: model.id.clone(),
                         deployments: vec![catalog_deployment_id(&model.id)],
+                        retry: model.retry,
                         strategy: "weighted".into(),
                     });
                 }
@@ -769,6 +771,7 @@ mod tests {
                 upstream_protocol: None,
                 request_path: None,
                 client_protocols: Vec::new(),
+                retry: None,
                 routing: None,
             }],
         }
@@ -855,6 +858,7 @@ mod tests {
                 upstream_protocol: None,
                 request_path: None,
                 client_protocols: Vec::new(),
+                retry: None,
                 routing: None,
             });
             let mut config = config_with_portal_entry();
@@ -1017,6 +1021,7 @@ mod tests {
             upstream_protocol: None,
             request_path: None,
             client_protocols: Vec::new(),
+            retry: None,
             routing: None,
         });
         let mut config = config_with_two_portal_entries();

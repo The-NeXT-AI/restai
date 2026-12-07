@@ -74,6 +74,7 @@ fn byok_configuration_is_opt_in_and_fail_closed() {
                     path: "/chat".into(),
                     model: "alias".into(),
                     deployments: vec!["d-true".into()],
+                    retry: None,
                     strategy: "priority".into(),
                 });
             }
@@ -125,6 +126,7 @@ fn byok_configuration_is_opt_in_and_fail_closed() {
                         path: "/chat".into(),
                         model: "alias".into(),
                         deployments: vec!["d-true".into(), second.id.clone()],
+                        retry: None,
                         strategy: "priority".into(),
                     });
                 }
@@ -179,12 +181,14 @@ fn model_routed_byok_channels_may_dial_distinct_origins_per_model() {
         path: "/chat".into(),
         model: "model-a".into(),
         deployments: vec!["d-true".into()],
+        retry: None,
         strategy: "weighted".into(),
     });
     c.routing.models.push(restai::routing::ModelRoute {
         path: "/chat".into(),
         model: "model-b".into(),
         deployments: vec!["d-other".into()],
+        retry: None,
         strategy: "weighted".into(),
     });
     assert!(
@@ -214,6 +218,7 @@ fn byok_deployments_mix_with_static_channels_of_other_origins() {
         path: "/chat".into(),
         model: "alias".into(),
         deployments: vec!["d-true".into(), "static-pool".into()],
+        retry: None,
         strategy: "weighted".into(),
     });
     c.validate(&Registry::builtins()).unwrap();

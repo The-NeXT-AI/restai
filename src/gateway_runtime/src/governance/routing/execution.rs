@@ -268,6 +268,7 @@ pub(super) struct Group {
     records: HashMap<usize, super::binding_store::Record>,
     migrate_circuit: bool,
     migrate_invalid: bool,
+    retry: Option<crate::config::inference_retry::RetryOverride>,
 }
 pub(crate) struct PreparedRouting {
     deployments: Vec<Deployment>,
@@ -381,29 +382,28 @@ impl Lease {
         retry_after: Option<&http::HeaderValue>,
     ) {
         if status.as_u16() == 429 && !self.byok {
-            let delay = retry_after
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| {
-                    s.parse::<u64>()
-                        .ok()
-                        .map(|v| v.saturating_mul(1000))
-                        .or_else(|| {
-                            httpdate::parse_http_date(s).ok().map(|at| {
-                                at.duration_since(std::time::SystemTime::now())
-                                    .unwrap_or_default()
-                                    .as_millis()
-                                    .min(u128::from(u64::MAX))
-                                    as u64
-                            })
-                        })
-                })
-                .unwrap_or(0)
-                .min(3_600_000);
+            let delay = crate::config::inference_retry::retry_after(retry_after)
+                .unwrap_or_default()
+                .as_millis()
+                .min(3_600_000) as u64;
             self.cooldown_ms = self.cooldown_ms.max(delay);
             self.outcome = Some(false);
             self.open();
         } else {
             self.outcome = Some(!status.is_server_error());
+        }
+    }
+    pub(crate) fn complete_rate_limit_rejection(&mut self) -> std::time::Duration {
+        // Only a classified pre-generation rejection can release this token reservation.
+        self.final_tokens = Some(0);
+        let remaining = std::time::Duration::from_nanos(
+            self.state.gate.load(Relaxed).saturating_sub(self.state.now()),
+        );
+        if self.byok {
+            remaining
+        } else {
+            // Dropping a failed probe can extend the circuit from the current time.
+            remaining.max(std::time::Duration::from_millis(self.cooldown_ms))
         }
     }
     fn open(&self) {
@@ -642,6 +642,7 @@ impl PreparedRouting {
                 Group {
                     model_label: rule.model.as_str().into(),
                     wildcard: rule.model == "*",
+                    retry: rule.retry,
                     deployments: members,
                     strategy,
                     sequence: AtomicU64::new(0),
@@ -733,6 +734,13 @@ impl PreparedRouting {
             .into_iter()
             .flat_map(|group| group.deployments.iter())
             .map(|id| self.deployments[*id].route)
+    }
+    pub(crate) fn retry_override(
+        &self,
+        index: usize,
+        model: &str,
+    ) -> Option<crate::config::inference_retry::RetryOverride> {
+        Self::group_for(self.groups.get(&index)?, model)?.retry
     }
     pub(crate) fn has_path(&self, index: usize) -> bool {
         self.paths.contains(&index)

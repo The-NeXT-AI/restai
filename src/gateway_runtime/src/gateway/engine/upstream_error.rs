@@ -16,6 +16,20 @@ impl PreparedGateway {
         changes: http_policy::ResponseChanges,
         client_headers: Option<&http::HeaderMap>,
     ) -> Response<WireBody> {
+        self.upstream_error_with_retry(response, route, credential, client, changes, client_headers)
+            .await
+            .0
+    }
+
+    pub(super) async fn upstream_error_with_retry(
+        &self,
+        response: transport::UpstreamResponse,
+        route: &PreparedRoute,
+        credential: Option<&crate::config::Credential>,
+        client: &dyn ProtocolAdapter,
+        changes: http_policy::ResponseChanges,
+        client_headers: Option<&http::HeaderMap>,
+    ) -> (Response<WireBody>, bool) {
         let relay = changes.error_body == plugin::HttpErrorBody::UpstreamJson
             && client.name() == route.upstream.name()
             && response
@@ -25,7 +39,7 @@ impl PreparedGateway {
                 .and_then(|value| value.split(';').next())
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
             && (response.status().is_client_error() || response.status().is_server_error());
-        let (error, body) = self
+        let (error, body, transient) = self
             .inspect_upstream_error(response, route, credential, relay, client_headers)
             .await;
         let mut reply = match body {
@@ -43,7 +57,7 @@ impl PreparedGateway {
         {
             reply.headers_mut().insert(header::RETRY_AFTER, value);
         }
-        changes.apply(reply)
+        (changes.apply(reply), transient)
     }
 
     pub(super) async fn upstream_error(
@@ -64,7 +78,7 @@ impl PreparedGateway {
         credential: Option<&crate::config::Credential>,
         relay: bool,
         client_headers: Option<&http::HeaderMap>,
-    ) -> (Error, Option<(Bytes, BodyLease)>) {
+    ) -> (Error, Option<(Bytes, BodyLease)>, bool) {
         let status = response.status();
         let status = if status.is_client_error() || status.is_server_error() {
             status
@@ -106,8 +120,10 @@ impl PreparedGateway {
             .await;
             complete = matches!(read, Ok(true));
         }
+        let mut transient = false;
         let mut message = format!("upstream returned HTTP {}", status.as_u16());
         if complete && let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+            transient = status == StatusCode::TOO_MANY_REQUESTS && temporary_rate_limit(&value);
             let mut secrets = Vec::new();
             if let Some(key) = credential {
                 secrets.push(key.key());
@@ -131,6 +147,7 @@ impl PreparedGateway {
                         retry_after,
                     },
                     Some((Bytes::from(bytes), budget)),
+                    transient,
                 );
             }
             if let Some(detail) = provider_message(&value) {
@@ -156,8 +173,19 @@ impl PreparedGateway {
                 retry_after,
             },
             None,
+            transient,
         )
     }
+}
+
+// Classify machine-readable provider errors before normalizing client errors.
+fn temporary_rate_limit(value: &Value) -> bool {
+    let code = value.pointer("/error/code").and_then(Value::as_str);
+    let kind = value.pointer("/error/type").and_then(Value::as_str);
+    matches!(
+        code.or(kind),
+        Some("rate_limit_exceeded" | "rate_limit_error" | "rateLimitExceeded")
+    )
 }
 
 fn authentication_secrets(headers: &http::HeaderMap) -> impl Iterator<Item = &str> {
