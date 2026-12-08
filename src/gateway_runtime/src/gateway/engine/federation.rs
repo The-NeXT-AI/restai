@@ -1,4 +1,6 @@
 //! Private peer ingress and shared, bounded catalog polling.
+#[path = "federation_tunnel.rs"]
+mod tunnel;
 use super::*;
 use crate::config::federation::{self as wire, PeerConfig, ShareMode, ShareModels};
 use arc_swap::ArcSwapOption;
@@ -8,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Mutex, Weak},
 };
+pub(super) use tunnel::CenterPeer;
 
 const OPERATION: &str = "openai-chat-completions";
 
@@ -19,6 +22,7 @@ struct ImportKey {
     alias_prefix: Option<String>,
     token: [u8; 32],
     ca: [u8; 32],
+    reverse: Option<([u8; 32], wire::ReversePeerConfig)>,
     poll: Duration,
     stale: Duration,
     timeout: Duration,
@@ -32,13 +36,33 @@ impl ImportKey {
     }
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct EdgeKey {
+    url: reqwest::Url,
+    node: String,
+    token: [u8; 32],
+    ca: [u8; 32],
+    data: usize,
+}
+
 #[derive(Default)]
-pub(super) struct Bank(Mutex<HashMap<ImportKey, Weak<Import>>>);
+struct Active {
+    peers: Vec<Weak<CenterPeer>>,
+    edge: Option<Weak<tunnel::Edge>>,
+}
+
+#[derive(Default)]
+pub(super) struct Bank {
+    imports: Mutex<HashMap<ImportKey, Weak<Import>>>,
+    edges: Mutex<HashMap<EdgeKey, Weak<tunnel::Edge>>>,
+    active: Mutex<Active>,
+}
 
 struct Import {
     key: ImportKey,
     token: HeaderValue,
     client: reqwest::Client,
+    reverse: Option<Arc<CenterPeer>>,
     snapshot: ArcSwapOption<Snapshot>,
     started: AtomicBool,
     stop: tokio_util::sync::CancellationToken,
@@ -50,6 +74,7 @@ impl Drop for Import {
 }
 
 struct Snapshot {
+    epoch: Option<u64>,
     models: Arc<BTreeMap<String, Option<Arc<ModelAlias>>>>,
     etag: Option<HeaderValue>,
     expires: Instant,
@@ -112,21 +137,41 @@ impl Bank {
         peer: &PeerConfig,
         token: &str,
         ca: &[u8],
+        reverse: Option<([u8; 32], wire::ReversePeerConfig)>,
     ) -> Result<Arc<Import>> {
         let config = c.federation.as_ref().expect("federation is configured");
+        // An accounting/routing origin only. A reverse peer never resolves it,
+        // and the ID lives in the path-safe subset but need not be a DNS name.
+        let url = if reverse.is_some() {
+            use std::fmt::Write;
+            let mut host = String::from("https://peer-");
+            for byte in &digest(peer.id.as_bytes())[..16] {
+                write!(host, "{byte:02x}").expect("write to String");
+            }
+            host.push_str(".federation.invalid");
+            reqwest::Url::parse(&host).expect("valid virtual peer authority")
+        } else {
+            peer.origin()?
+        };
         let key = ImportKey {
             id: peer.id.clone(),
-            url: peer.origin()?,
+            url,
             filter: peer.import_model_prefix.clone(),
             alias_prefix: peer.import_model_alias_prefix.clone(),
             token: digest(token.as_bytes()),
             ca: digest(ca),
+            reverse,
             poll: Duration::from_secs(config.catalog_poll_secs),
             stale: Duration::from_secs(config.catalog_max_stale_secs),
             timeout: Duration::from_secs(c.connect_timeout_secs.min(10)),
         };
-        let mut slots = self.0.lock().expect("federation import bank poisoned");
-        if let Some(import) = slots.get(&key).and_then(Weak::upgrade) {
+        let mut slots = self
+            .imports
+            .lock()
+            .expect("federation import bank poisoned");
+        if let Some(import) = slots.get(&key).and_then(Weak::upgrade)
+            && !import.reverse.as_ref().is_some_and(|p| p.retired())
+        {
             return Ok(import);
         }
         let mut client = reqwest::Client::builder()
@@ -142,6 +187,10 @@ impl Bank {
             key: key.clone(),
             token: bearer(token)?,
             client: client.build().map_err(Error::http)?,
+            reverse: key
+                .reverse
+                .as_ref()
+                .map(|(token, config)| Arc::new(CenterPeer::new(*token, config))),
             snapshot: ArcSwapOption::empty(),
             started: AtomicBool::new(false),
             stop: tokio_util::sync::CancellationToken::new(),
@@ -149,6 +198,62 @@ impl Bank {
         slots.retain(|_, state| state.strong_count() != 0);
         slots.insert(key, Arc::downgrade(&import));
         Ok(import)
+    }
+
+    fn edge(
+        &self,
+        node: &str,
+        cfg: &wire::ReverseEdgeConfig,
+        token: &str,
+        ca: &[u8],
+    ) -> Result<Arc<tunnel::Edge>> {
+        let key = EdgeKey {
+            url: cfg.url()?,
+            node: node.into(),
+            token: digest(token.as_bytes()),
+            ca: digest(ca),
+            data: cfg.data_connections,
+        };
+        let mut slots = self.edges.lock().expect("federation edge bank poisoned");
+        if let Some(edge) = slots.get(&key).and_then(Weak::upgrade)
+            && !edge.retired()
+        {
+            return Ok(edge);
+        }
+        let edge = Arc::new(tunnel::Edge::new(
+            key.url.clone(),
+            node,
+            token,
+            ca,
+            key.data,
+        )?);
+        slots.retain(|_, edge| edge.strong_count() != 0);
+        slots.insert(key, Arc::downgrade(&edge));
+        Ok(edge)
+    }
+
+    pub(super) fn commit(&self, prepared: Option<&Prepared>) {
+        let mut active = self.active.lock().expect("active federation bank poisoned");
+        let imports = prepared.map(|p| p.imports.as_slice()).unwrap_or_default();
+        let peers: Vec<_> = imports
+            .iter()
+            .filter_map(|(_, i)| i.reverse.as_ref().map(Arc::downgrade))
+            .collect();
+        let edge = prepared.and_then(|p| p.edge.as_ref()).map(Arc::downgrade);
+        for old in &active.peers {
+            if !peers.iter().any(|p| Weak::ptr_eq(old, p))
+                && let Some(old) = old.upgrade()
+            {
+                old.retire();
+            }
+        }
+        if let Some(old) = &active.edge
+            && !edge.as_ref().is_some_and(|new| Weak::ptr_eq(old, new))
+            && let Some(old) = old.upgrade()
+        {
+            old.retire();
+        }
+        *active = Active { peers, edge };
     }
 }
 
@@ -169,20 +274,37 @@ impl Import {
             loop {
                 let Some(peer) = weak.upgrade() else { break };
                 let delay = peer.key.poll;
-                if let Err(error) = peer.refresh().await {
+                let refreshed = if peer.reverse.is_some() {
+                    timeout(peer.key.timeout, peer.refresh()).await.unwrap_or(Err("timeout"))
+                } else {
+                    peer.refresh().await
+                };
+                if let Err(error) = refreshed {
                     tracing::debug!(peer = %peer.key.id, reason = error, "federation catalog refresh failed");
                 }
+                let reverse = peer.reverse.clone();
                 drop(peer);
                 tokio::select! {
                     _ = stop.cancelled() => break,
-                    _ = tokio::time::sleep(delay) => {}
+                    _ = tokio::time::sleep(delay) => {},
+                    _ = async {
+                        match reverse {
+                            Some(reverse) => reverse.changed.notified().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {},
                 }
             }
         });
     }
 
     async fn refresh(&self) -> std::result::Result<(), &'static str> {
-        let previous = self.snapshot.load_full();
+        let epoch = self
+            .reverse
+            .as_ref()
+            .map(|p| p.epoch().ok_or("offline"))
+            .transpose()?;
+        let previous = self.snapshot.load_full().filter(|s| s.epoch == epoch);
         let mut request = self
             .client
             .get(self.key.url.join(wire::CATALOG).expect("static peer path"))
@@ -190,7 +312,14 @@ impl Import {
         if let Some(etag) = previous.as_ref().and_then(|p| p.etag.as_ref()) {
             request = request.header(header::IF_NONE_MATCH, etag.clone());
         }
-        let mut response = request.send().await.map_err(|_| "transport")?;
+        let mut response = if let Some(peer) = &self.reverse {
+            let request = request.build().map_err(|_| "request")?;
+            peer.send(request, epoch, || {})
+                .await
+                .map_err(|_| "transport")?
+        } else {
+            request.send().await.map_err(|_| "transport")?
+        };
         let expires = Instant::now() + self.key.stale;
         let next = match response.status() {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
@@ -202,6 +331,7 @@ impl Import {
                     .filter(|p| p.etag.is_some())
                     .ok_or("unexpected not-modified")?;
                 Snapshot {
+                    epoch,
                     models: old.models.clone(),
                     etag: old.etag.clone(),
                     expires,
@@ -260,6 +390,7 @@ impl Import {
                     }
                 }
                 Snapshot {
+                    epoch,
                     models: Arc::new(models),
                     etag,
                     expires,
@@ -267,14 +398,16 @@ impl Import {
             }
             _ => return Err("catalog status"),
         };
-        self.snapshot.store(Some(Arc::new(next)));
+        if self.reverse.as_ref().is_none_or(|p| p.epoch() == epoch) {
+            self.snapshot.store(Some(Arc::new(next)));
+        }
         Ok(())
     }
 
     fn current(&self) -> Option<Arc<Snapshot>> {
-        self.snapshot
-            .load_full()
-            .filter(|snapshot| snapshot.expires > Instant::now())
+        self.snapshot.load_full().filter(|s| {
+            s.expires > Instant::now() && self.reverse.as_ref().is_none_or(|p| p.epoch() == s.epoch)
+        })
     }
 }
 
@@ -285,6 +418,7 @@ pub(super) struct Prepared {
     synthetic: bool,
     imports: Vec<(usize, Arc<Import>)>,
     exports: Vec<Export>,
+    edge: Option<Arc<tunnel::Edge>>,
 }
 
 struct Export {
@@ -437,14 +571,34 @@ impl Prepared {
             }
             Ok(signature)
         };
+        let edge = federation
+            .reverse
+            .as_ref()
+            .map(|config| {
+                let token = peer_token(secrets, &config.token_env)?;
+                register(&token)?;
+                resources
+                    .federation
+                    .edge(&federation.node_id, config, &token, http.ca_pem())
+            })
+            .transpose()?;
         for peer in &federation.peers {
             if peer.import {
                 let reference = peer.dial_token_env.as_deref().expect("dial ref checked");
                 let token = peer_token(secrets, reference)?;
                 register(&token)?;
-                let import = resources
-                    .federation
-                    .prepare(config, peer, &token, http.ca_pem())?;
+                let reverse = peer
+                    .reverse
+                    .as_ref()
+                    .map(|r| {
+                        let token = peer_token(secrets, &r.token_env)?;
+                        Ok::<_, Error>((register(&token)?, r.clone()))
+                    })
+                    .transpose()?;
+                let import =
+                    resources
+                        .federation
+                        .prepare(config, peer, &token, http.ca_pem(), reverse)?;
                 let mut route = routes[entry.expect("federation import entry")].clone();
                 let url = import
                     .key
@@ -469,7 +623,12 @@ impl Prepared {
                     .headers
                     .insert(header::AUTHORIZATION, import.token.clone());
                 route.urls = [url.clone(), url.clone()];
-                route.pools = [http.origin(&url), http.origin(&url)];
+                route.reverse_federation = import.reverse.clone();
+                route.pools = if import.reverse.is_some() {
+                    [None, None]
+                } else {
+                    [http.origin(&url), http.origin(&url)]
+                };
                 route.upstream_admission = resources.upstream(&url.origin().ascii_serialization());
                 imports.push((routes.len(), import));
                 routes.push(route);
@@ -607,13 +766,35 @@ impl Prepared {
             synthetic,
             imports,
             exports,
+            edge,
         }))
     }
 
-    pub(super) fn start(&self) {
+    pub(super) fn start(&self, gateway: &PreparedGateway) {
+        if let (Some(edge), Some(owner)) = (&self.edge, &gateway.reverse_edge_owner) {
+            edge.start(owner.clone(), gateway.resources.tasks.stop.clone());
+        }
         for (_, import) in &self.imports {
             import.start();
         }
+    }
+
+    pub(super) fn upgrade<B>(
+        &self,
+        gateway: &PreparedGateway,
+        req: Request<B>,
+    ) -> Result<Response<WireBody>> {
+        if req.method() != http::Method::GET || req.uri().query().is_some() {
+            return Err(tunnel::unauthorized());
+        }
+        let id = tunnel::single(req.headers(), tunnel::NODE).ok_or_else(tunnel::unauthorized)?;
+        let peer = self
+            .imports
+            .iter()
+            .find(|(_, i)| i.key.id == id)
+            .and_then(|(_, i)| i.reverse.as_ref())
+            .ok_or_else(tunnel::unauthorized)?;
+        peer.accept(gateway, req)
     }
 
     pub(super) fn imports_at(&self, index: usize) -> bool {
@@ -692,6 +873,9 @@ impl Prepared {
             .iter()
             .find(|(_, peer)| model.starts_with(peer.key.prefix()))
         {
+            if peer.reverse.as_ref().is_some_and(|p| p.epoch().is_none()) {
+                return Err(tunnel::offline());
+            }
             let snapshot = peer.current().ok_or_else(|| {
                 policy(
                     StatusCode::SERVICE_UNAVAILABLE,

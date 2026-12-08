@@ -639,6 +639,14 @@ pub(super) fn handshake<B>(
     config: &Config,
     realtime: bool,
 ) -> Result<Response<WireBody>> {
+    handshake_for(req, config, realtime.then_some("realtime"))
+}
+
+pub(super) fn handshake_for<B>(
+    req: &Request<B>,
+    config: &Config,
+    protocol: Option<&'static str>,
+) -> Result<Response<WireBody>> {
     if req.version() != http::Version::HTTP_11 {
         return Err(Error::Invalid("WebSocket requires HTTP/1.1 Upgrade".into()));
     }
@@ -666,7 +674,7 @@ pub(super) fn handshake<B>(
         return Err(crate::access::Rejection::Forbidden.error());
     }
     if let Some(protocols) = single(req.headers(), "sec-websocket-protocol")?
-        && (protocols != "realtime" || !realtime)
+        && Some(protocols) != protocol
     {
         return Err(Error::Invalid(
             "unsupported WebSocket subprotocol; credentials must use gateway authentication".into(),
@@ -683,10 +691,12 @@ pub(super) fn handshake<B>(
     }
     let mut response = create_response_with_body(req, || full(Bytes::new()))
         .map_err(|_| Error::Invalid("invalid WebSocket Upgrade handshake".into()))?;
-    if req.headers().contains_key("sec-websocket-protocol") {
+    if let Some(protocol) =
+        protocol.filter(|_| req.headers().contains_key("sec-websocket-protocol"))
+    {
         response.headers_mut().insert(
             "sec-websocket-protocol",
-            http::HeaderValue::from_static("realtime"),
+            http::HeaderValue::from_static(protocol),
         );
     }
     Ok(response)

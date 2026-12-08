@@ -207,6 +207,52 @@ retry = { enabled = true, max_retries = 2 }
 
 两种可选的凭据配置都以精确的 `完整上游 URL#上游模型` 为键，值为凭据引用（CLI 中为环境变量名）。`[upstream_api_key_env]` 替换匹配路由或部署的 `api_key_env`；`[upstream_key_env]` 不替换主密钥，仅为使用静态凭据的 HTTPS OpenAI 上游添加 `X-RestAI-Upstream-Key` 请求头，不适用于 BYOK。
 
+## 无公网边缘：反向 WSS 联邦
+
+如果中心无法主动连接边缘、但边缘能出站访问中心，可用内置反向 WSS，不需要 frp、中继进程或边缘入站端口。业务客户端仍访问中心的 `/v1/models` 和 `/v1/chat/completions`。现有直连 peer 继续使用 `url`，同一中心可同时配置两种 peer。
+
+**中心**（导入边缘模型；示例片段，仍需正常配置中心入口鉴权）：
+
+```toml
+[federation]
+node_id = "center"
+
+[[federation.peers]]
+id = "edge-b"
+import = true
+import_model_alias_prefix = "edge-b/"
+dial_token_env = "EDGE_B_FEDERATION_TOKEN"
+
+[federation.peers.reverse]
+token_env = "EDGE_B_TUNNEL_TOKEN"
+data_connections = 2           # 1–8，默认 2，与边缘一致
+streams_per_connection = 16    # 1–64，默认 16；不含控制通道
+```
+
+**边缘**（另行配置可达的本地或内网上游；把 `local-model` 换成已配置的模型 ID）：
+
+```toml
+[federation]
+node_id = "edge-b"
+
+[federation.reverse]
+center_url = "wss://center.example.com/_restai/federation/v1/tunnel"
+token_env = "EDGE_B_TUNNEL_TOKEN"
+data_connections = 2
+
+[[federation.peers]]
+id = "center"
+share = true
+share_models = ["local-model"]
+accept_token_env = "EDGE_B_FEDERATION_TOKEN"
+# 启用 access 或 Portal 时还应设置 service_key_env。
+```
+
+- 两端分别配置相同的隧道密钥和联邦密钥；两把密钥必须不同。为每个边缘独立生成密钥。隧道只允许目录和 Chat Completions（普通 JSON 与 SSE）；不开放管理、任意 URL、端口转发、Realtime 或 Responses。`edge-b/local-model` 是客户端在中心请求时使用的模型名。
+- 中心现有 HTTPS 入口须对 `/_restai/federation/v1/tunnel` 转发 HTTP/1.1 WebSocket Upgrade、`Authorization`、子协议和 `X-RestAI-*` 握手头；建议代理空闲超时至少 60 秒。外部使用 `wss://`；`ws://` 只允许边缘配置为 IP loopback 测试地址。私有 CA 在边缘用 `upstream_ca_file` 加入信任，仍校验证书名。
+- 每个边缘一条控制连接、若干条数据连接；每条连接承载有界的 HTTP/2 流。控制断开时目录立即失效，同一会话的数据连接关闭；单条数据连接断开不影响其他数据连接。边缘退避重连，中心重新拉取目录，不重放已发出的请求。连接离线或池满时，新调用返回 `503`；已开始的 SSE 在连接中断时终止。
+- 隧道池由中心**进程内**的 workers 共享。首版不跨中心进程共享会话：一个边缘的控制连接、数据连接及对它的推理请求需落到同一中心进程。常驻隧道连接也占用中心 `max_connections`，部署时与业务连接一起预留容量。
+
 ## 简化配置：多 Provider、多模型与模型列表
 
 Provider 只定义一次上游地址、协议和 Key，入口通过 `models` 引用：

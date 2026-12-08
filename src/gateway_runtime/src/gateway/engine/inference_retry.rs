@@ -117,6 +117,7 @@ impl PreparedGateway {
             if let Some(d) = &mut life.deployment {
                 d.dispatched();
             }
+            let correlation = life.access.as_ref().and_then(|a| a.correlation());
             let outcome = self
                 .send_inference(
                     InferenceTarget {
@@ -128,7 +129,8 @@ impl PreparedGateway {
                     body,
                     stream,
                     life.observation.as_mut(),
-                    life.access.as_ref().and_then(|a| a.correlation()),
+                    correlation,
+                    life.access.as_mut(),
                 )
                 .await;
             let response = match outcome {

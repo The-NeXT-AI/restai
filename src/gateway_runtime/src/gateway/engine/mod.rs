@@ -81,6 +81,7 @@ struct PreparedRoute {
     operation_price: Option<Arc<crate::billing::Pricing>>,
     urls: [reqwest::Url; 2],
     pools: [Option<Arc<transport::OriginPool>>; 2],
+    reverse_federation: Option<Arc<federation::CenterPeer>>,
     path_metadata: Option<crate::protocol::RequestMetadata>,
     admission: Arc<Scope>,
     reading_admission: Arc<Scope>,
@@ -157,6 +158,7 @@ pub struct PreparedGateway {
     logs: Arc<crate::logging::Logs>,
     model_catalog: Vec<catalog::CatalogModel>,
     federation: Option<federation::Prepared>,
+    reverse_edge_owner: Option<std::sync::Weak<Self>>,
     tokenizers: crate::token_counting::Prepared,
     models_label: Arc<str>,
     models_metrics: Option<Arc<crate::telemetry::Series>>,
@@ -376,12 +378,13 @@ impl PreparedGateway {
             self.resources.otel.commit(runtime);
         }
         self.resources.routing.commit(&self.routing);
+        self.resources.federation.commit(self.federation.as_ref());
         self.start_federation();
     }
     #[doc(hidden)]
     pub fn start_federation(&self) {
         if let Some(federation) = &self.federation {
-            federation.start();
+            federation.start(self);
         }
     }
     pub fn logs(&self) -> Arc<crate::logging::Logs> {
@@ -680,6 +683,7 @@ impl PreparedGateway {
                 };
                 Ok(PreparedRoute {
                     operation_price,
+                    reverse_federation: None,
                     byok: r.byok,
                     byok_exposed: r.byok
                         || config
@@ -936,7 +940,12 @@ impl PreparedGateway {
         let otel = resources
             .otel
             .prepare(&config.observability.otel, secrets, resources.telemetry.clone())?;
-        Ok(Arc::new(Self {
+        let has_reverse_edge = config
+            .federation
+            .as_ref()
+            .is_some_and(|f| f.reverse.is_some());
+        Ok(Arc::new_cyclic(|owner| Self {
+            reverse_edge_owner: has_reverse_edge.then(|| owner.clone()),
             #[cfg(feature = "otel")]
             otel,
             logs,
@@ -1013,7 +1022,25 @@ impl PreparedGateway {
         B: HttpBody<Data = Bytes> + Send + 'static,
         B::Error: Send,
     {
-        use crate::config::federation::{CATALOG, INFERENCE, RESPONSES_INFERENCE};
+        use crate::config::federation::{CATALOG, INFERENCE, RESPONSES_INFERENCE, TUNNEL};
+        if req.uri().path() == TUNNEL {
+            let mut response = self.federation.as_ref().map_or_else(
+                || {
+                    Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(full(Bytes::new()))
+                        .expect("static response")
+                },
+                |f| {
+                    f.upgrade(&self, req)
+                        .unwrap_or_else(|e| error_response(&e, None))
+                },
+            );
+            response
+                .headers_mut()
+                .insert("x-request-id", crate::logging::request_id_header(id));
+            return Ok(response);
+        }
         if req.uri().path() == CATALOG {
             let (parts, body) = req.into_parts();
             drop(body);
@@ -2546,7 +2573,7 @@ impl PreparedGateway {
                 .await?;
         }
         life.ctx.state.advance(Phase::Connecting)?;
-        if let Some(access) = &mut life.access {
+        if route.reverse_federation.is_none() && let Some(access) = &mut life.access {
             access.dispatched();
         }
         let protocol = &route.config.upstream_protocol;
@@ -2968,6 +2995,7 @@ impl PreparedGateway {
         stream: bool,
         observation: Option<&mut crate::telemetry::Observation>,
         correlation: Option<String>,
+        access: Option<&mut RequestTicket>,
     ) -> Result<transport::UpstreamResponse> {
         let InferenceTarget {
             route,
@@ -3053,14 +3081,25 @@ impl PreparedGateway {
             headers.append(http::header::HeaderName::from_static("traceparent"), parent);
         }
         let request = append_correlation(client, request, correlation)?;
-        let response = timeout(header_timeout, client.execute(request))
-            .await
-            .map_err(|_| Error::Timeout("upstream headers"))?
-            .map_err(|error| {
-                let error = error.without_url();
-                tracing::debug!(error=?error, "upstream request transport failed");
-                Error::http(error)
-            })?;
+        let response = if let Some(peer) = &route.reverse_federation {
+            let send = peer.send(request, None, || {
+                if let Some(access) = access {
+                    access.dispatched();
+                }
+            });
+            timeout(header_timeout, send)
+                .await
+                .map_err(|_| Error::Timeout("federation tunnel headers"))??
+        } else {
+            timeout(header_timeout, client.execute(request))
+                .await
+                .map_err(|_| Error::Timeout("upstream headers"))?
+                .map_err(|error| {
+                    let error = error.without_url();
+                    tracing::debug!(error=?error, "upstream request transport failed");
+                    Error::http(error)
+                })?
+        };
         #[cfg(feature = "otel")]
         if let Some(owned) = observation.as_mut().and_then(|o| o.owned.as_mut()) {
             owned.headers(response.status().as_u16());

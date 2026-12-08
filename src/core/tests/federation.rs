@@ -87,6 +87,7 @@ catalog_max_stale_secs = 3
             .env("TEST_CLIENT", "public-client-key")
             .env("TEST_UPSTREAM", "upstream-key")
             .env("TEST_A_TO_B", "peer-a-to-b")
+            .env("TEST_TUNNEL", "test-only-tunnel-token")
             .env("TEST_B_TO_A", "peer-b-to-a")
             .env("TEST_A_TO_C", "peer-a-to-c")
             .env("TEST_PEPPER", "federation-test-only-pepper-32-bytes")
@@ -158,6 +159,7 @@ struct Upstream {
     address: SocketAddr,
     fail_primary: Arc<AtomicBool>,
     release: Arc<Semaphore>,
+    requests: Arc<AtomicU64>,
     task: JoinHandle<()>,
 }
 impl Drop for Upstream {
@@ -171,6 +173,8 @@ async fn upstream() -> Upstream {
     let address = listener.local_addr().unwrap();
     let fail_primary = Arc::new(AtomicBool::new(false));
     let release = Arc::new(Semaphore::new(0));
+    let requests = Arc::new(AtomicU64::new(0));
+    let count = requests.clone();
     let (failure, gate) = (fail_primary.clone(), release.clone());
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
@@ -179,11 +183,12 @@ async fn upstream() -> Upstream {
                 Some(_) = connections.join_next(), if !connections.is_empty() => {},
                 accepted = listener.accept() => {
                     let (socket, _) = accepted.unwrap();
-                    let (failure, gate) = (failure.clone(), gate.clone());
+                    let (failure, gate, count) = (failure.clone(), gate.clone(), count.clone());
                     connections.spawn(async move {
                         let service = service_fn(move |request: Request<Incoming>| {
-                            let (failure, gate) = (failure.clone(), gate.clone());
+                            let (failure, gate, count) = (failure.clone(), gate.clone(), count.clone());
                             async move {
+                                count.fetch_add(1, Ordering::Relaxed);
                                 let auth = request.headers().get("authorization")
                                     .map(|h| h.to_str().unwrap().to_owned());
                                 let data = request.into_body().collect().await.unwrap().to_bytes();
@@ -227,6 +232,7 @@ async fn upstream() -> Upstream {
         address,
         fail_primary,
         release,
+        requests,
         task,
     }
 }
@@ -796,4 +802,282 @@ api_key_env = "TEST_A_TO_B"
         "{}",
         result.text().await.unwrap()
     );
+}
+
+const TUNNEL: &str = "/_restai/federation/v1/tunnel";
+
+// Model the deployment HTTPS ingress. TLS ends here; no WSS framing is
+// interpreted by this proxy, which forwards to the center's HTTP listener.
+async fn tls_ingress(center: SocketAddr) -> (SocketAddr, String, JoinHandle<()>) {
+    use tokio::net::TcpStream;
+    use tokio_rustls::rustls::{self, pki_types::PrivatePkcs8KeyDer};
+    let keys = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![keys.cert.der().clone()],
+        PrivatePkcs8KeyDer::from(keys.signing_key.serialize_der()).into(),
+    )
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let proxy = tokio::spawn(async move {
+        let mut sockets = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = sockets.join_next(), if !sockets.is_empty() => {},
+                accepted = listener.accept() => {
+                    let (socket, _) = accepted.unwrap();
+                    let acceptor = acceptor.clone();
+                    sockets.spawn(async move {
+                        if let Ok(mut socket) = acceptor.accept(socket).await
+                            && let Ok(mut center) = TcpStream::connect(center).await
+                        {
+                            let _ = tokio::io::copy_bidirectional(&mut socket, &mut center).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+    (address, keys.cert.pem(), proxy)
+}
+
+fn reverse_center(center: &Gateway, data: usize, streams: usize) -> String {
+    format!(
+        r#"{}
+[[federation.peers]]
+id = "b"
+import = true
+import_model_alias_prefix = "b/"
+dial_token_env = "TEST_A_TO_B"
+[federation.peers.reverse]
+token_env = "TEST_TUNNEL"
+data_connections = {data}
+streams_per_connection = {streams}
+"#,
+        center.config("a")
+    )
+}
+
+fn reverse_edge(edge: &Gateway, center: &Gateway, upstream: &Upstream, data: usize) -> String {
+    format!(
+        r#"{}
+[federation.reverse]
+center_url = "ws://{}{TUNNEL}"
+token_env = "TEST_TUNNEL"
+data_connections = {data}
+[[federation.peers]]
+id = "a"
+share = true
+share_models = ["local"]
+accept_token_env = "TEST_A_TO_B"
+{}"#,
+        edge.config("b"),
+        center.address,
+        fixed(upstream, "local")
+    )
+}
+
+async fn wait_ok(client: &reqwest::Client, center: &Gateway) -> reqwest::Response {
+    timeout(WAIT, async {
+        loop {
+            let response = call(client, center, "b/local").await;
+            if response.status() == StatusCode::OK {
+                return response;
+            }
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("reverse federation data pool did not become available")
+}
+
+#[tokio::test]
+async fn reverse_ws_multiplexes_sse_bounds_capacity_and_recovers_without_replay() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    let upstream = upstream().await;
+    let (mut center, mut edge) = (Gateway::new(), Gateway::new());
+    center.write(&reverse_center(&center, 1, 2));
+    edge.write(&reverse_edge(&edge, &center, &upstream, 1));
+    center.start(&client).await;
+    assert_eq!(
+        call(&client, &center, "b/local").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    edge.start(&client).await;
+    wait_models(&client, &center, &["b/local"]).await;
+    let json = wait_ok(&client, &center)
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(json["model"], "local");
+    assert_eq!(json["auth"], "Bearer upstream-key");
+    assert_eq!(
+        client.post(center.url(CHAT)).bearer_auth("public-client-key")
+            .json(&json!({"model":"b/local", "messages":[{"role":"user", "content":"x".repeat(512 * 1024)}]}))
+            .send().await.unwrap().status(),
+        StatusCode::OK,
+    );
+    assert_eq!(
+        call(&client, &center, "b/private").await.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let start = || inference(&client, &center, CHAT, "public-client-key", "b/local", true);
+    let (a, b) = tokio::join!(start(), start());
+    let (mut a, mut b) = (a.error_for_status().unwrap(), b.error_for_status().unwrap());
+    let (a_first, b_first) = tokio::join!(a.chunk(), b.chunk());
+    for first in [a_first, b_first] {
+        assert_eq!(first.unwrap().unwrap(), "data: {\"model\":\"local\"}\n\n");
+    }
+    assert_eq!(
+        call(&client, &center, "b/local").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // The catalog control channel still works when all data slots are busy.
+    assert_eq!(models(&client, &center).await, ["b/local"]);
+    drop(a);
+    wait_ok(&client, &center).await;
+    upstream.release.add_permits(1);
+    assert_eq!(b.chunk().await.unwrap().unwrap(), "data: [DONE]\n\n");
+    assert!(b.chunk().await.unwrap().is_none());
+
+    let mut pending = start().await.error_for_status().unwrap();
+    assert!(pending.chunk().await.unwrap().is_some());
+    let calls = upstream.requests.load(Ordering::Relaxed);
+    edge.stop();
+    // The test deliberately kills the edge abruptly; wait() completed, so
+    // the control file left by the old process is safe to remove.
+    fs::remove_file(edge.directory.join("restai.toml.control.json")).unwrap();
+    assert!(pending.chunk().await.is_err());
+    wait_models(&client, &center, &[]).await;
+    assert_eq!(
+        call(&client, &center, "b/local").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    edge.start(&client).await;
+    wait_models(&client, &center, &["b/local"]).await;
+    assert_eq!(
+        upstream.requests.load(Ordering::Relaxed),
+        calls,
+        "dropped inference was replayed"
+    );
+    wait_ok(&client, &center).await;
+}
+
+#[tokio::test]
+async fn reverse_ws_authenticates_node_and_uses_distinct_slots() {
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Error as WsError, client::IntoClientRequest},
+    };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    let upstream = upstream().await;
+    let (mut center, mut edge) = (Gateway::new(), Gateway::new());
+    center.write(&reverse_center(&center, 2, 1));
+    let (ingress, ca, proxy) = tls_ingress(center.address).await;
+    fs::write(edge.directory.join("center-ca.pem"), ca).unwrap();
+    let edge_config = reverse_edge(&edge, &center, &upstream, 2).replace(
+        &format!("ws://{}", center.address),
+        &format!("wss://{ingress}"),
+    );
+    edge.write(&format!(
+        "upstream_ca_file = \"center-ca.pem\"\n{edge_config}"
+    ));
+    center.start(&client).await;
+    let request = |node: &'static str, token: &'static str, slot: &'static str| {
+        let mut req = format!("ws://{}{TUNNEL}", center.address)
+            .into_client_request()
+            .unwrap();
+        let h = req.headers_mut();
+        h.insert("authorization", token.parse().unwrap());
+        h.insert(
+            "sec-websocket-protocol",
+            "restai-federation-h2-v1".parse().unwrap(),
+        );
+        h.insert("x-restai-node", node.parse().unwrap());
+        h.insert(
+            "x-restai-tunnel-session",
+            "00000000000000000000000000000000".parse().unwrap(),
+        );
+        h.insert("x-restai-tunnel-slot", slot.parse().unwrap());
+        req
+    };
+    for (node, token, slot, status) in [
+        (
+            "unknown",
+            "Bearer test-only-tunnel-token",
+            "control",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "b",
+            "Bearer peer-a-to-b",
+            "control",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "b",
+            "Bearer test-only-tunnel-token",
+            "0",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        assert!(
+            matches!(connect_async(request(node, token, slot)).await, Err(WsError::Http(r)) if r.status() == status)
+        );
+    }
+    edge.start(&client).await;
+    wait_models(&client, &center, &["b/local"]).await;
+    assert!(
+        matches!(connect_async(request("b", "Bearer test-only-tunnel-token", "control")).await,
+        Err(WsError::Http(r)) if r.status() == StatusCode::CONFLICT)
+    );
+    wait_ok(&client, &center).await;
+    let mut first = inference(&client, &center, CHAT, "public-client-key", "b/local", true)
+        .await
+        .error_for_status()
+        .unwrap();
+    // Each WSS admits one stream. Wait for the second channel if its initial dial raced control.
+    let mut second = timeout(WAIT, async {
+        loop {
+            let r = inference(&client, &center, CHAT, "public-client-key", "b/local", true).await;
+            if r.status() == StatusCode::OK {
+                break r;
+            }
+            assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(first.chunk().await.unwrap().is_some());
+    assert!(second.chunk().await.unwrap().is_some());
+    assert_eq!(
+        call(&client, &center, "b/local").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // Revoking the node closes already-established channels, not just future dials.
+    center.write(&reverse_center(&center, 2, 1).replace("TEST_TUNNEL", "TEST_B_TO_A"));
+    center.reload().await;
+    assert!(first.chunk().await.is_err());
+    assert!(second.chunk().await.is_err());
+    wait_models(&client, &center, &[]).await;
+    proxy.abort();
 }

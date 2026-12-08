@@ -12,6 +12,7 @@ pub(crate) const CATALOG: &str = "/_restai/federation/v1/catalog";
 pub(crate) const INFERENCE: &str = "/_restai/federation/v1/chat/completions";
 pub(crate) const RESPONSES: &str = "/v1/responses";
 pub(crate) const RESPONSES_INFERENCE: &str = "/_restai/federation/v1/responses";
+pub(crate) const TUNNEL: &str = "/_restai/federation/v1/tunnel";
 pub(crate) const MAX_MODELS: usize = 4096;
 pub(crate) const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 
@@ -30,6 +31,8 @@ pub struct FederationConfig {
     pub deployment_providers: HashMap<String, String>,
     /// Provider code for the legacy fixed chat route, if it has one.
     pub fixed_route_provider: Option<String>,
+    /// Outbound reverse federation on an edge.
+    pub reverse: Option<ReverseEdgeConfig>,
 }
 
 fn poll_secs() -> u64 {
@@ -44,6 +47,8 @@ fn stale_secs() -> u64 {
 pub struct PeerConfig {
     pub id: String,
     pub url: Option<String>,
+    /// Inbound reverse federation on the importing node, in place of `url`.
+    pub reverse: Option<ReversePeerConfig>,
     #[serde(default)]
     pub import: bool,
     pub import_model_prefix: Option<String>,
@@ -62,6 +67,57 @@ pub struct PeerConfig {
     pub accept_token_env: Option<String>,
     /// Dedicated local access or Portal principal used for this peer's calls.
     pub service_key_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Hash, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReversePeerConfig {
+    pub token_env: String,
+    #[serde(default = "data_connections")]
+    pub data_connections: usize,
+    #[serde(default = "streams_per_connection")]
+    pub streams_per_connection: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReverseEdgeConfig {
+    pub center_url: String,
+    pub token_env: String,
+    #[serde(default = "data_connections")]
+    pub data_connections: usize,
+}
+
+fn data_connections() -> usize {
+    2
+}
+fn streams_per_connection() -> usize {
+    16
+}
+
+impl ReverseEdgeConfig {
+    pub(crate) fn url(&self) -> Result<reqwest::Url> {
+        let url = reqwest::Url::parse(&self.center_url)
+            .map_err(|_| invalid("invalid reverse federation center_url"))?;
+        let loopback = url.host_str().is_some_and(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.to_canonical().is_loopback())
+        });
+        if !(url.scheme() == "wss" || url.scheme() == "ws" && loopback)
+            || url.host_str().is_none()
+            || url.path() != TUNNEL
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(invalid(
+                "reverse federation center_url must use WSS and the tunnel path (loopback WS is allowed)",
+            ));
+        }
+        Ok(url)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -116,15 +172,19 @@ impl FederationConfig {
     }
 
     pub(crate) fn secret_refs(&self) -> impl Iterator<Item = &String> {
-        self.peers.iter().flat_map(|p| {
-            [
-                p.dial_token_env.as_ref().filter(|_| p.import),
-                p.accept_token_env.as_ref().filter(|_| p.share),
-                p.service_key_env.as_ref().filter(|_| p.share),
-            ]
-            .into_iter()
-            .flatten()
-        })
+        self.peers
+            .iter()
+            .flat_map(|p| {
+                [
+                    p.dial_token_env.as_ref().filter(|_| p.import),
+                    p.accept_token_env.as_ref().filter(|_| p.share),
+                    p.service_key_env.as_ref().filter(|_| p.share),
+                ]
+                .into_iter()
+                .flatten()
+                .chain(p.reverse.iter().map(|r| &r.token_env))
+            })
+            .chain(self.reverse.iter().map(|r| &r.token_env))
     }
 
     pub(crate) fn validate(&self, config: &super::Config) -> Result<()> {
@@ -155,6 +215,18 @@ impl FederationConfig {
                 "federation requires OpenAI Chat Completions at /v1/chat/completions",
             ));
         }
+        if let Some(reverse) = &self.reverse {
+            reverse.url()?;
+            if !(1..=8).contains(&reverse.data_connections) || !self.peers.iter().any(|p| p.share) {
+                return Err(invalid(
+                    "reverse federation edge requires 1–8 data connections and a sharing peer",
+                ));
+            }
+            require_ref(
+                Some(&reverse.token_env),
+                "reverse federation edge requires token_env",
+            )?;
+        }
         let mut ids = HashSet::new();
         let mut prefixes: Vec<&str> = Vec::new();
         for peer in &self.peers {
@@ -182,8 +254,25 @@ impl FederationConfig {
                     "invalid or duplicate federation model/provider selector",
                 ));
             }
+            if let Some(reverse) = &peer.reverse {
+                if !peer.import
+                    || peer.url.is_some()
+                    || !(1..=8).contains(&reverse.data_connections)
+                    || !(1..=64).contains(&reverse.streams_per_connection)
+                {
+                    return Err(invalid(
+                        "reverse federation peer requires import, no URL, 1–8 data connections and 1–64 streams per connection",
+                    ));
+                }
+                require_ref(
+                    Some(&reverse.token_env),
+                    "reverse federation peer requires token_env",
+                )?;
+            }
             if peer.import {
-                peer.origin()?;
+                if peer.reverse.is_none() {
+                    peer.origin()?;
+                }
                 if peer
                     .import_model_prefix
                     .as_deref()

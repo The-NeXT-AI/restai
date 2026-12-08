@@ -588,6 +588,7 @@ impl PreparedGateway {
                 false,
                 life.observation.as_mut(),
                 attempt.access.as_ref().and_then(|a| a.correlation()),
+                None, // Server tools never dispatch over federation.
             )
             .await?;
         if let Some(a) = &mut attempt.access {
