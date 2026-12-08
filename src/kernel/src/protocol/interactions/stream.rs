@@ -40,6 +40,8 @@ pub(super) struct Decoder {
     last_event_id: Option<String>,
     terminal_status: Option<String>,
     billing: BillingRecord,
+    observe_usage: bool,
+    observed_usage: Option<bool>,
 }
 impl Decoder {
     pub(super) fn new(max: usize) -> Self {
@@ -54,6 +56,8 @@ impl Decoder {
             last_event_id: None,
             terminal_status: None,
             billing: BillingRecord::default(),
+            observe_usage: false,
+            observed_usage: None,
         }
     }
     fn retain(&mut self, n: usize) -> Result<()> {
@@ -105,6 +109,9 @@ impl Decoder {
             return Err(invalid("event after final status checkpoint"));
         }
         super::observe_billing_ref(&mut self.billing, view)?;
+        if self.observe_usage {
+            self.observed_usage = Some(kind == "interaction.completed");
+        }
         match kind {
             "interaction.created" => {
                 if self.identity.is_some() {
@@ -396,6 +403,13 @@ impl Decoder {
     }
 }
 impl StreamDecoder for Decoder {
+    fn enable_usage_observation(&mut self) -> bool {
+        self.observe_usage = true;
+        true
+    }
+    fn take_usage_observation(&mut self) -> Option<(&BillingRecord, Result<bool>)> {
+        Some((&self.billing, Ok(self.observed_usage.take()?)))
+    }
     // Expose existing usage observation without claiming bounded financial proof.
     fn enable_billing(&mut self) -> bool {
         true

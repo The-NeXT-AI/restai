@@ -2020,6 +2020,52 @@ async fn slow_upload_does_not_reserve_upstream_execution_and_readers_are_route_i
 }
 
 #[tokio::test]
+async fn default_execution_quotas_allow_a_hot_route_to_use_idle_capacity() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = gate.clone();
+    let a = mock(move |_| {
+        let gate = held.clone();
+        async move {
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(stream(async_stream::try_stream! {
+                    yield Frame::data(Bytes::from_static(b"data: live\n\n"));
+                    let _permit = gate.acquire().await.unwrap();
+                }))
+                .unwrap()
+        }
+    })
+    .await;
+    let b = mock(|_| async { Response::new(full(json!({}))) }).await;
+    let mut c = config(&a.url, "openai", "openai");
+    c.max_inflight = 2;
+    let mut other = c.routes[0].clone();
+    other.path = "/other".into();
+    other.upstream_url = format!("{}/upstream", b.url);
+    c.routes.push(other);
+    let server = gateway(c, Registry::builtins()).await;
+    let http = client();
+    let url = format!("{}/v1/chat/completions", server.url);
+    let mut active = Vec::new();
+    for _ in 0..2 {
+        let r = http.post(&url).json(&chat(true)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let mut body = r.bytes_stream();
+        assert!(body.next().await.unwrap().is_ok());
+        active.push(body);
+    }
+    let r = http
+        .post(format!("{}/other", server.url))
+        .json(&chat(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(active);
+    gate.add_permits(2);
+}
+
+#[tokio::test]
 async fn upstream_and_route_quotas_leave_other_upstreams_available() {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let held = gate.clone();
@@ -2039,6 +2085,8 @@ async fn upstream_and_route_quotas_leave_other_upstreams_available() {
     let b = mock(|_| async { Response::new(full(json!({}))) }).await;
     let mut c = config(&a.url, "openai", "openai");
     c.max_inflight = 2;
+    c.max_route_inflight = Some(1);
+    c.max_upstream_inflight = Some(1);
     let mut alias = c.routes[0].clone();
     alias.path = "/alias".into();
     c.routes.push(alias);
@@ -2349,6 +2397,15 @@ async fn offloaded_invalid_json_keeps_client_and_upstream_error_statuses_distinc
 
 #[tokio::test]
 async fn known_length_opaque_json_streams_before_tail_and_finalizes_completed() {
+    opaque_json_streams_before_tail_and_finalizes_completed(true).await;
+}
+
+#[tokio::test]
+async fn unknown_length_opaque_json_streams_before_tail_and_finalizes_completed() {
+    opaque_json_streams_before_tail_and_finalizes_completed(false).await;
+}
+
+async fn opaque_json_streams_before_tail_and_finalizes_completed(known_length: bool) {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let release = gate.clone();
     let finished = Arc::new(Mutex::new(Vec::new()));
@@ -2378,8 +2435,11 @@ async fn known_length_opaque_json_streams_before_tail_and_finalizes_completed() 
     let upstream = mock(move |_| {
         let gate = gate.clone();
         async move {
-            Response::builder()
-                .header("content-length", "11")
+            let mut response = Response::builder();
+            if known_length {
+                response = response.header("content-length", "11");
+            }
+            response
                 .body(stream(async_stream::try_stream! {
                     yield Frame::data(Bytes::from_static(b"{\"ok\":"));
                     let _permit=gate.acquire().await.unwrap();
@@ -2406,7 +2466,7 @@ async fn known_length_opaque_json_streams_before_tail_and_finalizes_completed() 
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(response.headers()["content-length"], "11");
+    assert_eq!(response.content_length(), known_length.then_some(11));
     let mut chunks = response.bytes_stream();
     assert_eq!(
         timeout(Duration::from_millis(500), chunks.next())
@@ -2509,6 +2569,40 @@ async fn opaque_json_truncation_is_transport_error_and_cancellation_frees_admiss
 }
 
 #[tokio::test]
+async fn unknown_length_opaque_json_enforces_limit_after_forwarding_prefix() {
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = release.clone();
+    let upstream = mock(move |_| {
+        let gate = gate.clone();
+        async move {
+            Response::new(stream(async_stream::try_stream! {
+                yield Frame::data(Bytes::from_static(b"{\"ok\":"));
+                let _permit = gate.acquire().await.unwrap();
+                yield Frame::data(Bytes::from_static(b"true}"));
+            }))
+        }
+    })
+    .await;
+    let mut c = config(&upstream.url, "openai", "openai");
+    c.max_response_bytes = 10;
+    let server = gateway(c, Registry::builtins()).await;
+    let response = client()
+        .post(format!("{}/v1/chat/completions", server.url))
+        .json(&chat(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.bytes_stream();
+    assert_eq!(
+        body.next().await.unwrap().unwrap(),
+        Bytes::from_static(b"{\"ok\":")
+    );
+    release.add_permits(1);
+    assert!(body.next().await.unwrap().is_err());
+}
+
+#[tokio::test]
 async fn unknown_length_response_budget_failure_releases_execution_and_bytes() {
     let upstream=mock(|request| async move {
         let input:Value=serde_json::from_slice(&request.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -2520,6 +2614,9 @@ async fn unknown_length_response_budget_failure_releases_execution_and_bytes() {
     let mut c = config(&upstream.url, "openai", "openai");
     c.max_inflight = 1;
     c.max_buffered_body_bytes = 32;
+    // Synchronous observation needs the complete JSON and must still reserve bytes.
+    c.observability.enabled = true;
+    c.observability.usage = true;
     c.routes[0].upstream_model = None;
     let server = gateway(c, Registry::builtins()).await;
     let http = client();

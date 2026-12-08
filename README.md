@@ -345,7 +345,7 @@ cargo build --locked --release
 ## 上游性能与资源隔离
 
 - CLI 日志使用独立线程和有界丢弃队列（1024 条、每条最多 16 KiB）。stdout 堵塞不会阻塞网络 worker；队列满时丢日志而非反压请求，输出恢复后报告累计丢弃/截断数。正常退出最多等待 100 ms 尝试刷新，不能保证崩溃或堵塞时日志完整。SDK 自行安装 tracing subscriber 时需自行选择非阻塞 writer。
-- `max_reading`（默认 256）独立限制请求体读取，读体阶段按路由均分额度；完整读入后再获取 `max_inflight` 执行名额。默认每路由/每上游 origin 的执行额度为全局额度除以对应数量后向上取整；单路由/单 origin 不降低原有上限。可用 `max_route_inflight` / `max_upstream_inflight` 显式覆盖。总额度始终生效，超额立即 503，没有无界等待队列。
+- `max_reading`（默认 256）独立限制请求体读取，读体阶段按路由均分额度；完整读入后再获取 `max_inflight` 执行名额。执行名额默认在路由和上游 origin 之间共享，不会因为空闲路由预占而拒绝热门路由。需要隔离时，用 `max_route_inflight` / `max_upstream_inflight` 显式设置单路由/单 origin 上限。总额度始终生效，超额立即 503，没有无界等待队列。
 - `max_buffered_body_bytes` 默认 128 MiB，跨 worker/重载代际共享；读入前逐块预留请求和非流式响应 payload 的字节数，普通响应持有预算直到输出消费/取消。它不是总 RSS 上限，不包括 JSON DOM、转换瞬时副本、BytesMut 额外容量、SSE 状态、缓存 slab 或 TLS/HTTP 缓冲；原生插件仍为可信代码。
 - 无 JSON hook 的内置跨协议 JSON 转换达到 `json_offload_threshold_bytes`（默认 64 KiB）后移出网络 reactor。全局最多 `clamp(workers, 1, 16)` 个转换任务执行，等待受执行名额限制；取消时后台任务仍持有自己的字节预算和 CPU 名额直到完成。原始 scanner、小包、原生插件 hook 与 SSE 转换仍在原有路径执行。
 - HTTPS 默认每 worker 一个连接池。上游允许多个物理连接且 HTTP/2 流名额成为瓶颈时，可显式设置 `upstream_pool_shards = 4`（范围 1..=16，默认 1）。这是增加物理连接/独立流名额，不是降低协议校验成本；低并发、小请求未必更快，也不能绕过服务商连接/账户配额。普通 HTTP 请求仍只选第一个池。
@@ -355,7 +355,7 @@ cargo build --locked --release
 - HTTP/1.1 / HTTP/2 错误体和转换 SSE 的协议终止后尾部有界 drain，默认最多 200 ms / 64 KiB，全局最多 `min(max_inflight, 32)` 个任务，无排队；超限或任务满直接关闭。不会延迟错误响应或 `[DONE]`，不会重试请求；紧随其后的请求仍可能因旧连接尚在 drain 而新建连接。HTTP/2 先只轮询至多 8 次已就绪尾帧（不等待），必要时使用相同异步 drain 名额，减少不必要的 CANCEL；后台另有 1024 帧上限，防止零字节尾帧空转。下游取消、流错误不启动尾部回收。
 - reload 保留各 worker 的所有上游连接池（连接超时、CA 文件内容、分片数、自适应上限/目标及建连上限均未变时）及缓冲池（尺寸/缓存数未变时）。路由/密钥/模型变化不再无条件清空连接池；上述 transport 设置变化则创建新池；CA 支持相同路径的内容轮换。连接、读体、执行和 body 字节预算跨代际共享；前述全局预算值与 listen/workers 一样，修改需要重启。路由/origin 配额可重载，但既有请求保持其原快照和计数，不被强行抢占。
 
-同协议、无 response/billing hook 且上游提供合法 Content-Length 的普通响应直接共享 Bytes 转发，不整包缓冲；最终 data frame 保留生命周期，读取失败/截断在响应头已发送后通过传输错误关闭。未知长度、转换或有响应/计费 hook 的普通响应仍完整读取。
+同协议、无需转换、响应 hook 或同步计量的普通响应直接共享 Bytes 转发，不整包缓冲。已知长度会保留 Content-Length；未知长度在转发前逐块检查 `max_response_bytes`，读取失败、截断或超限在响应头已发送后通过传输错误关闭。转换、响应/计费 hook 或需要整包计量的响应仍完整读取。
 
 请求仍先完整校验后再发送上游；普通 JSON 转换/response hook 仍需完整响应。没有为降低延迟而提前转发未经校验的计费请求，也没有承诺全路径零拷贝或总 RSS 硬隔离。
 

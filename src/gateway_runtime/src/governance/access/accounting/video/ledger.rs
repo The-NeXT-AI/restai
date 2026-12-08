@@ -194,12 +194,19 @@ impl Ledger {
                     if cost > job.reserved_quanta || g.unknown < job.reserved_quanta {
                         return Err(invalid());
                     }
-                    let g = self.grants.get_mut(&job.grant_id).expect("validated");
+                    let mut g = *g;
                     g.unknown -= job.reserved_quanta;
-                    g.spent += cost;
+                    g.spent = g.spent.checked_add(cost).ok_or_else(invalid)?;
                     if *return_to_root {
-                        g.returned += job.reserved_quanta - cost;
+                        g.returned = g
+                            .returned
+                            .checked_add(job.reserved_quanta - cost)
+                            .ok_or_else(invalid)?;
                     }
+                    if !g.valid_balance() {
+                        return Err(invalid());
+                    }
+                    self.replace_grant(job.grant_id, g);
                 }
                 let job = self.video_jobs.get_mut(reservation).expect("validated");
                 if let Some(id) = provider_id {

@@ -677,3 +677,38 @@ fn cached_json_prefix_escapes_model_and_id_without_changing_created() {
         }
     }
 }
+
+#[test]
+fn parsed_stream_usage_matches_raw_observation_without_enabling_strict_billing() {
+    for source in PROTOCOLS {
+        let upstream = BuiltinAdapter(source);
+        let mut decoder = upstream.stream_decoder(4096);
+        assert!(decoder.enable_usage_observation());
+        let mut raw = restai_kernel::billing::BillingRecord::default();
+        let mut found_usage = false;
+        for event in encode(source, deltas()) {
+            let complete = upstream.observe_stream_usage(&mut raw, &event).unwrap();
+            decoder.decode(event).unwrap();
+            if let Some((record, update)) = decoder.take_usage_observation() {
+                assert_eq!(update.unwrap(), complete);
+                assert_eq!(record.input_tokens, raw.input_tokens);
+                assert_eq!(record.output_tokens, raw.output_tokens);
+                assert_eq!(record.cached_input_tokens, raw.cached_input_tokens);
+                found_usage |= record.input_tokens.is_some() && record.output_tokens.is_some();
+            }
+        }
+        assert!(found_usage, "no usage observed for {source:?}");
+        assert!(decoder.billing().is_none());
+    }
+
+    let mut decoder = BuiltinAdapter(WireProtocol::Openai).stream_decoder(4096);
+    assert!(decoder.enable_usage_observation());
+    let malformed_optional = Event::data(
+        r#"{"id":"id","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":"not a number"}}}"#,
+    );
+    assert!(decoder.decode(malformed_optional).is_ok());
+    assert!(matches!(
+        decoder.take_usage_observation(),
+        Some((_, Err(_)))
+    ));
+}

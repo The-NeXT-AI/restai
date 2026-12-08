@@ -49,7 +49,9 @@ pub use model::{
     Completion, Content, Delta, GenerateRequest, Media, MediaKind, MediaSource, Message,
     StopReason, Tool, Usage,
 };
-pub use transcode::{finish_stream, transcode_event, transcode_event_bounded};
+pub use transcode::{
+    finish_stream, transcode_event, transcode_event_bounded, transcode_event_with_budget,
+};
 
 #[cfg(feature = "protocol-openai")]
 pub(crate) fn now() -> u64 {

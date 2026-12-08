@@ -667,9 +667,18 @@ fn usage_snapshots_from_independent_fixtures_are_idempotent_and_absence_is_unkno
         assert_eq!(b.output_tokens, Some(7));
         assert_eq!(b.total_tokens(), Some(18));
         let mut b = sdk::billing::BillingRecord::default();
+        let mut decoder = a.stream_decoder(MAX);
+        assert!(decoder.enable_usage_observation(), "{name}");
+        let mut observed = sdk::billing::BillingRecord::default();
         for e in events(&fixture(name), true) {
-            a.observe_stream_usage(&mut b, &e).unwrap();
+            let complete = a.observe_stream_usage(&mut b, &e).unwrap();
+            decoder.decode(e).unwrap();
+            if let Some((record, update)) = decoder.take_usage_observation() {
+                assert_eq!(update.unwrap(), complete, "{name}");
+                observed = record.clone();
+            }
         }
+        assert_eq!(observed, b, "{name}");
         assert_eq!(b.input_tokens, Some(11));
         assert_eq!(b.output_tokens, Some(7));
     }

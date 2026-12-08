@@ -13,6 +13,15 @@ pub trait StreamDecoder: Send {
     fn has_content(&self) -> bool {
         false
     }
+    /// Opt in to best-effort usage observation from the decoder's parsed view.
+    /// This must not make optional analytics errors fail protocol conversion.
+    fn enable_usage_observation(&mut self) -> bool {
+        false
+    }
+    /// Take a new cumulative snapshot, with the provider's terminal-use hint.
+    fn take_usage_observation(&mut self) -> Option<(&crate::billing::BillingRecord, Result<bool>)> {
+        None
+    }
     /// Opt-in trusted usage sharing. Default keeps custom adapters source-compatible.
     fn enable_billing(&mut self) -> bool {
         false
@@ -179,39 +188,11 @@ pub trait ProtocolAdapter: Send + Sync {
         record: &mut crate::billing::BillingRecord,
         event: &Event,
     ) -> Result<bool> {
-        if event.data.is_empty() || event.data == "[DONE]" {
-            return Ok(false);
-        }
-        static USAGE: std::sync::OnceLock<memchr::memmem::Finder<'static>> =
-            std::sync::OnceLock::new();
-        if USAGE
-            .get_or_init(|| memchr::memmem::Finder::new(b"usage"))
-            .find(&event.data)
-            .is_none()
-            && memchr::memchr(b'\\', &event.data).is_none()
-        {
+        if !stream_usage_candidate(&event.data) {
             return Ok(false);
         }
         crate::json::with_slice(&event.data, |value| {
-            record.observe_ref(self.name(), value)?;
-            Ok(match self.builtin_protocol() {
-                Some(WireProtocol::Openai) => {
-                    value.get("usage").is_some()
-                        && value.at("choices").as_array().is_some_and(|a| a.is_empty())
-                }
-                Some(WireProtocol::Anthropic) => {
-                    value.at("type") == "message_delta"
-                        && !value.at("delta").at("stop_reason").is_null()
-                }
-                Some(WireProtocol::Gemini) => {
-                    value.get("usageMetadata").is_some()
-                        && value
-                            .at("candidates")
-                            .as_array()
-                            .is_some_and(|a| a.iter().any(|c| c.get("finishReason").is_some()))
-                }
-                None => false,
-            })
+            observe_stream_usage_ref(record, self.name(), self.builtin_protocol(), value)
         })
     }
 
@@ -365,4 +346,71 @@ pub trait ProtocolAdapter: Send + Sync {
         include_usage: bool,
         max_state_bytes: usize,
     ) -> Box<dyn StreamEncoder>;
+}
+
+/// Cheap filter for raw usage observers and borrowed builtin decoders. Keep the
+/// escape check: JSON keys such as `us\u0061ge` are still valid snapshots.
+pub(super) fn stream_usage_candidate(data: &[u8]) -> bool {
+    static USAGE: std::sync::OnceLock<memchr::memmem::Finder<'static>> = std::sync::OnceLock::new();
+    !data.is_empty()
+        && data != b"[DONE]"
+        && (USAGE
+            .get_or_init(|| memchr::memmem::Finder::new(b"usage"))
+            .find(data)
+            .is_some()
+            || memchr::memchr(b'\\', data).is_some())
+}
+
+pub(super) fn observe_stream_usage_ref(
+    record: &mut crate::billing::BillingRecord,
+    name: &str,
+    protocol: Option<WireProtocol>,
+    value: crate::json::Ref<'_>,
+) -> Result<bool> {
+    record.observe_ref(name, value)?;
+    Ok(match protocol {
+        Some(WireProtocol::Openai) => {
+            value.get("usage").is_some()
+                && value.at("choices").as_array().is_some_and(|a| a.is_empty())
+        }
+        Some(WireProtocol::Anthropic) => {
+            value.at("type") == "message_delta" && !value.at("delta").at("stop_reason").is_null()
+        }
+        Some(WireProtocol::Gemini) => {
+            value.get("usageMetadata").is_some()
+                && value
+                    .at("candidates")
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|c| c.get("finishReason").is_some()))
+        }
+        None => false,
+    })
+}
+
+#[cfg(any(
+    feature = "protocol-openai",
+    feature = "protocol-anthropic",
+    feature = "protocol-gemini"
+))]
+#[derive(Default)]
+pub(super) struct ParsedStreamUsage {
+    record: crate::billing::BillingRecord,
+    update: Option<Result<bool>>,
+}
+#[cfg(any(
+    feature = "protocol-openai",
+    feature = "protocol-anthropic",
+    feature = "protocol-gemini"
+))]
+impl ParsedStreamUsage {
+    pub(super) fn observe(
+        &mut self,
+        observe: impl FnOnce(&mut crate::billing::BillingRecord) -> Result<bool>,
+    ) {
+        self.update = Some(observe(&mut self.record));
+    }
+
+    pub(super) fn take(&mut self) -> Option<(&crate::billing::BillingRecord, Result<bool>)> {
+        Some((&self.record, self.update.take()?))
+    }
 }

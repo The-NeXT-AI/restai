@@ -91,13 +91,7 @@ impl ProtocolAdapter for Adapter {
         b: &mut BillingRecord,
         event: &crate::sse::Event,
     ) -> Result<bool> {
-        crate::json::with_slice(&event.data, |v| {
-            response::usage(b, v.at("response"))?;
-            Ok(matches!(
-                v.at("type").as_str(),
-                Some("response.completed" | "response.incomplete")
-            ))
-        })
+        crate::json::with_slice(&event.data, |v| stream_usage_ref(b, v))
     }
     fn decode_response_metered_buffer(
         &self,
@@ -115,6 +109,14 @@ impl ProtocolAdapter for Adapter {
     fn stream_encoder(&self, model: &str, _usage: bool, max: usize) -> Box<dyn StreamEncoder> {
         Box::new(stream::Encoder::new(model, max))
     }
+}
+
+fn stream_usage_ref(b: &mut BillingRecord, v: Ref<'_>) -> Result<bool> {
+    response::usage(b, v.at("response"))?;
+    Ok(matches!(
+        v.at("type").as_str(),
+        Some("response.completed" | "response.incomplete")
+    ))
 }
 
 pub fn observe_billing_ref(b: &mut BillingRecord, v: Ref<'_>) -> Result<()> {

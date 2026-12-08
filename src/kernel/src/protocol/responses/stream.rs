@@ -1,3 +1,4 @@
+use super::super::adapter::ParsedStreamUsage;
 use super::super::{Completion, Content, Delta, StopReason, StreamDecoder, StreamEncoder, Usage};
 use crate::{Error, Result, billing::BillingRecord, json::Ref, sse::Event};
 use serde_json::{Value, json};
@@ -109,6 +110,7 @@ pub(super) struct Decoder {
     items: BTreeMap<usize, TrackedItem>,
     retained: usize,
     billing: Option<BillingRecord>,
+    observed_usage: Option<Box<ParsedStreamUsage>>,
     final_usage: bool,
     content: bool,
     last_sequence: Option<u64>,
@@ -123,6 +125,7 @@ impl Decoder {
             items: BTreeMap::new(),
             retained: 0,
             billing: None,
+            observed_usage: None,
             final_usage: false,
             content: false,
             last_sequence: None,
@@ -161,6 +164,13 @@ impl Decoder {
     }
 }
 impl StreamDecoder for Decoder {
+    fn enable_usage_observation(&mut self) -> bool {
+        self.observed_usage = Some(Box::default());
+        true
+    }
+    fn take_usage_observation(&mut self) -> Option<(&BillingRecord, Result<bool>)> {
+        self.observed_usage.as_mut()?.take()
+    }
     fn enable_billing(&mut self) -> bool {
         self.billing = Some(Default::default());
         true
@@ -189,6 +199,9 @@ impl StreamDecoder for Decoder {
             return Err(Error::Limit("Responses event bytes"));
         }
         crate::json::with_slice(&event.data, |v| {
+            if let Some(usage) = &mut self.observed_usage {
+                usage.observe(|record| super::stream_usage_ref(record, v));
+            }
             let n = v
                 .at("sequence_number")
                 .as_u64()

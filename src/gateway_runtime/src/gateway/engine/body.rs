@@ -69,8 +69,8 @@ enum OutputLifetime {
         _budget: Box<super::limits::BodyLease>,
     },
     Buffered(Box<BufferedLifetime>),
-    Operation {
-        shared: std::sync::Arc<OperationLifetime>,
+    UnknownLength {
+        shared: std::sync::Arc<UnknownLengthLifetime>,
         consumed: bool,
     },
 }
@@ -83,13 +83,13 @@ impl OutputLifetime {
                     let _ = inner.life.ctx.state.advance(Phase::Completed);
                 }
             }
-            Self::Operation { consumed, .. } => *consumed = true,
+            Self::UnknownLength { consumed, .. } => *consumed = true,
         }
     }
 }
 impl Drop for OutputLifetime {
     fn drop(&mut self) {
-        if let Self::Operation {
+        if let Self::UnknownLength {
             shared,
             consumed: false,
         } = self
@@ -100,16 +100,16 @@ impl Drop for OutputLifetime {
         }
     }
 }
-struct OperationLifetime {
+struct UnknownLengthLifetime {
     life: std::sync::Mutex<Lifecycle>,
     produced: std::sync::atomic::AtomicBool,
     discarded: std::sync::atomic::AtomicBool,
 }
-impl OperationLifetime {
+impl UnknownLengthLifetime {
     fn fail(&self) -> Result<()> {
         self.life
             .lock()
-            .expect("operation lifetime poisoned")
+            .expect("unknown-length lifetime poisoned")
             .ctx
             .state
             .advance(Phase::Failed)
@@ -118,17 +118,21 @@ impl OperationLifetime {
         if let Some(o) = &mut self
             .life
             .lock()
-            .expect("operation lifetime poisoned")
+            .expect("unknown-length lifetime poisoned")
             .observation
         {
             o.chunk(n, false);
         }
     }
 }
-impl Drop for OperationLifetime {
+impl Drop for UnknownLengthLifetime {
     fn drop(&mut self) {
-        let life = self.life.get_mut().expect("operation lifetime poisoned");
-        if *self.produced.get_mut()
+        let life = self
+            .life
+            .get_mut()
+            .expect("unknown-length lifetime poisoned");
+        life.upstream_complete = *self.produced.get_mut();
+        if life.upstream_complete
             && !*self.discarded.get_mut()
             && life.ctx.state.phase() == Phase::Streaming
         {
@@ -598,10 +602,10 @@ mod event_batch_tests {
     }
 }
 
-/// Unknown-length binary/SSE: no prefetch, bounded pull-based forwarding.
+/// Opaque unknown-length response: no prefetch, bounded pull-based forwarding.
 /// The stream and all outstanding output frames share one completion guard.
 /// EOF alone is not completion while the caller still holds unconsumed bytes.
-pub(super) fn raw_operation(
+pub(super) fn raw_unknown_length(
     response: super::transport::UpstreamResponse,
     life: Lifecycle,
     max: usize,
@@ -613,7 +617,8 @@ pub(super) fn raw_operation(
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-    let shared = Arc::new(OperationLifetime {
+    let observe = life.observation.is_some();
+    let shared = Arc::new(UnknownLengthLifetime {
         life: std::sync::Mutex::new(life),
         produced: AtomicBool::new(false),
         discarded: AtomicBool::new(false),
@@ -635,12 +640,12 @@ pub(super) fn raw_operation(
                     total = total.saturating_add(bytes.len());
                     if total > max {
                         shared.fail()?;
-                        Err::<(), crate::Error>(crate::Error::UpstreamLimit("operation response bytes"))?;
+                        Err::<(), crate::Error>(crate::Error::UpstreamLimit("upstream response bytes"))?;
                     }
                     if bytes.is_empty() { continue; }
-                    shared.chunk(bytes.len());
+                    if observe { shared.chunk(bytes.len()); }
                     let mut output = Output::from(bytes);
-                    output.lifetime = Some(OutputLifetime::Operation { shared: shared.clone(), consumed: false });
+                    output.lifetime = Some(OutputLifetime::UnknownLength { shared: shared.clone(), consumed: false });
                     yield Frame::data(output);
                 }
                 Ok(None) => {
@@ -649,8 +654,8 @@ pub(super) fn raw_operation(
                 }
                 error => {
                     shared.fail()?;
-                    let error = if error.is_err() { crate::Error::Timeout("operation response body") }
-                        else { crate::Error::Protocol("incomplete operation body".into()) };
+                    let error = if error.is_err() { crate::Error::Timeout("upstream response body") }
+                        else { crate::Error::Protocol("incomplete upstream response body".into()) };
                     Err::<(), _>(error)?;
                 }
             }

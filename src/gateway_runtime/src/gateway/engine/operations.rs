@@ -664,7 +664,7 @@ impl PreparedGateway {
                     }),
                 )
             } else {
-                body::raw_operation(
+                body::raw_unknown_length(
                     response,
                     life,
                     c.max_response_bytes,

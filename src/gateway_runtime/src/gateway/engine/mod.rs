@@ -768,30 +768,16 @@ impl PreparedGateway {
             .iter()
             .filter(|r| r.client_protocol != "openai-live")
             .count();
-        let limit_route_count = if existing_routes == 0 { base_count } else { existing_routes };
-        let origin_count = all_routes
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(i, r)| {
-                (*i >= base_count || !routing.has_path(*i))
-                    && (existing_routes == 0 || r.client_protocol != "openai-live")
-            })
-            .map(|(_, r)| {
-                reqwest::Url::parse(&r.upstream_url)
-                    .expect("validated URL")
-                    .origin()
-                    .ascii_serialization()
-            })
-            .collect::<std::collections::HashSet<_>>()
-            .len();
+        let limit_route_count = if existing_routes == 0 {
+            base_count
+        } else {
+            existing_routes
+        };
         let reading_limit = config.max_reading.div_ceil(limit_route_count.max(1));
-        let route_limit = config
-            .max_route_inflight
-            .unwrap_or_else(|| config.max_inflight.div_ceil(limit_route_count.max(1)));
-        let upstream_limit = config
-            .max_upstream_inflight
-            .unwrap_or_else(|| config.max_inflight.div_ceil(origin_count.max(1)));
+        // Execution capacity is shared unless the operator opts into isolation.
+        // The global semaphore still bounds the sum of all route/origin traffic.
+        let route_limit = config.max_route_inflight.unwrap_or(config.max_inflight);
+        let upstream_limit = config.max_upstream_inflight.unwrap_or(config.max_inflight);
         let access_lane = previous
             .map(|p| p.access_lane)
             .unwrap_or_else(|| resources.next_access_lane.fetch_add(1, Ordering::Relaxed));
@@ -2762,22 +2748,21 @@ impl PreparedGateway {
                     .filters
                     .iter()
                     .any(|f| f.needs_response_json() || f.needs_billing())
-                && let Some(length) = response.content_length()
             {
                 life.ctx.state.advance(Phase::Streaming)?;
-                return Ok(http_response.apply(
-                    Response::builder()
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .header(header::CONTENT_LENGTH, length)
-                        .header("x-request-id", crate::logging::request_id_header(id))
-                        .body(body::raw_json(
-                            response,
-                            slot.take().expect("request lifecycle"),
-                            length,
-                            Duration::from_secs(c.body_timeout_secs),
-                        ))
-                        .expect("static headers"),
-                ));
+                let length = response.content_length();
+                let life = slot.take().expect("request lifecycle");
+                let timeout = Duration::from_secs(c.body_timeout_secs);
+                let mut builder = Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-request-id", crate::logging::request_id_header(id));
+                let body = if let Some(length) = length {
+                    builder = builder.header(header::CONTENT_LENGTH, length);
+                    body::raw_json(response, life, length, timeout)
+                } else {
+                    body::raw_unknown_length(response, life, c.max_response_bytes, timeout, None)
+                };
+                return Ok(http_response.apply(builder.body(body).expect("static headers")));
             }
             let mut upstream = response.bytes_stream();
             let mut lease = self.pool.checkout();
@@ -3210,7 +3195,8 @@ impl PreparedGateway {
             let billing=life.filters.iter().any(|f|f.needs_billing());
             let funded=life.strict_metering()||life.byok_active;
             let observe_only=life.observation.as_ref().is_some_and(|o|o.usage_enabled)&&!funded;
-            let usage_adapter=if observe_only{Some(self.registry.adapter(&upstream_protocol)?)}else{None};
+            let reuse_usage=observe_only && codecs.as_mut().is_some_and(|(d,_)|d.enable_usage_observation());
+            let usage_adapter=if observe_only && !reuse_usage{Some(self.registry.adapter(&upstream_protocol)?)}else{None};
             let mut observed_record=crate::billing::BillingRecord::default();
             let transform=codecs.is_some()||filter_sse;
             if life.observation.is_some() && let Some((decoder,_))=&mut codecs {decoder.enable_content_observation();}
@@ -3242,7 +3228,7 @@ impl PreparedGateway {
             #[cfg(feature="otel")]
             let mut transparent_ttft=deferred_usage.as_ref().is_some_and(|o|
                 otel_call.is_some() && o.delegate_transparent_delivery(&upstream_protocol, c.max_event_bytes));
-            let mut input_events=Vec::new();let mut pending=Vec::new();
+            let mut input_events=Vec::new();let mut pending=Vec::<sse::Event>::new();
             let mut sse=sse::Decoder::new(c.max_event_bytes);
             let mut idle_remaining=Duration::from_secs(c.stream_idle_timeout_secs);
             let total=Instant::now()+Duration::from_secs(c.max_stream_secs);
@@ -3353,6 +3339,10 @@ impl PreparedGateway {
                         // chunk must still invalidate the source, not settle it.
                         life.upstream_complete=false;
                         sse.push_bytes_into(fragment,&mut input_events)?;
+                        let mut pending_bytes = 0usize;
+                        if !pending.is_empty() && codecs.as_ref().is_some_and(|(d,e)| d.asynchronous() || e.asynchronous()) {
+                            for e in &pending { pending_bytes = pending_bytes.saturating_add(e.encoded_len()?); }
+                        }
                         for event in input_events.drain(..){
                             life.upstream_complete=false;
                             if let Some(adapter)=&usage_adapter && let Ok(complete)=adapter.observe_stream_usage(&mut observed_record,&event) {life.observe_usage(&observed_record,complete)?;}
@@ -3363,7 +3353,10 @@ impl PreparedGateway {
                             let billing_event=billing.then(||event.clone());
                             if let Some((decoder,encoder))=&mut codecs{
                                 let was_complete=decoder.is_complete();
-                                let result=crate::protocol::transcode_event_bounded(decoder.as_mut(),encoder.as_mut(),event,&mut pending,c.max_event_bytes.saturating_mul(4)).await;
+                                let result=crate::protocol::transcode_event_with_budget(decoder.as_mut(),encoder.as_mut(),event,&mut pending,&mut pending_bytes,c.max_event_bytes.saturating_mul(4)).await;
+                                if reuse_usage && let Some((record, Ok(complete))) = decoder.take_usage_observation() {
+                                    life.observe_usage(record,complete)?;
+                                }
                                 if result.is_err()&&!was_complete&&decoder.is_complete(){
                                     if funded && let Some(record)=decoder.billing(){life.observe_usage(record,decoder.billing_complete())?;}
                                     life.upstream_complete=true;

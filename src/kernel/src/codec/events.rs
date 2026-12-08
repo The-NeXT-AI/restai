@@ -7,10 +7,11 @@ pub fn append_events(
     max: usize,
 ) -> Result<()> {
     for event in events {
-        *size = size.saturating_add(event.encoded_len()?);
-        if *size > max || out.len() >= 1024 {
+        let next = size.saturating_add(event.encoded_len()?);
+        if next > max || out.len() >= 1024 {
             return Err(Error::Limit("encoded event batch"));
         }
+        *size = next;
         out.push(event);
     }
     Ok(())

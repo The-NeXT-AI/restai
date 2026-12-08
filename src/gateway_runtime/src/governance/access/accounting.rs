@@ -537,6 +537,7 @@ enum Event {
         records: Vec<CompletionRecord>,
     },
 }
+#[derive(Clone, Copy)]
 struct RootGrant {
     account: u64,
     boot: [u8; 16],
@@ -551,12 +552,56 @@ struct RootGrant {
     unknown: u64,
     unknown_tokens: u64,
 }
+impl RootGrant {
+    fn valid_balance(&self) -> bool {
+        u128::from(self.returned) + u128::from(self.spent) + u128::from(self.unknown)
+            <= u128::from(self.money)
+            && u128::from(self.returned_tokens)
+                + u128::from(self.spent_tokens)
+                + u128::from(self.unknown_tokens)
+                <= u128::from(self.tokens)
+    }
+}
+// A grant's contribution to its account and original UTC periods. `u128`
+// keeps sums exact even for historical token balances from different grants.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct BalanceTotals {
+    frozen: u128,
+    spent: u128,
+    tokens: u128,
+}
+impl BalanceTotals {
+    fn grant(g: RootGrant) -> Self {
+        Self {
+            frozen: u128::from(g.money - g.returned),
+            spent: u128::from(g.spent),
+            tokens: u128::from(g.tokens - g.returned_tokens),
+        }
+    }
+    fn update<K: std::hash::Hash + Eq>(map: &mut HashMap<K, Self>, key: K, old: Self, new: Self) {
+        let mut entry = match map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry,
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert_entry(Self::default()),
+        };
+        let value = entry.get_mut();
+        value.frozen = value.frozen - old.frozen + new.frozen;
+        value.spent = value.spent - old.spent + new.spent;
+        value.tokens = value.tokens - old.tokens + new.tokens;
+        if *value == Self::default() {
+            entry.remove();
+        }
+    }
+}
+
 struct Ledger {
     buffer: Vec<u8>,
     file: File,
     lock: PathBuf,
     accounts: HashMap<u64, AccountConfig>,
     grants: HashMap<u64, RootGrant>,
+    totals: HashMap<u64, BalanceTotals>,
+    daily: HashMap<(u64, u64), BalanceTotals>,
+    monthly: HashMap<(u64, u64), BalanceTotals>,
     next_grant: u64,
     last_batch: u64,
     speech_books: HashMap<[u8; 16], Vec<super::SpeechModelConfig>>,
@@ -623,6 +668,9 @@ impl Ledger {
             lock,
             accounts: HashMap::new(),
             grants: HashMap::new(),
+            totals: HashMap::new(),
+            daily: HashMap::new(),
+            monthly: HashMap::new(),
             next_grant: 1,
             last_batch: 0,
             speech_books: HashMap::new(),
@@ -731,7 +779,7 @@ impl Ledger {
                     return Err(invalid());
                 }
                 self.next_grant = self.next_grant.max(id.checked_add(1).ok_or_else(invalid)?);
-                self.grants.insert(
+                self.replace_grant(
                     *id,
                     RootGrant {
                         account: *account,
@@ -755,21 +803,18 @@ impl Ledger {
                 if *money == 0 || *money > available {
                     return Err(invalid());
                 }
-                let g = self.grants.get_mut(id).expect("validated grant");
+                let mut g = *g;
                 g.money = g.money.checked_add(*money).ok_or_else(invalid)?;
+                self.replace_grant(*id, g);
             }
             Event::Return { id, money, tokens } => {
-                let g = self.grants.get_mut(id).ok_or_else(invalid)?;
+                let mut g = *self.grants.get(id).ok_or_else(invalid)?;
                 g.returned = g.returned.checked_add(*money).ok_or_else(invalid)?;
                 g.returned_tokens = g.returned_tokens.checked_add(*tokens).ok_or_else(invalid)?;
-                if g.returned.saturating_add(g.spent).saturating_add(g.unknown) > g.money
-                    || g.returned_tokens
-                        .saturating_add(g.spent_tokens)
-                        .saturating_add(g.unknown_tokens)
-                        > g.tokens
-                {
+                if !g.valid_balance() {
                     return Err(invalid());
                 }
+                self.replace_grant(*id, g);
             }
             Event::Batch { id, records } => {
                 if *id <= self.last_batch {
@@ -823,7 +868,7 @@ impl Ledger {
                             return Err(invalid());
                         }
                     }
-                    let g = self.grants.get_mut(&r.grant_id).ok_or_else(invalid)?;
+                    let mut g = *self.grants.get(&r.grant_id).ok_or_else(invalid)?;
                     if g.boot != r.boot || g.account != r.account_id {
                         return Err(invalid());
                     }
@@ -869,56 +914,45 @@ impl Ledger {
                             }
                         }
                     }
-                    if g.returned.saturating_add(g.spent).saturating_add(g.unknown) > g.money
-                        || g.returned_tokens
-                            .saturating_add(g.spent_tokens)
-                            .saturating_add(g.unknown_tokens)
-                            > g.tokens
-                    {
+                    if !g.valid_balance() {
                         return Err(invalid());
                     }
+                    self.replace_grant(r.grant_id, g);
                 }
                 self.last_batch = *id;
             }
         }
         Ok(())
     }
+    // Apply the same validated transition during live writes and WAL replay.
+    // Authorization and evidence still use the individual grants; these indexes
+    // only replace the historical scans when checking balances.
+    fn replace_grant(&mut self, id: u64, grant: RootGrant) {
+        let old = self.grants.insert(id, grant);
+        debug_assert!(old.is_none_or(
+            |old| (old.account, old.day, old.month) == (grant.account, grant.day, grant.month)
+        ));
+        let old = old.map(BalanceTotals::grant).unwrap_or_default();
+        let new = BalanceTotals::grant(grant);
+        if old != new {
+            BalanceTotals::update(&mut self.totals, grant.account, old, new);
+            BalanceTotals::update(&mut self.daily, (grant.account, grant.day), old, new);
+            BalanceTotals::update(&mut self.monthly, (grant.account, grant.month), old, new);
+        }
+    }
     fn available(&self, id: u64, day: u64, month: u64) -> Result<(u64, u64, u64)> {
         let a = self
             .accounts
             .get(&id)
             .ok_or_else(|| Error::Config("unknown ledger account".into()))?;
-        let mut total = 0u64;
-        let mut daily = 0u64;
-        let mut monthly = 0u64;
-        let mut dt = 0u64;
-        let mut mt = 0u64;
-        let mut exposure = 0u64;
-        for g in self.grants.values().filter(|g| g.account == id) {
-            let frozen = g.money - g.returned;
-            total = total
-                .checked_add(frozen)
-                .ok_or(Error::Limit("ledger overflow"))?;
-            exposure = exposure
-                .checked_add(frozen - g.spent)
-                .ok_or(Error::Limit("ledger overflow"))?;
-            if g.day == day {
-                daily = daily
-                    .checked_add(frozen)
-                    .ok_or(Error::Limit("ledger overflow"))?;
-                dt = dt
-                    .checked_add(g.tokens - g.returned_tokens)
-                    .ok_or(Error::Limit("ledger overflow"))?;
-            }
-            if g.month == month {
-                monthly = monthly
-                    .checked_add(frozen)
-                    .ok_or(Error::Limit("ledger overflow"))?;
-                mt = mt
-                    .checked_add(g.tokens - g.returned_tokens)
-                    .ok_or(Error::Limit("ledger overflow"))?;
-            }
-        }
+        let account = self.totals.get(&id).copied().unwrap_or_default();
+        let day = self.daily.get(&(id, day)).copied().unwrap_or_default();
+        let month = self.monthly.get(&(id, month)).copied().unwrap_or_default();
+        let narrow = |value| u64::try_from(value).map_err(|_| Error::Limit("ledger overflow"));
+        let total = narrow(account.frozen)?;
+        let exposure = narrow(account.frozen - account.spent)?;
+        let (daily, monthly) = (narrow(day.frozen)?, narrow(month.frozen)?);
+        let (dt, mt) = (narrow(day.tokens)?, narrow(month.tokens)?);
         let money = a
             .initial_quanta
             .saturating_sub(total)
@@ -939,22 +973,15 @@ impl Ledger {
     }
     fn update_blocked(&self, s: &Shared, index: usize, day: u64, month: u64) {
         let account = &s.accounts[index];
-        let mut spent = 0u64;
-        let mut daily = 0u64;
-        let mut monthly = 0u64;
-        for g in self
-            .grants
-            .values()
-            .filter(|g| g.account == account.config.id)
-        {
-            spent = spent.saturating_add(g.spent);
-            if g.day == day {
-                daily = daily.saturating_add(g.spent);
-            }
-            if g.month == month {
-                monthly = monthly.saturating_add(g.spent);
-            }
-        }
+        let id = account.config.id;
+        let spent = |totals: Option<&BalanceTotals>| {
+            totals.map_or(0, |v| u64::try_from(v.spent).unwrap_or(u64::MAX))
+        };
+        let (spent, daily, monthly) = (
+            spent(self.totals.get(&id)),
+            spent(self.daily.get(&(id, day))),
+            spent(self.monthly.get(&(id, month))),
+        );
         let need = account.needed.load(Relaxed).max(1);
         let c = &account.config;
         let state = if c.initial_quanta.saturating_sub(spent) < need {
@@ -1267,6 +1294,109 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(3));
             thread::sleep(Duration::from_millis(1));
         }
+    }
+    #[test]
+    fn indexed_balances_match_live_transitions_and_wal_replay() {
+        let mut c = config();
+        let a = &mut c.accounts[0];
+        a.daily_spend_quanta = Some(80);
+        a.monthly_spend_quanta = Some(150);
+        a.daily_tokens = Some(100);
+        a.monthly_tokens = Some(200);
+        let other = AccountConfig { id: 2, ..a.clone() };
+        c.accounts.push(other);
+        let boot = [1; 16];
+        let done = CompletionRecord {
+            realtime: None,
+            speech: None,
+            boot,
+            sequence: 1,
+            grant_id: 1,
+            tenant_id: 1,
+            credential_id: 1,
+            account_id: 1,
+            model_index: 0,
+            price_version: 1,
+            reserved_quanta: 20,
+            reserved_tokens: 10,
+            charge_peta: Some(20 * QUANTUM),
+            usage: TokenCounts {
+                input: Some(3),
+                output: Some(7),
+                ..Default::default()
+            },
+            outcome: Outcome::Final,
+        };
+        let unknown = CompletionRecord {
+            sequence: 2,
+            reserved_quanta: 5,
+            reserved_tokens: 4,
+            charge_peta: None,
+            usage: TokenCounts::default(),
+            outcome: Outcome::Unknown,
+            ..done.clone()
+        };
+        let mut ledger = Ledger::open(&c).unwrap();
+        let completion = Event::Batch {
+            id: 1,
+            records: vec![done, unknown],
+        };
+        for e in [
+            Event::Grant {
+                id: 1,
+                boot,
+                account: 1,
+                day: 10,
+                month: 1,
+                money: 40,
+                tokens: 60,
+            },
+            Event::Topup { id: 1, money: 10 },
+            completion,
+            Event::Return {
+                id: 1,
+                money: 20,
+                tokens: 30,
+            },
+            Event::Grant {
+                id: 2,
+                boot,
+                account: 1,
+                day: 11,
+                month: 1,
+                money: 30,
+                tokens: 80,
+            },
+            Event::Batch {
+                id: 1,
+                records: Vec::new(),
+            }, // replayed completion is idempotent
+        ] {
+            ledger.append(&e).unwrap();
+        }
+        let assert_balances = |l: &Ledger| {
+            assert_eq!(l.available(1, 10, 1).unwrap(), (50, 70, 40));
+            assert_eq!(l.available(1, 11, 1).unwrap(), (50, 20, 40));
+            assert_eq!(l.available(1, 31, 2).unwrap(), (60, 100, 40));
+            assert_eq!(l.available(2, 10, 1).unwrap(), (80, 100, 0));
+            assert_eq!(l.totals[&1].spent, 20);
+        };
+        assert_balances(&ledger);
+        assert!(
+            ledger
+                .apply(&Event::Return {
+                    id: 1,
+                    money: 6,
+                    tokens: 0
+                })
+                .is_err()
+        );
+        assert_balances(&ledger);
+        drop(ledger);
+        let reopened = Ledger::open(&c).unwrap();
+        assert_balances(&reopened);
+        drop(reopened);
+        std::fs::remove_file(c.journal).unwrap();
     }
     #[test]
     fn precision_and_conservative_rounding() {

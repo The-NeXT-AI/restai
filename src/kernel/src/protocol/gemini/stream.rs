@@ -1,3 +1,5 @@
+use super::super::WireProtocol;
+use super::super::adapter::{ParsedStreamUsage, observe_stream_usage_ref, stream_usage_candidate};
 use super::super::stream_support::{Output, protocol, string};
 use super::super::{Delta, StopReason, StreamDecoder, StreamEncoder, Usage};
 use crate::json::Ref;
@@ -11,6 +13,7 @@ pub struct Decoder {
     observe_content: bool,
     billing: Option<crate::billing::BillingRecord>,
     billing_final: bool,
+    observed_usage: Option<Box<ParsedStreamUsage>>,
     started: bool,
     ended: bool,
     finished: bool,
@@ -27,6 +30,7 @@ impl Decoder {
             observe_content: false,
             billing: None,
             billing_final: false,
+            observed_usage: None,
             started: false,
             ended: false,
             finished: false,
@@ -234,7 +238,13 @@ impl Decoder {
             return Err(protocol("data after terminal event"));
         }
 
+        let observe = self.observed_usage.is_some() && stream_usage_candidate(&event.data);
         crate::json::with_bytes(event.data, |v| {
+            if observe && let Some(usage) = &mut self.observed_usage {
+                usage.observe(|record| {
+                    observe_stream_usage_ref(record, "gemini", Some(WireProtocol::Gemini), v)
+                });
+            }
             self.decode_ref(v, event.event.as_deref(), out)
         })
         .map_err(|e| match e {
@@ -244,6 +254,13 @@ impl Decoder {
     }
 }
 impl StreamDecoder for Decoder {
+    fn enable_usage_observation(&mut self) -> bool {
+        self.observed_usage = Some(Box::default());
+        true
+    }
+    fn take_usage_observation(&mut self) -> Option<(&crate::billing::BillingRecord, Result<bool>)> {
+        self.observed_usage.as_mut()?.take()
+    }
     fn enable_content_observation(&mut self) {
         self.observe_content = true;
     }
