@@ -205,7 +205,7 @@ async fn chat_with_legacy_thinking_off_reaches_a_responses_upstream() {
 }
 
 #[tokio::test]
-async fn anthropic_conversion_accepts_empty_openai_annotations() {
+async fn anthropic_conversion_delivers_openai_url_citations() {
     let upstream = mock(|request| async move {
         let raw = request.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&raw).unwrap();
@@ -223,15 +223,16 @@ async fn anthropic_conversion_accepts_empty_openai_annotations() {
     }).await;
     let proxy = gateway(config(&upstream.url, "anthropic", "openai"), Registry::builtins()).await;
     let client = reqwest::Client::new();
-    for (text, status) in [("plain answer", StatusCode::OK), ("with citation", StatusCode::BAD_GATEWAY)] {
+    for (text, expected) in [
+        ("plain answer", "LUNA_OK"),
+        ("with citation", "LUNA_OK\n\n[Source](<https://example.test/>)"),
+    ] {
         let response = client.post(format!("{}/v1/chat/completions", proxy.url))
             .json(&json!({"model":"gpt-6-luna","max_tokens":100,"messages":[{"role":"user","content":text}]}))
             .send().await.unwrap();
-        assert_eq!(response.status(), status);
-        if status == StatusCode::OK {
-            let body: Value = response.json().await.unwrap();
-            assert_eq!(body["content"][0]["text"], "LUNA_OK");
-        }
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["content"][0]["text"], expected);
     }
 }
 
