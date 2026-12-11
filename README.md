@@ -209,6 +209,37 @@ Claude Code 接入本地 Qwen 的配置见 [claude-code-qwen.toml](src/core/exam
 - Claude Code 有时会给无签名的思考历史补 `signature: ""`；桥接时保留思考文本，将空串视为无签名。非空签名和 `redacted_thinking` 不会被丢弃或转换成普通 Chat 文本。
 - `safeguards` 依赖原生上游的权限分类器，不可转发到 Chat 或通过字段规则删除后继续。需要此能力时使用提供该分类器的原生 Messages 路由。
 
+### Codex CLI 接入 Qwen
+
+用 [codex-qwen.toml](src/core/examples/codex-qwen.toml) 启动网关。示例把 `/v1/responses` 转换为本地 Qwen 的 Chat Completions，使用默认构建的 JavaScript 功能。
+
+```sh
+cargo run --locked -- --config src/core/examples/codex-qwen.toml
+```
+
+把以下配置保存到 `~/.codex/restai.config.toml`，再用 `codex -p restai` 启动。
+
+```toml
+model = "Qwen/Qwen4-35B-A3B"
+model_provider = "restai"
+model_reasoning_summary = "none"
+web_search = "disabled"
+
+[features]
+apps = false
+plugins = false
+multi_agent = false
+multi_agent_v2 = false
+
+[model_providers.restai]
+name = "RestAI"
+base_url = "http://127.0.0.1:18907/v1"
+wire_api = "responses"
+supports_websockets = false
+```
+
+这条路由支持流式回复、普通函数工具调用和工具结果回传。使用此 profile 时也应关闭会发送命名空间工具的 MCP 服务。过滤器针对 Codex 的无状态请求处理加密推理选项，并在回传时去掉推理历史中的空占位字段，保留可见的推理摘要。CLI 可能提示模型目录格式不匹配，配置中的 `model` 用于显式选择模型。
+
 ### 推理限流重试
 
 `inference_retry` 按字段合并配置，优先级依次为模型路由、实际出站协议、全局默认。内置默认关闭，开启时默认最多重试两次，`max_retries` 不含首次请求，设为 `0` 时直接返回。下面的模型路由引用已配置的 `openai-direct-responses` deployment。

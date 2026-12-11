@@ -1,0 +1,15 @@
+# Codex CLI Responses -> local Qwen Chat Completions over HTTP/SSE.
+listen = "127.0.0.1:18907"
+
+[[javascript]]
+name = "codex-compat"
+path = "codex-compat.js"
+filter = true
+
+[[routes]]
+path = "/v1/responses"
+client_protocol = "openai-responses"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:18906/v1/chat/completions"
+upstream_model = "Qwen/Qwen4-35B-A3B"
+filters = ["codex-compat"]
