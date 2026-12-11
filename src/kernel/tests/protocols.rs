@@ -53,16 +53,14 @@ fn response_conversion_matrix() {
         content: vec![
             Content::Text("你好".into()),
             Content::ToolCall {
+                thought_signature: None,
                 id: "call_a".into(),
                 name: "weather".into(),
                 arguments: json!({"city":"上海"}),
             },
         ],
         reason: StopReason::ToolCalls,
-        usage: Usage {
-            input: 12,
-            output: 9,
-        },
+        usage: Usage::new(12, 9),
     };
     for source in PROTOCOLS {
         let source = BuiltinAdapter(source);
@@ -87,14 +85,12 @@ fn deltas() -> Vec<Delta> {
         Delta::Start {
             id: "msg_1".into(),
             model: "test".into(),
-            usage: Usage {
-                input: 12,
-                output: 0,
-            },
+            usage: Usage::new(12, 0),
         },
         Delta::Text("你".into()),
         Delta::Text("好".into()),
         Delta::ToolStart {
+            thought_signature: None,
             index: 0,
             id: "call_a".into(),
             name: "weather".into(),
@@ -107,10 +103,7 @@ fn deltas() -> Vec<Delta> {
             index: 0,
             json: "\"上海\"}".into(),
         },
-        Delta::Usage(Usage {
-            input: 12,
-            output: 9,
-        }),
+        Delta::Usage(Usage::new(12, 9)),
         Delta::Finish(StopReason::ToolCalls),
         Delta::End,
     ]
@@ -182,11 +175,13 @@ fn parallel_tool_fragments_are_not_mixed() {
                     usage: Usage::default(),
                 },
                 Delta::ToolStart {
+                    thought_signature: None,
                     index: 0,
                     id: "a".into(),
                     name: "one".into(),
                 },
                 Delta::ToolStart {
+                    thought_signature: None,
                     index: 1,
                     id: "b".into(),
                     name: "two".into(),
@@ -230,7 +225,6 @@ fn fails_closed_for_unsupported_request_features() {
     for (field, value) in [
         ("n", json!(2)),
         ("response_format", json!({"type":"json_schema"})),
-        ("parallel_tool_calls", json!(false)),
         ("logprobs", json!(true)),
     ] {
         let mut v = request();
@@ -241,22 +235,18 @@ fn fails_closed_for_unsupported_request_features() {
     v["messages"][1]["content"] =
         json!([{"type":"unsupported_media","image_url":{"url":"https://example.com/image.png"}}]);
     assert!(a.decode_request(v).is_err());
-    let mut v = request();
-    v["tools"][0]["function"]["strict"] = json!(true);
-    assert!(a.decode_request(v).is_err());
 }
 #[test]
-fn anthropic_target_requires_explicit_token_limit() {
+fn anthropic_target_resolves_tool_constraints_and_missing_token_limit() {
     let mut v = request();
     v.as_object_mut().unwrap().remove("max_tokens");
-    let r = BuiltinAdapter(WireProtocol::Openai)
-        .decode_request(v)
-        .unwrap();
-    assert!(
-        BuiltinAdapter(WireProtocol::Anthropic)
-            .encode_request(&r)
-            .is_err()
-    );
+    v["tools"][0]["function"]["strict"] = json!(true);
+    v["parallel_tool_calls"] = json!(false);
+    let r = BuiltinAdapter(WireProtocol::Openai).decode_request(v).unwrap();
+    let wire = BuiltinAdapter(WireProtocol::Anthropic).encode_request(&r).unwrap();
+    assert_eq!(wire["max_tokens"], 4096);
+    assert_eq!(wire["tools"][0]["strict"], true);
+    assert_eq!(wire["tool_choice"]["disable_parallel_tool_use"], true);
 }
 #[test]
 fn rejects_premature_and_duplicate_stream_termination() {
@@ -281,6 +271,7 @@ fn tool_state_is_bounded() {
     })
     .unwrap();
     e.encode(Delta::ToolStart {
+        thought_signature: None,
         index: 0,
         id: "a".into(),
         name: "b".into(),
@@ -349,10 +340,7 @@ fn cached_anthropic_input_is_included_in_token_totals() {
     let c=a.decode_response(json!({"id":"m","model":"t","content":[{"type":"text","text":"x"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":7,"output_tokens":4}})).unwrap();
     assert_eq!(
         c.usage,
-        Usage {
-            input: 12,
-            output: 4
-        }
+        Usage::new(12, 4)
     );
     let mut d = a.stream_decoder(4096);
     let start=d.decode(Event::json(Some("message_start"),&json!({"type":"message_start","message":{"id":"m","model":"t","usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":7,"output_tokens":0}}})).unwrap()).unwrap();
@@ -366,10 +354,7 @@ fn cached_anthropic_input_is_included_in_token_totals() {
     let events=d.decode(Event::json(Some("message_delta"),&json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}})).unwrap()).unwrap();
     assert!(matches!(
         events[0],
-        Delta::Usage(Usage {
-            input: 12,
-            output: 4
-        })
+        Delta::Usage(Usage { input: 12, output: 4, .. })
     ));
 }
 #[test]
@@ -434,6 +419,7 @@ fn no_argument_tools_produce_valid_empty_json_object() {
                 usage: Usage::default(),
             },
             Delta::ToolStart {
+                thought_signature: None,
                 index: 0,
                 id: "c".into(),
                 name: "ping".into(),
@@ -525,6 +511,7 @@ fn tool_results_cannot_be_serialized_as_model_completion() {
             id: "c".into(),
             name: None,
             result: json!("x"),
+            is_error: false,
         }],
         reason: StopReason::Stop,
         usage: Usage::default(),
@@ -575,10 +562,7 @@ fn fused_streaming_conversion_matrix_preserves_text_tools_usage() {
             );
             assert!(result.iter().any(|d| matches!(
                 d,
-                Delta::Usage(Usage {
-                    input: 12,
-                    output: 9
-                })
+                Delta::Usage(Usage { input: 12, output: 9, .. })
             )));
             assert!(matches!(result.last(), Some(Delta::End)));
         }
@@ -594,11 +578,13 @@ fn fused_parallel_tool_and_escaped_text_paths_are_equivalent() {
         },
         Delta::Text("\"\\\n你好😀".into()),
         Delta::ToolStart {
+            thought_signature: None,
             index: 0,
             id: "a".into(),
             name: "f".into(),
         },
         Delta::ToolStart {
+            thought_signature: None,
             index: 1,
             id: "b".into(),
             name: "g".into(),
@@ -711,4 +697,58 @@ fn parsed_stream_usage_matches_raw_observation_without_enabling_strict_billing()
         decoder.take_usage_observation(),
         Some((_, Err(_)))
     ));
+}
+
+#[test]
+fn structured_output_keeps_schema_separate_from_anthropic_effort() {
+    let source = BuiltinAdapter(WireProtocol::Anthropic);
+    let target = restai_kernel::protocol::responses::Adapter;
+    let schema = json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false});
+    let canonical = source.decode_request(json!({
+        "model":"test","max_tokens":128,"messages":[{"role":"user","content":"Weather?"}],
+        "output_config":{"format":{"type":"json_schema","schema":schema}}
+    })).unwrap();
+    let wire = target.encode_request(&canonical).unwrap();
+    assert_eq!(wire["text"]["format"]["schema"], schema);
+    assert_eq!(wire["store"], false);
+    assert!(wire.get("reasoning").is_none());
+}
+
+#[test]
+fn gemini_signature_survives_a_chat_tool_round_trip() {
+    let gemini = BuiltinAdapter(WireProtocol::Gemini);
+    let chat = BuiltinAdapter(WireProtocol::Openai);
+    let signature = "c2lnbmF0dXJl";
+    let completion = gemini.decode_response(json!({
+        "responseId":"gemini_123","modelVersion":"test",
+        "candidates":[{"content":{"role":"model","parts":[
+            {"functionCall":{"name":"weather","args":{"city":"杭州"}},"thoughtSignature":signature}
+        ]},"finishReason":"STOP"}]
+    })).unwrap();
+    let message = chat.encode_response(&completion).unwrap()["choices"][0]["message"].clone();
+    let id = &message["tool_calls"][0]["id"];
+    assert_eq!(message["tool_calls"][0]["extra_content"]["google"]["thought_signature"], signature);
+    let history = chat.decode_request(json!({"model":"test","messages":[
+        {"role":"user","content":"Weather?"},message,{"role":"tool","tool_call_id":id,"content":"Sunny"}
+    ]})).unwrap();
+    let wire = gemini.encode_request(&history).unwrap();
+    assert_eq!(wire["contents"][1]["parts"][0]["thoughtSignature"], signature);
+    assert_eq!(wire["contents"][2]["parts"][0]["functionResponse"]["id"], *id);
+}
+
+#[test]
+fn responses_preserves_usage_and_citations_in_chat_json() {
+    let source = restai_kernel::protocol::responses::Adapter;
+    let completion = source.decode_response(json!({
+        "id":"resp_test","model":"test","object":"response","status":"completed",
+        "output":[{"type":"message","content":[{"type":"output_text","text":"Answer","annotations":[
+            {"type":"url_citation","title":"Reference","url":"https://example.org/reference","start_index":0,"end_index":6}
+        ]}]}],
+        "usage":{"input_tokens":12,"output_tokens":5,"total_tokens":17,
+            "input_tokens_details":{"cached_tokens":8},"output_tokens_details":{"reasoning_tokens":2}}
+    })).unwrap();
+    let wire = BuiltinAdapter(WireProtocol::Openai).encode_response(&completion).unwrap();
+    assert_eq!(wire["choices"][0]["message"]["content"], "Answer\n\n[Reference](<https://example.org/reference>)");
+    assert_eq!(wire["usage"]["prompt_tokens_details"]["cached_tokens"], 8);
+    assert_eq!(wire["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);
 }

@@ -1,5 +1,5 @@
 use super::super::request_support::*;
-use super::super::{Content, GenerateRequest, Message};
+use super::super::{Content, GenerateRequest, Message, OutputFormat};
 use crate::json::Array;
 use crate::json::Ref;
 use crate::{Error, Result};
@@ -89,12 +89,31 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
                 "stopSequences",
                 "candidateCount",
                 "thinkingConfig",
+                "responseMimeType",
+                "responseSchema",
+                "responseJsonSchema",
             ],
         )?;
         if g.get("candidateCount").is_some() && g.at("candidateCount") != 1 {
             return Err(unsupported("candidateCount != 1"));
         }
         r.reasoning = super::super::reasoning::decode(g, "gemini", &["thinkingConfig"])?;
+        let old_schema = g.at("responseSchema");
+        let json_schema = g.at("responseJsonSchema");
+        if !old_schema.is_null() && !json_schema.is_null() {
+            return Err(Error::Invalid("specify only one Gemini response schema".into()));
+        }
+        let schema = if json_schema.is_null() { old_schema } else { json_schema };
+        match g.at("responseMimeType").as_str() {
+            Some("application/json") if schema.is_null() => r.output_format = Some(OutputFormat::JsonObject),
+            Some("application/json") => {
+                let mut normalized = schema.to_owned();
+                if json_schema.is_null() { normalize_gemini_schema_types(&mut normalized); }
+                r.output_format = Some(schema_format(Ref::Compat(&normalized), Ref::Compat(&Value::Null))?);
+            }
+            None | Some("text/plain") if schema.is_null() => {}
+            _ => return Err(unsupported("Gemini response MIME type")),
+        }
         r.max_tokens = opt_u64(g, "maxOutputTokens")?;
         r.temperature = opt_f64(g, "temperature")?;
         r.top_p = opt_f64(g, "topP")?;
@@ -109,8 +128,12 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
         {
             allowed(group, &["functionDeclarations"])?;
             for t in array(group, "functionDeclarations")? {
-                allowed(t, &["name", "description", "parameters"])?;
-                r.tools.push(tool(t, "parameters")?);
+                allowed(t, &["name", "description", "parameters", "parametersJsonSchema"])?;
+                let mut definition = tool(t, if t.at("parametersJsonSchema").is_null() { "parameters" } else { "parametersJsonSchema" })?;
+                if !t.at("parameters").is_null() && t.at("parametersJsonSchema").is_null() {
+                    normalize_gemini_schema_types(&mut definition.parameters);
+                }
+                r.tools.push(definition);
             }
         }
     }
@@ -118,27 +141,37 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
         allowed(config, &["functionCallingConfig"])?;
         let t = config.at("functionCallingConfig");
         allowed(t, &["mode", "allowedFunctionNames"])?;
-        r.tool_choice = Some(match t.at("mode").as_str() {
-            Some("AUTO") => json!("auto"),
-            Some("NONE") => json!("none"),
-            Some("ANY") => {
-                if let Some(names) = t.get("allowedFunctionNames") {
-                    let names = names.as_array().ok_or_else(|| {
-                        Error::Invalid("allowedFunctionNames must be array".into())
-                    })?;
-                    if names.len() != 1 {
-                        return Err(unsupported("multiple allowedFunctionNames"));
-                    }
-                    json!({"type":"function","function":{"name":names.get(0).expect("one function name")}})
-                } else {
-                    json!("required")
-                }
-            }
+        let mode = match t.at("mode").as_str() {
+            Some("AUTO") => "auto",
+            Some("NONE") => "none",
+            Some("ANY") => "required",
             _ => return Err(unsupported("Gemini functionCallingConfig mode")),
-        });
+        };
+        if let Some(names) = t.get("allowedFunctionNames").filter(|_| mode != "none") {
+            restrict_tools(&mut r, mode, &crate::json::string_vec(names)?)?;
+        } else {
+            r.tool_choice = Some(json!(mode));
+        }
     }
 
     validate(r, v)
+}
+
+fn normalize_gemini_schema_types(schema: &mut Value) {
+    if let Some(schema) = schema.as_object_mut() {
+        if let Some(kind) = schema.get_mut("type") {
+            if let Some(value) = kind.as_str() {
+                *kind = json!(value.to_ascii_lowercase());
+            }
+        }
+        if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            for property in properties.values_mut() { normalize_gemini_schema_types(property); }
+        }
+        if let Some(items) = schema.get_mut("items") { normalize_gemini_schema_types(items); }
+        if let Some(options) = schema.get_mut("anyOf").and_then(Value::as_array_mut) {
+            for option in options { normalize_gemini_schema_types(option); }
+        }
+    }
 }
 
 pub(super) fn gemini_parts(parts: Array<'_>) -> Result<Vec<Content>> {
@@ -151,6 +184,7 @@ pub(super) fn gemini_parts(parts: Array<'_>) -> Result<Vec<Content>> {
                 &[
                     "text",
                     "thought",
+                    "thoughtSignature",
                     "functionCall",
                     "functionResponse",
                     "inlineData",
@@ -161,7 +195,7 @@ pub(super) fn gemini_parts(parts: Array<'_>) -> Result<Vec<Content>> {
                 return Err(Error::Invalid("thought must be boolean".into()));
             }
             if p.as_object()
-                .is_none_or(|o| o.keys().filter(|k| *k != "thought").count() != 1)
+                .is_none_or(|o| o.keys().filter(|k| !matches!(*k, "thought" | "thoughtSignature")).count() != 1)
             {
                 return Err(Error::Invalid(
                     "Gemini part needs exactly one data field".into(),
@@ -186,6 +220,7 @@ pub(super) fn gemini_parts(parts: Array<'_>) -> Result<Vec<Content>> {
             if let Some(f) = p.get("functionCall") {
                 allowed(f, &["id", "name", "args"])?;
                 return Ok(Content::ToolCall {
+                    thought_signature: super::super::model::request::thought_signature(p.at("thoughtSignature"))?,
                     id: f
                         .at("id")
                         .as_str()
@@ -208,6 +243,7 @@ pub(super) fn gemini_parts(parts: Array<'_>) -> Result<Vec<Content>> {
                         .unwrap_or_else(|| format!("call_{i}")),
                     name: Some(string(f, "name")?),
                     result: f.at("response").to_owned(),
+                    is_error: false,
                 });
             }
             Err(unsupported("Gemini multimodal parts"))
@@ -244,16 +280,19 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
                     id,
                     name,
                     arguments,
+                    thought_signature,
                 } => {
                     names.insert(id.clone(), name.clone());
-                    json!({"functionCall":{"id":id,"name":name,"args":arguments}})
+                    function_call(id, name, arguments, thought_signature.as_deref())
                 }
-                Content::ToolResult { id, name, result } => {
+                Content::ToolResult { id, name, result, is_error } => {
                     let name = name
                         .as_ref()
                         .or_else(|| names.get(id))
                         .ok_or_else(|| unsupported("tool result has no matching function name"))?;
-                    let result = if result.is_object() {
+                    let result = if *is_error {
+                        json!({"error":result})
+                    } else if result.is_object() {
                         result.clone()
                     } else {
                         json!({"result":result})
@@ -262,14 +301,26 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
                 }
             });
         }
-        if m.role == "system" {
+        if matches!(m.role.as_str(), "system" | "developer") {
             if m.content.iter().any(|c| !matches!(c, Content::Text(_))) {
                 return Err(unsupported("non-text system content"));
             }
             system.extend(parts);
         } else {
-            contents
-                .push(json!({"role":if m.role=="assistant"{"model"}else{"user"},"parts":parts}));
+            let role = if m.role == "assistant" { "model" } else { "user" };
+            let mut run = Vec::new();
+            let mut had_result = None;
+            for part in parts {
+                let is_result = part.get("functionResponse").is_some();
+                if had_result.is_some_and(|was_result| was_result != is_result) {
+                    contents.push(json!({"role":role,"parts":std::mem::take(&mut run)}));
+                }
+                run.push(part);
+                had_result = Some(is_result);
+            }
+            if !run.is_empty() {
+                contents.push(json!({"role":role,"parts":run}));
+            }
         }
     }
     v = json!({"contents":contents,"generationConfig":{}});
@@ -289,8 +340,19 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     if !r.stop.is_empty() {
         g["stopSequences"] = json!(r.stop);
     }
+    if let Some(format) = &r.output_format {
+        g["responseMimeType"] = json!("application/json");
+        if let OutputFormat::JsonSchema { schema, .. } = format {
+            g["responseJsonSchema"] = schema.clone();
+        }
+    }
     if !r.tools.is_empty() {
-        v["tools"] = json!([{"functionDeclarations":r.tools.iter().map(|t|json!({"name":t.name,"description":t.description,"parameters":t.parameters})).collect::<Vec<_>>()}]);
+        if r.parallel_tool_calls == Some(false) || r.tools.iter().any(|t| t.strict == Some(true)) {
+            return Err(unsupported("Gemini route cannot enforce the requested tool constraints"));
+        }
+        v["tools"] = json!([{"functionDeclarations":r.tools.iter().map(|t|
+            json!({"name":t.name,"description":t.description,"parametersJsonSchema":t.parameters})
+        ).collect::<Vec<_>>()}]);
     }
     if let Some(t) = &r.tool_choice {
         validate_choice(t)?;
@@ -302,4 +364,12 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
 
     super::super::reasoning::encode(&r.reasoning, "gemini", &mut v)?;
     Ok(v)
+}
+
+pub(super) fn function_call(id: &str, name: &str, arguments: &Value, thought_signature: Option<&str>) -> Value {
+    let mut part = json!({"functionCall":{"id":id,"name":name,"args":arguments}});
+    if let Some(signature) = thought_signature {
+        part["thoughtSignature"] = json!(signature);
+    }
+    part
 }

@@ -136,7 +136,7 @@ impl PreparedGateway {
                 life.ctx.state.advance(Phase::Streaming)?;
                 let route=&self.routes[index];
                 let mut encoder=route.client.stream_encoder_at(&completion.model,include_usage,self.config.max_event_bytes,crate::integrations::epoch_seconds());
-                let mut deltas=vec![Delta::Start{id:completion.id.clone(),model:completion.model.clone(),usage:Usage{input:completion.usage.input,output:0}}];
+                let mut deltas=vec![Delta::Start{id:completion.id.clone(),model:completion.model.clone(),usage:Usage{output:0,..completion.usage}}];
                 for part in completion.content {match part{Content::Text(t)=>{
                     let limit=(self.config.max_event_bytes/8).clamp(4,16*1024);
                     let mut rest=t.as_str();while !rest.is_empty(){let mut end=rest.len().min(limit);while !rest.is_char_boundary(end){end-=1;}deltas.push(Delta::Text(rest[..end].into()));rest=&rest[end..];}
@@ -518,6 +518,9 @@ impl PreparedGateway {
                 final_completion.usage = Usage {
                     input: total.input_tokens.unwrap_or(0),
                     output: total.output_tokens.unwrap_or(0),
+                    cached_input: total.cached_input_tokens,
+                    cache_write_input: total.cache_creation_input_tokens,
+                    ..final_completion.usage
                 };
                 if let Some(o) = &mut life.observation {
                     o.chunk(0, true);

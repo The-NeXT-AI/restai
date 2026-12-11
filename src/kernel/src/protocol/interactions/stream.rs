@@ -206,6 +206,7 @@ impl Decoder {
                         let tool = self.tools;
                         self.tools += 1;
                         out.push(Delta::ToolStart {
+                            thought_signature: None,
                             index: tool,
                             id: id.into(),
                             name: name.into(),
@@ -391,7 +392,7 @@ impl Decoder {
                 if let (Some(input), Some(output)) =
                     (self.billing.input_tokens, self.billing.output_tokens)
                 {
-                    out.push(Delta::Usage(Usage { input, output }));
+                    out.push(Delta::Usage(Usage::new(input, output)));
                 }
                 out.extend([Delta::Finish(reason), Delta::End]);
                 Ok(out)
@@ -566,7 +567,7 @@ impl StreamEncoder for Encoder {
                     json!({"event_type":"step.delta","index":i,"delta":{"type":"text","text":t}}),
                 )?);
             }
-            Delta::ToolStart { index, id, name } => {
+            Delta::ToolStart { index, id, name, .. } => {
                 if self.steps.iter().any(|s| s.tool == Some(index))
                     || id.is_empty()
                     || name.is_empty()

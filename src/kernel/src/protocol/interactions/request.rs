@@ -1,4 +1,4 @@
-use super::super::{Content, GenerateRequest, Message, request_support::*};
+use super::super::{Content, GenerateRequest, Message, OutputFormat, media::{Media, MediaKind, MediaSource}, request_support::*};
 use crate::{Error, Result, json::Ref};
 use serde_json::{Value, json};
 pub(super) fn metadata(v: Ref<'_>) -> Result<super::RequestMetadata> {
@@ -27,23 +27,39 @@ pub(super) fn metadata(v: Ref<'_>) -> Result<super::RequestMetadata> {
         include_usage: true,
     })
 }
-fn text(v: Ref<'_>) -> Result<Content> {
-    allowed(v, &["type", "text", "annotations"])?;
-    if v.at("type") != "text"
-        || v.get("annotations")
-            .is_some_and(|a| a.as_array().is_none_or(|a| !a.is_empty()))
-    {
-        return Err(unsupported(
-            "Interactions media/annotations require native passthrough",
-        ));
-    }
-    Ok(Content::Text(string(v, "text")?))
+fn part(v: Ref<'_>) -> Result<Content> {
+    let kind = match v.at("type").as_str() {
+        Some("text") => {
+            allowed(v, &["type", "text", "annotations"])?;
+            return Ok(Content::Text(super::super::media::cited_text(&string(v, "text")?, v.at("annotations"))?));
+        }
+        Some("image") => MediaKind::Image,
+        Some("audio") => MediaKind::Audio,
+        Some("video") => MediaKind::Video,
+        Some("document") => MediaKind::Document,
+        _ => return Err(unsupported("Interactions content type")),
+    };
+    allowed(v, &["type", "mime_type", "data", "uri"])?;
+    let mime = string(v, "mime_type")?;
+    let medium = match (v.get("data"), v.get("uri")) {
+        (Some(_), None) => Media {
+            kind,
+            mime_type: mime,
+            source: MediaSource::Base64 { data: string(v, "data")? },
+            filename: None,
+            detail: None,
+        },
+        (None, Some(_)) => Media::url(kind, &string(v, "uri")?, &mime)?,
+        _ => return Err(Error::Invalid("Interactions media requires one source".into())),
+    };
+    medium.validate()?;
+    Ok(Content::Media(medium))
 }
 fn parts(v: Ref<'_>) -> Result<Vec<Content>> {
     v.as_array()
         .ok_or_else(|| Error::Invalid("Interactions content must be array".into()))?
         .iter()
-        .map(text)
+        .map(part)
         .collect()
 }
 pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
@@ -54,6 +70,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
             "input",
             "system_instruction",
             "generation_config",
+            "response_format",
             "tools",
             "stream",
             "store",
@@ -94,7 +111,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
     } else if input.is_object() {
         r.messages.push(Message {
             role: "user".into(),
-            content: vec![text(input)?],
+            content: vec![part(input)?],
         });
     } else {
         let mut content_only = None;
@@ -102,13 +119,13 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
         for item in input.as_array().ok_or_else(|| {
             Error::Invalid("Interactions input must be string/object/array".into())
         })? {
-            let is_content = item.at("type") == "text";
+            let is_content = matches!(item.at("type").as_str(), Some("text" | "image" | "audio" | "video" | "document"));
             if content_only.is_some_and(|c| c != is_content) {
                 return Err(unsupported("mixed Interactions content and steps"));
             }
             content_only = Some(is_content);
             match item.at("type").as_str() {
-                Some("text") => content_parts.push(text(item)?),
+                _ if is_content => content_parts.push(part(item)?),
                 Some("user_input" | "model_output") => {
                     allowed(item, &["type", "content"])?;
                     r.messages.push(Message {
@@ -126,6 +143,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
                     r.messages.push(Message {
                         role: "assistant".into(),
                         content: vec![Content::ToolCall {
+                            thought_signature: None,
                             id: string(item, "id")?,
                             name: string(item, "name")?,
                             arguments: item.at("arguments").to_owned(),
@@ -134,12 +152,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
                 }
                 Some("function_result") => {
                     allowed(item, &["type", "call_id", "name", "result", "is_error"])?;
-                    if item
-                        .get("is_error")
-                        .is_some_and(|e| e.as_bool() != Some(false))
-                    {
-                        return Err(unsupported("Interactions error tool result"));
-                    }
+                    let is_error = opt_bool(item, "is_error")?.unwrap_or(false);
                     let result = item.at("result");
                     if !result.is_string() && !result.is_object() {
                         return Err(unsupported(
@@ -152,6 +165,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
                             id: string(item, "call_id")?,
                             name: item.get("name").map(|_| string(item, "name")).transpose()?,
                             result: result.to_owned(),
+                            is_error,
                         }],
                     });
                 }
@@ -207,6 +221,18 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
             });
         }
     }
+    if let Some(format) = v.get("response_format").filter(|f| !f.is_null()) {
+        allowed(format, &["type", "mime_type", "schema"])?;
+        match (format.at("type").as_str(), format.at("mime_type").as_str()) {
+            (Some("text"), Some("application/json")) => {
+                r.output_format = Some(if let Some(schema) = format.get("schema") {
+                    schema_format(schema, Ref::Compat(&Value::Null))?
+                } else { OutputFormat::JsonObject });
+            }
+            (Some("text"), Some("text/plain")) if format.get("schema").is_none() => {}
+            _ => return Err(unsupported("Interactions response format")),
+        }
+    }
     if let Some(tools) = v.get("tools") {
         for t in tools
             .as_array()
@@ -235,7 +261,7 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     let mut input = Vec::new();
     let mut system = Vec::new();
     for m in &r.messages {
-        if m.role == "system" {
+        if matches!(m.role.as_str(), "system" | "developer") {
             for c in &m.content {
                 if let Content::Text(t) = c {
                     system.push(t.as_str());
@@ -257,10 +283,26 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         for c in &m.content {
             match c {
                 Content::Text(t) => parts.push(json!({"type":"text","text":t})),
+                Content::Media(m) if m.detail.is_none() && m.filename.is_none() && !m.mime_type.is_empty() => {
+                    let kind = match m.kind {
+                        MediaKind::Image => "image",
+                        MediaKind::Audio => "audio",
+                        MediaKind::Video => "video",
+                        MediaKind::Document => "document",
+                    };
+                    let mut value = json!({"type":kind,"mime_type":m.mime_type});
+                    match &m.source {
+                        MediaSource::Url { url } => value["uri"] = json!(url),
+                        MediaSource::Base64 { data } => value["data"] = json!(data),
+                        _ => return Err(unsupported("provider-local Interactions file")),
+                    }
+                    parts.push(value);
+                }
                 Content::ToolCall {
                     id,
                     name,
                     arguments,
+                    ..
                 } => {
                     if m.role != "assistant" || !arguments.is_object() {
                         return Err(unsupported("invalid Interactions tool call"));
@@ -270,7 +312,7 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
                         json!({"type":"function_call","id":id,"name":name,"arguments":arguments}),
                     );
                 }
-                Content::ToolResult { id, name, result } => {
+                Content::ToolResult { id, name, result, is_error } => {
                     if !["tool", "user"].contains(&m.role.as_str())
                         || (!result.is_object() && !result.is_string())
                     {
@@ -280,6 +322,9 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
                     let mut v = json!({"type":"function_result","call_id":id,"result":result});
                     if let Some(name) = name {
                         v["name"] = json!(name);
+                    }
+                    if *is_error {
+                        v["is_error"] = json!(true);
                     }
                     input.push(v);
                 }
@@ -325,7 +370,16 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     if !g.as_object().expect("object").is_empty() {
         v["generation_config"] = g;
     }
+    if let Some(format) = &r.output_format {
+        v["response_format"] = json!({"type":"text","mime_type":"application/json"});
+        if let OutputFormat::JsonSchema { schema, .. } = format {
+            v["response_format"]["schema"] = schema.clone();
+        }
+    }
     if !r.tools.is_empty() {
+        if r.parallel_tool_calls == Some(false) || r.tools.iter().any(|t| t.strict == Some(true)) {
+            return Err(unsupported("Interactions route cannot enforce the requested tool constraints"));
+        }
         v["tools"] = json!(r.tools.iter().map(|t| json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters})).collect::<Vec<_>>());
     }
     Ok(v)

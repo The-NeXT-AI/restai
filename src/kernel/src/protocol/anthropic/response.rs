@@ -36,7 +36,7 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
     }
     let reason = wire_reason(c.reason)?;
     Ok({
-        json!({"id":c.id,"type":"message","role":"assistant","model":c.model,"content":super::request::anthropic_blocks(&c.content)?,"stop_reason":reason,"stop_sequence":null,"usage":{"input_tokens":c.usage.input,"output_tokens":c.usage.output}})
+        json!({"id":c.id,"type":"message","role":"assistant","model":c.model,"content":super::request::anthropic_blocks(&c.content)?,"stop_reason":reason,"stop_sequence":null,"usage":wire_usage(c.usage)})
     })
 }
 
@@ -69,5 +69,22 @@ pub(super) fn usage(v: Ref<'_>) -> Usage {
             .saturating_add(v.at("cache_creation_input_tokens").as_u64().unwrap_or(0))
             .saturating_add(v.at("cache_read_input_tokens").as_u64().unwrap_or(0)),
         output: v.at("output_tokens").as_u64().unwrap_or(0),
+        cached_input: v.at("cache_read_input_tokens").as_u64(),
+        cache_write_input: v.at("cache_creation_input_tokens").as_u64(),
+        reasoning_output: None,
     }
+}
+
+pub(super) fn wire_usage(usage: Usage) -> Value {
+    let input = usage.input
+        .saturating_sub(usage.cached_input.unwrap_or(0))
+        .saturating_sub(usage.cache_write_input.unwrap_or(0));
+    let mut value = json!({"input_tokens":input,"output_tokens":usage.output});
+    if let Some(n) = usage.cached_input {
+        value["cache_read_input_tokens"] = json!(n);
+    }
+    if let Some(n) = usage.cache_write_input {
+        value["cache_creation_input_tokens"] = json!(n);
+    }
+    value
 }

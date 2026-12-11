@@ -32,10 +32,7 @@ fn fixture_response(name: &str, tools: bool) {
     assert_eq!(c.model, "fixture-model");
     assert_eq!(
         c.usage,
-        sdk::protocol::Usage {
-            input: 11,
-            output: 7
-        }
+        sdk::protocol::Usage::new(11, 7)
     );
     assert_eq!(
         c.reason,
@@ -49,11 +46,13 @@ fn fixture_response(name: &str, tools: bool) {
         vec![
             Content::Text(f["expected"]["text"].as_str().unwrap().into()),
             Content::ToolCall {
+                thought_signature: None,
                 id: "call_weather".into(),
                 name: "weather".into(),
                 arguments: json!({"city":"上海","days":2}),
             },
             Content::ToolCall {
+                thought_signature: None,
                 id: "call_clock".into(),
                 name: "clock".into(),
                 arguments: json!({}),
@@ -125,13 +124,21 @@ fn malformed_request(name: &str) {
         "openai-responses" => "/max_output_tokens",
         _ => "/generation_config/max_output_tokens",
     };
-    for bad in [json!(0), json!(-1), json!(1.5), json!("64"), Value::Null] {
+    for bad in [json!(0), json!(-1), json!(1.5), json!("64")] {
         let mut v = f["request"].clone();
         *v.pointer_mut(pointer).unwrap() = bad;
         assert!(
             decode_request(name, &v).is_err(),
             "{name}: invalid limit {v}"
         );
+    }
+    let mut nullable = f["request"].clone();
+    *nullable.pointer_mut(pointer).unwrap() = Value::Null;
+    let result = decode_request(name, &nullable);
+    if name == "anthropic" {
+        assert!(result.is_err(), "Messages requires a token limit");
+    } else {
+        assert_eq!(result.unwrap().max_tokens, None, "{name}: optional token limit");
     }
 }
 macro_rules! provider {
@@ -252,6 +259,7 @@ fn official_tool_histories_cross_every_compiled_pair() {
                         id,
                         name,
                         arguments,
+                        ..
                     } = c
                     {
                         Some((id, name, arguments))

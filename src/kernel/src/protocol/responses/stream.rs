@@ -22,10 +22,17 @@ fn index(v: Ref<'_>, k: &str) -> Result<usize> {
     }
     Ok(n)
 }
+fn arguments_match(left: &str, right: &str) -> Result<bool> {
+    if left == right {
+        return Ok(true);
+    }
+    Ok(crate::json::from_str::<Value>(left)? == crate::json::from_str::<Value>(right)?)
+}
 struct TrackedPart {
     value: Content,
     text_done: bool,
     part_done: bool,
+    annotations: Vec<Value>,
 }
 struct TrackedItem {
     id: String,
@@ -44,6 +51,7 @@ impl TrackedItem {
                 return Err(invalid("Responses arguments must be object"));
             }
             Ok(vec![Content::ToolCall {
+                thought_signature: None,
                 id: id.clone(),
                 name: name.clone(),
                 arguments,
@@ -60,7 +68,7 @@ impl TrackedItem {
             Ok(v.at("type") == "function_call"
                 && string(v, "call_id")? == id
                 && string(v, "name")? == name
-                && string(v, "arguments")? == self.args)
+                && arguments_match(string(v, "arguments")?, &self.args)?)
         } else if self.reasoning {
             if v.at("type") != "reasoning" {
                 return Ok(false);
@@ -277,6 +285,7 @@ impl StreamDecoder for Decoder {
                     )?;
                     if let Some((id, name)) = &call {
                         out.push(Delta::ToolStart {
+                            thought_signature: None,
                             index: i,
                             id: id.clone(),
                             name: name.clone(),
@@ -311,6 +320,7 @@ impl StreamDecoder for Decoder {
                         value: content,
                         text_done: false,
                         part_done: false,
+                        annotations: Vec::new(),
                     });
                 }
                 "response.output_text.delta" | "response.refusal.delta" => {
@@ -359,18 +369,56 @@ impl StreamDecoder for Decoder {
                     }
                     part.text_done = true;
                 }
+                "response.output_text.annotation.added" => {
+                    let p = index(v, "content_index")?;
+                    let annotation_index = index(v, "annotation_index")?;
+                    let annotation = v.at("annotation");
+                    let suffix = super::super::media::cited_text(
+                        "",
+                        Ref::Compat(&json!([annotation.to_owned()])),
+                    )?;
+                    self.retain(suffix.len())?;
+                    let part = self.item(v)?.parts.get_mut(p)
+                        .ok_or_else(|| invalid("unknown Responses annotated part"))?;
+                    if part.part_done || !matches!(part.value, Content::Text(_))
+                        || annotation_index != part.annotations.len()
+                    {
+                        return Err(invalid("invalid Responses annotation position"));
+                    }
+                    part.annotations.push(annotation.to_owned());
+                }
                 "response.content_part.done" => {
                     let p = index(v, "content_index")?;
-                    let content = super::super::media::decode_openai(v.at("part"))?;
-                    let part = self
-                        .item(v)?
-                        .parts
-                        .get_mut(p)
+                    let raw = v.at("part");
+                    let content = super::super::media::decode_openai(raw)?;
+                    let part = self.item(v)?.parts.get_mut(p)
                         .ok_or_else(|| invalid("unknown Responses done part"))?;
-                    if !part.text_done || part.part_done || part.value != content {
+                    if !part.text_done || part.part_done {
                         return Err(invalid("Responses content_part.done mismatch"));
                     }
+                    let mut citation_size = 0;
+                    match (&part.value, &content) {
+                        (Content::Text(text), Content::Text(full)) if raw.at("text").as_str() == Some(text) => {
+                            let annotations = raw.at("annotations").as_array();
+                            if part.annotations.iter().enumerate().any(|(i, value)| {
+                                annotations.as_ref().and_then(|a| a.get(i))
+                                    .is_none_or(|annotation| annotation.to_owned() != *value)
+                            }) {
+                                return Err(invalid("Responses final annotations mismatch"));
+                            }
+                            let suffix = &full[text.len()..];
+                            if !suffix.is_empty() {
+                                citation_size = suffix.len();
+                                out.push(Delta::Text(suffix.into()));
+                            }
+                        }
+                        (existing, completed) if existing == completed => {}
+                        _ => return Err(invalid("Responses content_part.done mismatch")),
+                    }
+                    part.value = content;
                     part.part_done = true;
+                    self.retain(citation_size)?;
+                    self.content |= citation_size > 0;
                 }
                 "response.reasoning_summary_part.added" => {
                     let p = index(v, "summary_index")?;
@@ -392,6 +440,7 @@ impl StreamDecoder for Decoder {
                         },
                         text_done: false,
                         part_done: false,
+                        annotations: Vec::new(),
                     });
                 }
                 "response.reasoning_summary_text.delta" => {
@@ -465,13 +514,25 @@ impl StreamDecoder for Decoder {
                     });
                 }
                 "response.function_call_arguments.done" => {
+                    let arguments = string(v, "arguments")?;
+                    let i = index(v, "output_index")?;
                     let item = self.item(v)?;
-                    if item.call.is_none() || item.args_done || string(v, "arguments")? != item.args
-                    {
+                    if item.call.is_none() || item.args_done {
+                        return Err(invalid("Responses arguments.done mismatch"));
+                    }
+                    let final_only = item.args.is_empty();
+                    if final_only {
+                        item.args.push_str(arguments);
+                    } else if !arguments_match(arguments, &item.args)? {
                         return Err(invalid("Responses arguments.done mismatch"));
                     }
                     item.content()?;
                     item.args_done = true;
+                    if final_only {
+                        self.retain(arguments.len())?;
+                        self.content = true;
+                        out.push(Delta::ToolArguments { index: i, json: arguments.into() });
+                    }
                 }
                 "response.output_item.done" => {
                     let item = self.item(v)?;
@@ -759,7 +820,7 @@ impl StreamEncoder for Encoder {
                 all.push_str(&text);
                 out.push(self.event(&format!("response.{kind}.delta"),json!({"item_id":format!("msg_{}_{}",self.id,index),"output_index":index,"content_index":0,"delta":text}))?);
             }
-            Delta::ToolStart { index, id, name } => {
+            Delta::ToolStart { index, id, name, .. } => {
                 if !self.started
                     || self.reason.is_some()
                     || self.tools.contains_key(&index)
@@ -776,6 +837,7 @@ impl StreamEncoder for Encoder {
                 self.items.push(Item {
                     output_index: i,
                     part: Content::ToolCall {
+                        thought_signature: None,
                         id,
                         name,
                         arguments: json!({}),
@@ -854,6 +916,7 @@ impl StreamEncoder for Encoder {
                                 return Err(invalid("Responses tool args must be object"));
                             }
                             canonical.push(Content::ToolCall {
+                                thought_signature: None,
                                 id,
                                 name,
                                 arguments,

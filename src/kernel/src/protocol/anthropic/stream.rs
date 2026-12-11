@@ -82,7 +82,7 @@ impl Decoder {
             return Err(Error::Limit("stream tool state"));
         }
         self.tools.insert(index, true);
-        out.push(Delta::ToolStart { index, id, name });
+        out.push(Delta::ToolStart { index, id, name, thought_signature: None });
         Ok(())
     }
 }
@@ -271,6 +271,8 @@ impl Decoder {
                 if let Some(n) = v.at("usage").at("output_tokens").as_u64() {
                     self.usage.output = n;
                 }
+                self.usage.cache_write_input = v.at("usage").at("cache_creation_input_tokens").as_u64().or(self.usage.cache_write_input);
+                self.usage.cached_input = v.at("usage").at("cache_read_input_tokens").as_u64().or(self.usage.cached_input);
                 out.push(Delta::Usage(self.usage));
                 if let Some(s) = v.at("delta").at("stop_reason").as_str() {
                     if self.finished {
@@ -570,7 +572,7 @@ impl StreamEncoder for Encoder {
                 }
                 self.usage = usage;
 
-                out.push(Self::anthropic("message_start",json!({"message":{"id":self.id,"type":"message","role":"assistant","model":self.model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":usage.input,"output_tokens":0}}}))?);
+                out.push(Self::anthropic("message_start",json!({"message":{"id":self.id,"type":"message","role":"assistant","model":self.model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":super::response::wire_usage(Usage { output: 0, ..usage })}}))?);
             }
             Delta::Heartbeat => {
                 out.push(Event {
@@ -649,7 +651,7 @@ impl StreamEncoder for Encoder {
                     "target protocol has no lossless refusal delta".into(),
                 ));
             }
-            Delta::ToolStart { index, id, name } => {
+            Delta::ToolStart { index, id, name, .. } => {
                 if !self.started
                     || self.reason.is_some()
                     || self.tools.contains_key(&index)
@@ -707,7 +709,7 @@ impl StreamEncoder for Encoder {
                         out.push(Self::anthropic("content_block_stop", json!({"index":b}))?);
                     }
                 }
-                out.push(Self::anthropic("message_delta",json!({"delta":{"stop_reason":super::response::wire_reason(reason)?,"stop_sequence":null},"usage":{"input_tokens":self.usage.input,"output_tokens":self.usage.output}}))?);
+                out.push(Self::anthropic("message_delta",json!({"delta":{"stop_reason":super::response::wire_reason(reason)?,"stop_sequence":null},"usage":super::response::wire_usage(self.usage)}))?);
                 out.push(Self::anthropic("message_stop", json!({}))?);
 
                 self.ended = true;

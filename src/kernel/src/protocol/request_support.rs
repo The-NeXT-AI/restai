@@ -1,4 +1,4 @@
-use super::{Content, GenerateRequest, Tool};
+use super::{Content, GenerateRequest, OutputFormat, Tool};
 use crate::json::{Array, Ref};
 use crate::{Error, Result};
 use serde_json::Value;
@@ -15,6 +15,8 @@ pub(super) fn base(v: Ref<'_>) -> GenerateRequest {
         stop: Vec::new(),
         tools: Vec::new(),
         tool_choice: None,
+        parallel_tool_calls: None,
+        output_format: None,
         include_usage: false,
         reasoning: None,
     }
@@ -24,6 +26,9 @@ pub(super) fn validate(r: GenerateRequest, v: Ref<'_>) -> Result<GenerateRequest
     if r.max_tokens == Some(0) {
         return Err(Error::Invalid("token limit must be positive".into()));
     }
+    if r.stop.len() > 64 || r.stop.iter().any(|stop| stop.is_empty() || stop.len() > 4096) {
+        return Err(Error::Invalid("invalid stop sequences".into()));
+    }
     for m in &r.messages {
         for c in &m.content {
             match c {
@@ -31,6 +36,7 @@ pub(super) fn validate(r: GenerateRequest, v: Ref<'_>) -> Result<GenerateRequest
                     id,
                     name,
                     arguments,
+                    ..
                 } => {
                     if m.role != "assistant" {
                         return Err(Error::Invalid(
@@ -82,6 +88,7 @@ pub(super) fn tool(v: Ref<'_>, key: &str) -> Result<Tool> {
     }
     let description = v
         .get("description")
+        .filter(|v| !v.is_null())
         .map(|v| {
             v.as_str()
                 .map(str::to_owned)
@@ -91,6 +98,7 @@ pub(super) fn tool(v: Ref<'_>, key: &str) -> Result<Tool> {
         .unwrap_or_default();
     let parameters = v
         .get(key)
+        .filter(|v| !v.is_null())
         .map(Ref::to_owned)
         .unwrap_or_else(|| json!({"type":"object","properties":{}}));
     if !parameters.is_object() {
@@ -102,6 +110,7 @@ pub(super) fn tool(v: Ref<'_>, key: &str) -> Result<Tool> {
         name,
         description,
         parameters,
+        strict: opt_bool(v, "strict")?,
     })
 }
 pub(super) fn unsupported(s: impl Into<String>) -> Error {
@@ -137,13 +146,15 @@ pub(super) fn texts(v: Ref<'_>) -> Result<Vec<Content>> {
                     "only text/tool content is supported for cross-protocol conversion",
                 ));
             }
-            allowed(p, &["type", "text"])?;
+            allowed(p, &["type", "text", "cache_control"])?;
+            check_cache_control(p)?;
             Ok(Content::Text(string(p, "text")?))
         })
         .collect()
 }
 pub(super) fn opt_u64(v: Ref<'_>, key: &str) -> Result<Option<u64>> {
     v.get(key)
+        .filter(|v| !v.is_null())
         .map(|n| {
             n.as_u64()
                 .ok_or_else(|| Error::Invalid(format!("{key} must be unsigned integer")))
@@ -152,6 +163,7 @@ pub(super) fn opt_u64(v: Ref<'_>, key: &str) -> Result<Option<u64>> {
 }
 pub(super) fn opt_f64(v: Ref<'_>, key: &str) -> Result<Option<f64>> {
     v.get(key)
+        .filter(|v| !v.is_null())
         .map(|n| {
             n.as_f64()
                 .ok_or_else(|| Error::Invalid(format!("{key} must be number")))
@@ -183,4 +195,174 @@ pub(super) fn validate_choice(v: &Value) -> Result<()> {
 
 pub(super) fn allowed_owned(v: &Value, keys: &[&str]) -> Result<()> {
     allowed(Ref::Compat(v), keys)
+}
+
+pub(super) fn opt_bool(v: Ref<'_>, key: &str) -> Result<Option<bool>> {
+    v.get(key)
+        .filter(|flag| !flag.is_null())
+        .map(|flag| flag.as_bool().ok_or_else(|| Error::Invalid(format!("{key} must be boolean"))))
+        .transpose()
+}
+
+pub(super) fn check_metadata(v: Ref<'_>) -> Result<()> {
+    if v.get("metadata").is_some_and(|m| !m.is_null() && !m.is_object()) {
+        return Err(Error::Invalid("metadata must be an object".into()));
+    }
+    Ok(())
+}
+
+pub(super) fn check_cache_control(v: Ref<'_>) -> Result<()> {
+    let Some(cache) = v.get("cache_control").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    allowed(cache, &["type", "ttl"])?;
+    if cache.at("type") != "ephemeral"
+        || cache.get("ttl").is_some_and(|ttl| !matches!(ttl.as_str(), Some("5m" | "1h")))
+    {
+        return Err(Error::Invalid("invalid cache_control".into()));
+    }
+    Ok(())
+}
+
+pub(super) fn schema_format(schema: Ref<'_>, descriptor: Ref<'_>) -> Result<OutputFormat> {
+    if !schema.is_object() {
+        return Err(Error::Invalid("output JSON schema must be an object".into()));
+    }
+    let optional_string = |key| {
+        descriptor.get(key).filter(|v| !v.is_null()).map(|_| string(descriptor, key)).transpose()
+    };
+    Ok(OutputFormat::JsonSchema {
+        name: optional_string("name")?,
+        description: optional_string("description")?,
+        schema: schema.to_owned(),
+        strict: opt_bool(descriptor, "strict")?,
+    })
+}
+
+pub(super) fn decode_format(v: Ref<'_>, chat: bool) -> Result<Option<OutputFormat>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    match v.at("type").as_str() {
+        Some("text" | "json_object") => {
+            allowed(v, &["type"])?;
+            Ok((v.at("type") == "json_object").then_some(OutputFormat::JsonObject))
+        }
+        Some("json_schema") => {
+            let descriptor = if chat {
+                allowed(v, &["type", "json_schema"])?;
+                allowed(v.at("json_schema"), &["name", "description", "schema", "strict"])?;
+                v.at("json_schema")
+            } else {
+                allowed(v, &["type", "name", "description", "schema", "strict"])?;
+                v
+            };
+            schema_format(descriptor.at("schema"), descriptor).map(Some)
+        }
+        _ => Err(unsupported("unknown structured output format")),
+    }
+}
+
+pub(super) fn encode_openai_format(format: &OutputFormat, chat: bool) -> Value {
+    match format {
+        OutputFormat::JsonObject => json!({"type":"json_object"}),
+        OutputFormat::JsonSchema { name, description, schema, strict } => {
+            let mut descriptor = json!({
+                "name": name.as_deref().unwrap_or("response"),
+                "schema": schema,
+            });
+            if let Some(description) = description {
+                descriptor["description"] = json!(description);
+            }
+            if let Some(strict) = strict {
+                descriptor["strict"] = json!(strict);
+            }
+            if chat {
+                json!({"type":"json_schema","json_schema":descriptor})
+            } else {
+                descriptor["type"] = json!("json_schema");
+                descriptor
+            }
+        }
+    }
+}
+
+pub(super) fn restrict_tools(r: &mut GenerateRequest, mode: &str, names: &[String]) -> Result<()> {
+    if names.is_empty() || !matches!(mode, "auto" | "required" | "any")
+        || names.iter().any(|name| !r.tools.iter().any(|tool| tool.name == *name))
+    {
+        return Err(Error::Invalid("invalid allowed tools".into()));
+    }
+    r.tools.retain(|tool| names.contains(&tool.name));
+    r.tool_choice = Some(match (mode, names) {
+        ("auto", _) => json!("auto"),
+        (_, [name]) => json!({"type":"function","function":{"name":name}}),
+        _ => json!("required"),
+    });
+    Ok(())
+}
+
+pub(super) fn set_openai_tool_choice(
+    r: &mut GenerateRequest, choice: Ref<'_>, chat: bool,
+) -> Result<()> {
+    if choice.is_null() {
+        return Ok(());
+    }
+    if choice.at("type") == "allowed_tools" {
+        let subset = if chat {
+            allowed(choice, &["type", "allowed_tools"])?;
+            allowed(choice.at("allowed_tools"), &["mode", "tools"])?;
+            choice.at("allowed_tools")
+        } else {
+            allowed(choice, &["type", "mode", "tools"])?;
+            choice
+        };
+        let names = array(subset, "tools")?.iter().map(|tool| {
+            allowed(tool, &["type", "name"])?;
+            if tool.at("type") != "function" {
+                return Err(unsupported("allowed provider tool"));
+            }
+            string(tool, "name")
+        }).collect::<Result<Vec<_>>>()?;
+        return restrict_tools(r, &string(subset, "mode")?, &names);
+    }
+    let canonical = if !chat && choice.is_object() {
+        allowed(choice, &["type", "name"])?;
+        if choice.at("type") != "function" {
+            return Err(unsupported("non-function tool choice"));
+        }
+        json!({"type":"function","function":{"name":string(choice, "name")?}})
+    } else {
+        choice.to_owned()
+    };
+    validate_choice(&canonical)?;
+    r.tool_choice = Some(canonical);
+    Ok(())
+}
+
+pub(super) fn render_tool_result(value: &Value, is_error: bool) -> Value {
+    if is_error {
+        json!({"status":"error","output":value})
+    } else {
+        value.clone()
+    }
+}
+
+pub(super) fn tool_result_text(value: &Value, is_error: bool) -> Result<String> {
+    let plain = value.as_str().map(str::to_owned).or_else(|| {
+        let parts = value.as_array()?;
+        parts.iter().map(|part| {
+            if !matches!(part.get("type").and_then(Value::as_str), Some("text" | "input_text" | "output_text")) {
+                return None;
+            }
+            part.get("text").and_then(Value::as_str)
+        }).collect::<Option<Vec<_>>>().map(|parts| parts.join("\n"))
+    });
+    if let Some(text) = plain {
+        if is_error {
+            return crate::json::to_string(&render_tool_result(&Value::String(text), true));
+        }
+        return Ok(text);
+    }
+    crate::json::to_string(&render_tool_result(value, is_error))
 }

@@ -21,6 +21,8 @@ pub enum Delta {
         index: usize,
         id: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
     },
     ToolArguments {
         index: usize,

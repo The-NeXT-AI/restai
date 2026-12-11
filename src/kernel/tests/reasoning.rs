@@ -22,10 +22,7 @@ fn start() -> Delta {
     Delta::Start {
         id: "c".into(),
         model: "m".into(),
-        usage: Usage {
-            input: 3,
-            output: 0,
-        },
+        usage: Usage::new(3, 0),
     }
 }
 fn sequence() -> Vec<Delta> {
@@ -39,6 +36,7 @@ fn sequence() -> Vec<Delta> {
         Delta::ReasoningEnd,
         Delta::Text("visible two".into()),
         Delta::ToolStart {
+            thought_signature: None,
             index: 0,
             id: "call".into(),
             name: "f".into(),
@@ -47,10 +45,7 @@ fn sequence() -> Vec<Delta> {
             index: 0,
             json: "{}".into(),
         },
-        Delta::Usage(Usage {
-            input: 3,
-            output: 7,
-        }),
+        Delta::Usage(Usage::new(3, 7)),
         Delta::Finish(StopReason::ToolCalls),
         Delta::End,
     ]

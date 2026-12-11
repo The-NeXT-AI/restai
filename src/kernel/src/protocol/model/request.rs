@@ -21,11 +21,15 @@ pub enum Content {
         id: String,
         name: String,
         arguments: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
     },
     ToolResult {
         id: String,
         name: Option<String>,
         result: Value,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_error: bool,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +44,20 @@ pub struct Tool {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OutputFormat {
+    JsonObject,
+    JsonSchema {
+        name: Option<String>,
+        description: Option<String>,
+        schema: Value,
+        strict: Option<bool>,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +77,21 @@ pub struct GenerateRequest {
     #[serde(default)]
     pub tools: Vec<Tool>,
     pub tool_choice: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<OutputFormat>,
     #[serde(default)]
     pub include_usage: bool,
+}
+
+pub(crate) fn thought_signature(value: crate::json::Ref<'_>) -> crate::Result<Option<String>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let signature = value.as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 65_536)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')))
+        .ok_or_else(|| crate::Error::Invalid("invalid Google thought signature".into()))?;
+    Ok(Some(signature.into()))
 }

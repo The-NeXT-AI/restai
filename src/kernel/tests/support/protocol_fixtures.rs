@@ -96,7 +96,7 @@ pub fn snapshot(deltas: Vec<Delta>) -> Snapshot {
                 out.usage = usage;
             }
             Delta::Text(t) => out.text.push_str(&t),
-            Delta::ToolStart { index, id, name } => {
+            Delta::ToolStart { index, id, name, .. } => {
                 assert!(calls.insert(index, (id, name, String::new())).is_none());
             }
             Delta::ToolArguments { index, json } => calls
@@ -127,10 +127,7 @@ pub fn assert_snapshot(actual: &Snapshot, tools: bool) {
     assert_eq!(actual.text, f["expected"]["text"].as_str().unwrap());
     assert_eq!(
         actual.usage,
-        Usage {
-            input: 11,
-            output: 7
-        }
+        Usage::new(11, 7)
     );
     assert_eq!(
         actual.reason,

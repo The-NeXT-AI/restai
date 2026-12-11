@@ -13,6 +13,7 @@ use std::io::Write;
 pub struct Decoder {
     reasoning_open: bool,
     content_seen: bool,
+    annotations: Vec<Value>,
     observe_content: bool,
     billing: Option<crate::billing::BillingRecord>,
     billing_final: bool,
@@ -30,6 +31,7 @@ impl Decoder {
         Self {
             reasoning_open: false,
             content_seen: false,
+            annotations: Vec::new(),
             observe_content: false,
             billing: None,
             billing_final: false,
@@ -63,19 +65,19 @@ impl Decoder {
             });
         }
     }
-    fn tool(&mut self, index: usize, id: String, name: String, out: &mut Output<'_>) -> Result<()> {
+    fn tool(&mut self, index: usize, id: String, name: String, thought_signature: Option<String>, out: &mut Output<'_>) -> Result<()> {
         if id.is_empty() || name.is_empty() || id.len() > 512 || name.len() > 256 {
             return Err(Error::Limit("tool metadata"));
         }
         if self.tools.contains_key(&index) {
             return Err(protocol("duplicate tool start"));
         }
-        self.retained = self.retained.saturating_add(id.len() + name.len());
+        self.retained = self.retained.saturating_add(id.len() + name.len() + thought_signature.as_ref().map_or(0, String::len));
         if self.tools.len() >= 128 || self.retained > self.max {
             return Err(Error::Limit("stream tool state"));
         }
         self.tools.insert(index, true);
-        out.push(Delta::ToolStart { index, id, name });
+        out.push(Delta::ToolStart { index, id, name, thought_signature });
         Ok(())
     }
 }
@@ -123,9 +125,6 @@ impl Decoder {
             let d = choice.at("delta");
             if let Some(fields) = d.as_object() {
                 for key in fields.keys() {
-                    if key == "annotations" && super::empty_annotations(d.at(key)) {
-                        continue;
-                    }
                     if ![
                         "role",
                         "content",
@@ -134,6 +133,7 @@ impl Decoder {
                         "reasoning_content",
                         "reasoning",
                         "reasoning_details",
+                        "annotations",
                     ]
                     .contains(&key)
                     {
@@ -192,6 +192,20 @@ impl Decoder {
                     out.text(text);
                 }
             }
+            if let Some(annotations) = d.get("annotations").filter(|a| !a.is_null()) {
+                let annotations = annotations.as_array().ok_or_else(|| protocol("annotations must be array"))?;
+                if (self.finished && !annotations.is_empty()) || self.annotations.len() + annotations.len() > 128 {
+                    return Err(protocol("invalid streaming annotation position or count"));
+                }
+                for annotation in annotations {
+                    let bytes = crate::json::to_vec(&annotation)?.len();
+                    self.retained = self.retained.saturating_add(bytes);
+                    if self.retained > self.max {
+                        return Err(Error::Limit("stream annotation state"));
+                    }
+                    self.annotations.push(annotation.to_owned());
+                }
+            }
             if let Some(calls) = d.at("tool_calls").as_array() {
                 if self.finished {
                     return Err(protocol("tool delta after finish_reason"));
@@ -208,6 +222,7 @@ impl Decoder {
                             string(call, "id").map_err(|e| protocol(e.to_string()))?,
                             string(call.at("function"), "name")
                                 .map_err(|e| protocol(e.to_string()))?,
+                            super::google_tool_signature(call)?,
                             out,
                         )?;
                     } else if call.get("id").is_some_and(|v| !v.is_null())
@@ -232,15 +247,18 @@ impl Decoder {
                 if self.finished {
                     return Err(protocol("duplicate finish_reason"));
                 }
+                let annotations = Value::Array(std::mem::take(&mut self.annotations));
+                let suffix = super::super::media::cited_text("", Ref::Compat(&annotations))?;
+                if !suffix.is_empty() {
+                    self.content_seen = true;
+                    out.push(Delta::Text(suffix));
+                }
                 self.finished = true;
                 out.push(Delta::Finish(super::response::parse_reason(reason)?));
             }
         }
         if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
-            self.usage = Usage {
-                input: u.at("prompt_tokens").as_u64().unwrap_or(0),
-                output: u.at("completion_tokens").as_u64().unwrap_or(0),
-            };
+            self.usage = super::response::usage(u);
             out.push(Delta::Usage(self.usage));
         }
 
@@ -553,7 +571,7 @@ impl StreamEncoder for Encoder {
                 }
                 out.push(self.chat(json!({"refusal":t}), Value::Null)?);
             }
-            Delta::ToolStart { index, id, name } => {
+            Delta::ToolStart { index, id, name, thought_signature } => {
                 if !self.started
                     || self.reason.is_some()
                     || self.tools.contains_key(&index)
@@ -561,8 +579,10 @@ impl StreamEncoder for Encoder {
                 {
                     return Err(protocol("invalid ToolStart"));
                 }
-                self.retain(id.len() + name.len())?;
-                out.push(self.chat(json!({"tool_calls":[{"index":index,"id":id,"type":"function","function":{"name":name,"arguments":""}}]}),Value::Null)?);
+                self.retain(id.len() + name.len() + thought_signature.as_ref().map_or(0, String::len))?;
+                let mut call = json!({"index":index,"id":id,"type":"function","function":{"name":name,"arguments":""}});
+                super::attach_google_tool_signature(&mut call, thought_signature.as_deref());
+                out.push(self.chat(json!({"tool_calls":[call]}), Value::Null)?);
 
                 self.tools.insert(index, ToolState { args_seen: false });
             }
@@ -589,7 +609,7 @@ impl StreamEncoder for Encoder {
             Delta::End => {
                 self.reason.ok_or_else(|| protocol("End without Finish"))?;
                 if self.include_usage {
-                    out.push(Event::json(None,&json!({"id":self.id,"object":"chat.completion.chunk","created":self.created,"model":self.model,"choices":[],"usage":{"prompt_tokens":self.usage.input,"completion_tokens":self.usage.output,"total_tokens":self.usage.total()}}))?);
+                    out.push(Event::json(None,&json!({"id":self.id,"object":"chat.completion.chunk","created":self.created,"model":self.model,"choices":[],"usage":super::response::wire_usage(self.usage)}))?);
                 }
                 out.push(Event::data("[DONE]"));
 

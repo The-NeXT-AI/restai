@@ -183,10 +183,7 @@ fn responses_cached_tokens_above_input_count_as_uncached_input() {
     let c = a.decode_response(v.clone()).unwrap();
     assert_eq!(
         c.usage,
-        Usage {
-            input: 16979,
-            output: 54
-        }
+        Usage { cached_input: Some(14933), ..Usage::new(16979, 54) }
     );
     let mut b = Default::default();
     a.observe_usage(&mut b, &serde_json::to_vec(&v).unwrap())
@@ -207,10 +204,7 @@ fn responses_final_usage_and_incomplete_are_normalized() {
     assert_eq!(c.reason, StopReason::Length);
     assert_eq!(
         c.usage,
-        Usage {
-            input: 2,
-            output: 3
-        }
+        Usage { cached_input: Some(1), ..Usage::new(2, 3) }
     );
     let mut b = Default::default();
     a.observe_usage(&mut b, &serde_json::to_vec(&v).unwrap())
@@ -232,11 +226,13 @@ fn responses_stream_preserves_text_parallel_tools_and_terminal_usage() {
         },
         Delta::Text("hello".into()),
         Delta::ToolStart {
+            thought_signature: None,
             index: 2,
             id: "c2".into(),
             name: "f".into(),
         },
         Delta::ToolStart {
+            thought_signature: None,
             index: 3,
             id: "c3".into(),
             name: "g".into(),
@@ -254,10 +250,7 @@ fn responses_stream_preserves_text_parallel_tools_and_terminal_usage() {
             json: "1}".into(),
         },
         Delta::Finish(StopReason::ToolCalls),
-        Delta::Usage(Usage {
-            input: 3,
-            output: 4,
-        }),
+        Delta::Usage(Usage::new(3, 4)),
         Delta::End,
     ];
     let mut events = Vec::new();
@@ -282,10 +275,7 @@ fn responses_stream_preserves_text_parallel_tools_and_terminal_usage() {
     );
     assert!(output.iter().any(|d| matches!(
         d,
-        Delta::Usage(Usage {
-            input: 3,
-            output: 4
-        })
+        Delta::Usage(Usage { input: 3, output: 4, .. })
     )));
     assert!(decoder.finish().is_ok());
     assert!(decoder.is_complete());
@@ -353,6 +343,8 @@ fn can_construct_media_requests_without_wire_json() {
         stop: vec![],
         tools: vec![],
         tool_choice: None,
+        parallel_tool_calls: None,
+        output_format: None,
         include_usage: false,
     };
 }
@@ -484,6 +476,7 @@ fn responses_no_argument_tools_have_consistent_deltas_done_and_terminal() {
             usage: Usage::default(),
         },
         Delta::ToolStart {
+            thought_signature: None,
             index: 7,
             id: "c".into(),
             name: "f".into(),
