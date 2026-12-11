@@ -707,8 +707,7 @@ fn finish_reasons_have_exact_wire_mappings_or_explicit_rejection() {
             StopReason::ContentFilter,
         ] {
             c.reason = reason;
-            let allowed = !((name == "anthropic" && reason == StopReason::ContentFilter)
-                || (name == "gemini-interactions" && reason != StopReason::Stop));
+            let allowed = name != "gemini-interactions" || reason == StopReason::Stop;
             let result = a.encode_response(&c);
             if !allowed {
                 assert!(result.is_err(), "{name} {reason:?}");
@@ -721,6 +720,7 @@ fn finish_reasons_have_exact_wire_mappings_or_explicit_rejection() {
                 ("openai", StopReason::Length) => "length",
                 ("openai", _) => "content_filter",
                 ("anthropic", StopReason::Stop) => "end_turn",
+                ("anthropic", StopReason::ContentFilter) => "refusal",
                 ("anthropic", _) => "max_tokens",
                 ("gemini", StopReason::Stop) => "STOP",
                 ("gemini", StopReason::Length) => "MAX_TOKENS",
@@ -791,7 +791,7 @@ fn refusals_only_cross_protocols_with_equivalent_refusal_content() {
     {
         let a = protocol::builtin_adapter(name).unwrap();
         let result = a.encode_response(&c);
-        if matches!(name, "openai" | "openai-responses") {
+        if matches!(name, "openai" | "openai-responses" | "anthropic") {
             assert_eq!(
                 a.decode_response(result.unwrap()).unwrap().content,
                 c.content

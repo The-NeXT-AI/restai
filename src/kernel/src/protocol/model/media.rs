@@ -211,8 +211,53 @@ fn inline(kind: MediaKind, mime: &str, data: &str) -> Result<Content> {
     m.validate()?;
     Ok(Content::Media(m))
 }
-/// Render web citations in the answer for protocols without a portable annotation field.
-/// Keep URL metadata separate from the answer until the source text is complete.
+/// Validate and normalize Responses annotations and Chat's nested URL-citation shape.
+pub(crate) fn annotations(value: Ref<'_>) -> Result<Vec<serde_json::Value>> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let list = value.as_array()
+        .ok_or_else(|| Error::Protocol("text annotations must be an array".into()))?;
+    if list.len() > 128 {
+        return Err(Error::Limit("text annotations"));
+    }
+    let mut output = Vec::new();
+    for annotation in list {
+        let typ = annotation.at("type");
+        if typ == "url_citation" {
+            let citation = annotation.get("url_citation").unwrap_or(annotation);
+            let raw_url = string(citation, "url")?;
+            let parsed = url::Url::parse(raw_url)
+                .map_err(|_| Error::Protocol("invalid citation URL".into()))?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none()
+                || !parsed.username().is_empty() || parsed.password().is_some()
+                || raw_url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(Error::Protocol("invalid citation URL".into()));
+            }
+            let mut data = citation.to_owned();
+            data["type"] = serde_json::json!("url_citation");
+            output.push(data);
+        } else if matches!(typ.as_str(), Some("file_citation" | "container_file_citation" | "file_path")) {
+            string(annotation, "file_id")?;
+            output.push(annotation.to_owned());
+        }
+    }
+    Ok(output)
+}
+
+pub(crate) fn push_annotations(
+    output: &mut Vec<Content>,
+    value: Ref<'_>,
+) -> Result<()> {
+    let annotations = annotations(value)?;
+    if !annotations.is_empty() {
+        output.push(Content::Annotations(annotations));
+    }
+    Ok(())
+}
+
+/// Use a textual citation fallback for wire formats without URL metadata.
 pub(crate) fn cited_text(text: &str, annotations: Ref<'_>) -> Result<String> {
     use std::fmt::Write;
     let mut result = text.to_owned();
@@ -225,7 +270,7 @@ pub(crate) fn cited_text(text: &str, annotations: Ref<'_>) -> Result<String> {
     for annotation in annotations {
         let citation = match annotation.at("type").as_str() {
             Some("url_citation") => annotation.get("url_citation").unwrap_or(annotation),
-            _ => return Err(Error::Unsupported("non-web citation requires native protocol".into())),
+            _ => continue,
         };
         let raw_url = string(citation, "url")?;
         let parsed = url::Url::parse(raw_url)
@@ -266,7 +311,7 @@ pub fn decode_openai(v: Ref<'_>) -> Result<Content> {
             {
                 return Err(Error::Unsupported("unmapped text logprobs".into()));
             }
-            Ok(Content::Text(cited_text(string(v, "text")?, v.at("annotations"))?))
+            Ok(Content::Text(string(v, "text")?.into()))
         }
         Some("image_url" | "input_image") => {
             fields(v, &["type", "image_url", "file_id", "detail"])?;

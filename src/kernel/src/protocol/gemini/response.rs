@@ -58,6 +58,7 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
         let parts: Vec<Value> = c
             .content
             .iter()
+            .filter(|p| !matches!(p, Content::Annotations(_)))
             .map(|p| {
                 Ok(match p {
                     Content::Reasoning {

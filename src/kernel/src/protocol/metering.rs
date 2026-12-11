@@ -161,7 +161,13 @@ fn gemini_parts(v: Ref<'_>) -> Result<()> {
         .ok_or_else(|| invalid("metered Gemini parts must be an array"))?
         .iter()
     {
-        fields(p, &["text", "functionCall", "functionResponse", "thought"])?;
+        fields(p, &["text", "functionCall", "functionResponse", "thought", "thoughtSignature"])?;
+        if p.get("thoughtSignature").is_some() {
+            if !p.at("functionCall").is_object() {
+                return Err(invalid("metered Gemini thoughtSignature requires a functionCall"));
+            }
+            super::model::request::thought_signature(p.at("thoughtSignature"))?;
+        }
         if p.get("thought").is_some_and(|b| !b.is_boolean())
             || (p.at("thought").as_bool() == Some(true) && !p.at("text").is_string())
         {
@@ -224,6 +230,8 @@ pub fn inspect_metered(
                     "tools",
                     "tool_choice",
                     "parallel_tool_calls",
+                    "response_format",
+                    "verbosity",
                     "thinking",
                     "reasoning_effort",
                     "reasoning_split",
@@ -232,6 +240,9 @@ pub fn inspect_metered(
                     "reasoning",
                 ],
             )?;
+            super::request_support::decode_format(v.at("response_format"), true)?;
+            super::request_support::verbosity(v.at("verbosity"))?;
+            super::request_support::opt_bool(v, "parallel_tool_calls")?;
             super::reasoning::decode(
                 v,
                 "openai",
@@ -329,7 +340,12 @@ pub fn inspect_metered(
                         })?
                         .iter()
                     {
-                        fields(call, &["id", "type", "function"])?;
+                        fields(call, &["id", "type", "function", "extra_content"])?;
+                        if let Some(extra) = call.get("extra_content").filter(|extra| !extra.is_null()) {
+                            fields(extra, &["google"])?;
+                            fields(extra.at("google"), &["thought_signature"])?;
+                            super::model::request::thought_signature(extra.at("google").at("thought_signature"))?;
+                        }
                         name(call, "id")?;
                         if call.at("type") != "function" {
                             return Err(invalid(
@@ -403,6 +419,12 @@ pub fn inspect_metered(
                 ],
             )?;
             super::reasoning::decode(v, "anthropic", &["thinking", "output_config"])?;
+            if let Some(format) = v.at("output_config").get("format").filter(|format| !format.is_null()) {
+                fields(format, &["type", "schema"])?;
+                if format.at("type") != "json_schema" || !format.at("schema").is_object() {
+                    return Err(invalid("metered Messages output_format requires an object JSON schema"));
+                }
+            }
             cap = v.at("max_tokens").as_u64();
             model_matches = v.at("model").as_str() == Some(effective_model);
             if let Some(s) = v.get("system") {
@@ -438,7 +460,8 @@ pub fn inspect_metered(
                     .ok_or_else(|| invalid("metered messages \"tools\" must be an array"))?
                     .iter()
                 {
-                    fields(t, &["name", "description", "input_schema"])?;
+                    fields(t, &["name", "description", "input_schema", "strict"])?;
+                    super::request_support::opt_bool(t, "strict")?;
                     name(t, "name")?;
                     if !t.at("input_schema").is_object() {
                         return Err(invalid(
@@ -485,9 +508,23 @@ pub fn inspect_metered(
                     "stopSequences",
                     "candidateCount",
                     "thinkingConfig",
+                    "responseMimeType",
+                    "responseSchema",
+                    "responseJsonSchema",
                 ],
             )?;
             super::reasoning::decode(g, "gemini", &["thinkingConfig"])?;
+            let legacy_schema = g.at("responseSchema");
+            let json_schema = g.at("responseJsonSchema");
+            let has_schema = !legacy_schema.is_null() || !json_schema.is_null();
+            if (has_schema && g.at("responseMimeType") != "application/json")
+                || (!legacy_schema.is_null() && !json_schema.is_null())
+                || [legacy_schema, json_schema].iter().any(|schema| !schema.is_null() && !schema.is_object())
+                || (!g.at("responseMimeType").is_null()
+                    && !matches!(g.at("responseMimeType").as_str(), Some("application/json" | "text/plain")))
+            {
+                return Err(invalid("metered Gemini response format requires text or JSON"));
+            }
             cap = g.at("maxOutputTokens").as_u64();
             if g.get("candidateCount").is_some() && g.at("candidateCount").as_u64() != Some(1) {
                 return Err(invalid(
@@ -531,9 +568,13 @@ pub fn inspect_metered(
                         })?
                         .iter()
                     {
-                        fields(f, &["name", "description", "parameters"])?;
+                        fields(f, &["name", "description", "parameters", "parametersJsonSchema"])?;
                         name(f, "name")?;
-                        if f.get("parameters").is_some_and(|p| !p.is_object()) {
+                        let classic = f.at("parameters");
+                        let json_schema = f.at("parametersJsonSchema");
+                        if (!classic.is_null() && !json_schema.is_null())
+                            || [classic, json_schema].iter().any(|p| !p.is_null() && !p.is_object())
+                        {
                             return Err(invalid(
                                 "metered Gemini functionDeclarations require an object \"parameters\"",
                             ));

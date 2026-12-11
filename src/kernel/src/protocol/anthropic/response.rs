@@ -15,6 +15,13 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
     c.model = string(v, "model")?;
     c.content = super::request::anthropic_content(v.at("content"))?;
     c.reason = parse_reason(&string(v, "stop_reason")?)?;
+    if c.reason == StopReason::ContentFilter {
+        for part in &mut c.content {
+            if let Content::Text(text) = part {
+                *part = Content::Refusal(std::mem::take(text));
+            }
+        }
+    }
     c.usage = usage(v.at("usage"));
 
     super::super::response_support::validate(c)
@@ -34,7 +41,11 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
     {
         return Err(Error::Protocol("tool result in completion".into()));
     }
-    let reason = wire_reason(c.reason)?;
+    let reason = if c.content.iter().any(|part| matches!(part, Content::Refusal(_))) {
+        "refusal"
+    } else {
+        wire_reason(c.reason)?
+    };
     Ok({
         json!({"id":c.id,"type":"message","role":"assistant","model":c.model,"content":super::request::anthropic_blocks(&c.content)?,"stop_reason":reason,"stop_sequence":null,"usage":wire_usage(c.usage)})
     })
@@ -44,7 +55,8 @@ pub(crate) fn parse_reason(s: &str) -> Result<StopReason> {
     match s {
         "end_turn" => Ok(StopReason::Stop),
         "stop_sequence" => Ok(StopReason::Stop),
-        "max_tokens" => Ok(StopReason::Length),
+        "max_tokens" | "model_context_window_exceeded" | "pause_turn" => Ok(StopReason::Length),
+        "refusal" => Ok(StopReason::ContentFilter),
         "tool_use" => Ok(StopReason::ToolCalls),
         _ => Err(Error::Unsupported(format!("finish reason {s}"))),
     }
@@ -54,9 +66,7 @@ pub(crate) fn wire_reason(reason: StopReason) -> Result<&'static str> {
         StopReason::Stop => Ok("end_turn"),
         StopReason::Length => Ok("max_tokens"),
         StopReason::ToolCalls => Ok("tool_use"),
-        StopReason::ContentFilter => Err(Error::Unsupported(
-            "Anthropic has no lossless content_filter finish reason".into(),
-        )),
+        StopReason::ContentFilter => Ok("refusal"),
     }
 }
 

@@ -28,11 +28,15 @@ fn arguments_match(left: &str, right: &str) -> Result<bool> {
     }
     Ok(crate::json::from_str::<Value>(left)? == crate::json::from_str::<Value>(right)?)
 }
+fn arguments_match_if_complete(left: &str, right: &str) -> bool {
+    arguments_match(left, right).unwrap_or(false)
+}
 struct TrackedPart {
     value: Content,
     text_done: bool,
     part_done: bool,
     annotations: Vec<Value>,
+    annotation_events: usize,
 }
 struct TrackedItem {
     id: String,
@@ -57,7 +61,14 @@ impl TrackedItem {
                 arguments,
             }])
         } else {
-            Ok(self.parts.iter().map(|p| p.value.clone()).collect())
+            let mut content = Vec::new();
+            for part in &self.parts {
+                content.push(part.value.clone());
+                if !part.annotations.is_empty() {
+                    content.push(Content::Annotations(part.annotations.clone()));
+                }
+            }
+            Ok(content)
         }
     }
     fn matches(&self, v: Ref<'_>) -> Result<bool> {
@@ -102,7 +113,9 @@ impl TrackedItem {
                 return Ok(false);
             }
             for (raw, stored) in parts.iter().zip(&self.parts) {
-                if super::super::media::decode_openai(raw)? != stored.value {
+                if super::super::media::decode_openai(raw)? != stored.value
+                    || super::super::media::annotations(raw.at("annotations"))? != stored.annotations
+                {
                     return Ok(false);
                 }
             }
@@ -321,6 +334,7 @@ impl StreamDecoder for Decoder {
                         text_done: false,
                         part_done: false,
                         annotations: Vec::new(),
+                        annotation_events: 0,
                     });
                 }
                 "response.output_text.delta" | "response.refusal.delta" => {
@@ -355,70 +369,74 @@ impl StreamDecoder for Decoder {
                         .parts
                         .get_mut(p)
                         .ok_or_else(|| invalid("unknown Responses done part"))?;
-                    let matches = match &part.value {
-                        Content::Text(text) if kind == "response.output_text.done" => {
-                            string(v, "text")? == text
-                        }
-                        Content::Refusal(text) if kind == "response.refusal.done" => {
-                            string(v, "refusal")? == text
-                        }
-                        _ => false,
+                    if part.text_done || part.part_done {
+                        return Err(invalid("duplicate Responses done content"));
+                    }
+                    let (full, existing, refusal) = match &mut part.value {
+                        Content::Text(text) if kind == "response.output_text.done" => (string(v, "text")?, text, false),
+                        Content::Refusal(text) if kind == "response.refusal.done" => (string(v, "refusal")?, text, true),
+                        _ => return Err(invalid("Responses done content type mismatch")),
                     };
-                    if part.text_done || !matches {
-                        return Err(invalid("Responses done content mismatch"));
+                    let suffix = full.strip_prefix(existing.as_str())
+                        .ok_or_else(|| invalid("Responses done content mismatch"))?;
+                    if !suffix.is_empty() {
+                        existing.push_str(suffix);
+                        out.push(if refusal { Delta::Refusal(suffix.into()) } else { Delta::Text(suffix.into()) });
                     }
                     part.text_done = true;
+                    self.retain(suffix.len())?;
+                    self.content |= !suffix.is_empty();
                 }
                 "response.output_text.annotation.added" => {
                     let p = index(v, "content_index")?;
                     let annotation_index = index(v, "annotation_index")?;
-                    let annotation = v.at("annotation");
-                    let suffix = super::super::media::cited_text(
-                        "",
-                        Ref::Compat(&json!([annotation.to_owned()])),
-                    )?;
-                    self.retain(suffix.len())?;
+                    let annotation = json!([v.at("annotation").to_owned()]);
+                    let annotations = super::super::media::annotations(Ref::Compat(&annotation))?;
+                    self.retain(crate::json::to_vec(&annotation)?.len())?;
                     let part = self.item(v)?.parts.get_mut(p)
                         .ok_or_else(|| invalid("unknown Responses annotated part"))?;
                     if part.part_done || !matches!(part.value, Content::Text(_))
-                        || annotation_index != part.annotations.len()
+                        || annotation_index != part.annotation_events
                     {
                         return Err(invalid("invalid Responses annotation position"));
                     }
-                    part.annotations.push(annotation.to_owned());
+                    part.annotation_events += 1;
+                    part.annotations.extend(annotations);
                 }
                 "response.content_part.done" => {
                     let p = index(v, "content_index")?;
                     let raw = v.at("part");
                     let content = super::super::media::decode_openai(raw)?;
+                    let annotations = super::super::media::annotations(raw.at("annotations"))?;
+                    self.retain(crate::json::to_vec(&annotations)?.len())?;
                     let part = self.item(v)?.parts.get_mut(p)
                         .ok_or_else(|| invalid("unknown Responses done part"))?;
-                    if !part.text_done || part.part_done {
+                    if part.part_done || !annotations.starts_with(&part.annotations) {
                         return Err(invalid("Responses content_part.done mismatch"));
                     }
-                    let mut citation_size = 0;
-                    match (&part.value, &content) {
-                        (Content::Text(text), Content::Text(full)) if raw.at("text").as_str() == Some(text) => {
-                            let annotations = raw.at("annotations").as_array();
-                            if part.annotations.iter().enumerate().any(|(i, value)| {
-                                annotations.as_ref().and_then(|a| a.get(i))
-                                    .is_none_or(|annotation| annotation.to_owned() != *value)
-                            }) {
-                                return Err(invalid("Responses final annotations mismatch"));
-                            }
-                            let suffix = &full[text.len()..];
-                            if !suffix.is_empty() {
-                                citation_size = suffix.len();
-                                out.push(Delta::Text(suffix.into()));
-                            }
+                    let mut extra = 0;
+                    if part.value != content {
+                        let (full, seen, refusal) = match (&content, &part.value) {
+                            (Content::Text(full), Content::Text(seen)) => (full, seen, false),
+                            (Content::Refusal(full), Content::Refusal(seen)) => (full, seen, true),
+                            _ => return Err(invalid("Responses final part type mismatch")),
+                        };
+                        let suffix = full.strip_prefix(seen.as_str()).filter(|_| !part.text_done)
+                            .ok_or_else(|| invalid("Responses final part contradicts text"))?;
+                        extra = suffix.len();
+                        if !suffix.is_empty() {
+                            out.push(if refusal { Delta::Refusal(suffix.into()) } else { Delta::Text(suffix.into()) });
                         }
-                        (existing, completed) if existing == completed => {}
-                        _ => return Err(invalid("Responses content_part.done mismatch")),
                     }
                     part.value = content;
+                    part.text_done = true;
+                    if !annotations.is_empty() {
+                        out.push(Delta::Annotations(annotations.clone()));
+                    }
+                    part.annotations = annotations;
                     part.part_done = true;
-                    self.retain(citation_size)?;
-                    self.content |= citation_size > 0;
+                    self.retain(extra)?;
+                    self.content |= extra > 0;
                 }
                 "response.reasoning_summary_part.added" => {
                     let p = index(v, "summary_index")?;
@@ -441,6 +459,7 @@ impl StreamDecoder for Decoder {
                         text_done: false,
                         part_done: false,
                         annotations: Vec::new(),
+                        annotation_events: 0,
                     });
                 }
                 "response.reasoning_summary_text.delta" => {
@@ -520,29 +539,46 @@ impl StreamDecoder for Decoder {
                     if item.call.is_none() || item.args_done {
                         return Err(invalid("Responses arguments.done mismatch"));
                     }
-                    let final_only = item.args.is_empty();
-                    if final_only {
-                        item.args.push_str(arguments);
-                    } else if !arguments_match(arguments, &item.args)? {
-                        return Err(invalid("Responses arguments.done mismatch"));
+                    let mut extra = 0;
+                    if !arguments_match_if_complete(arguments, &item.args) {
+                        let suffix = arguments.strip_prefix(item.args.as_str())
+                            .ok_or_else(|| invalid("Responses arguments.done mismatch"))?;
+                        extra = suffix.len();
+                        item.args.push_str(suffix);
+                        if !suffix.is_empty() {
+                            out.push(Delta::ToolArguments { index: i, json: suffix.into() });
+                        }
                     }
                     item.content()?;
                     item.args_done = true;
-                    if final_only {
-                        self.retain(arguments.len())?;
-                        self.content = true;
-                        out.push(Delta::ToolArguments { index: i, json: arguments.into() });
-                    }
+                    self.retain(extra)?;
+                    self.content |= extra > 0;
                 }
                 "response.output_item.done" => {
+                    let raw = v.at("item");
+                    let i = index(v, "output_index")?;
                     let item = self.item(v)?;
-                    if (item.call.is_some() && !item.args_done)
-                        || item.parts.iter().any(|p| !p.part_done)
-                        || !item.matches(v.at("item"))?
-                    {
+                    let mut extra = 0;
+                    if item.call.is_some() && !item.args_done {
+                        let full = string(raw, "arguments")?;
+                        if !arguments_match_if_complete(full, &item.args) {
+                            let suffix = full.strip_prefix(item.args.as_str())
+                                .ok_or_else(|| invalid("Responses item contradicts tool arguments"))?;
+                            extra = suffix.len();
+                            item.args.push_str(suffix);
+                            if !suffix.is_empty() {
+                                out.push(Delta::ToolArguments { index: i, json: suffix.into() });
+                            }
+                        }
+                        item.content()?;
+                        item.args_done = true;
+                    }
+                    if item.parts.iter().any(|p| !p.part_done) || !item.matches(raw)? {
                         return Err(invalid("Responses output_item.done mismatch"));
                     }
                     item.done = true;
+                    self.retain(extra)?;
+                    self.content |= extra > 0;
                 }
                 "response.completed" | "response.incomplete" => {
                     let r = v.at("response");
@@ -597,6 +633,7 @@ struct Item {
     output_index: usize,
     part: Content,
     args: String,
+    annotations: Vec<Value>,
 }
 pub(super) struct Encoder {
     model: String,
@@ -661,7 +698,7 @@ impl Encoder {
                 json!({"type":"message","id":format!("msg_{}_{}",self.id,index),"status":if done{"completed"}else{"in_progress"},"role":"assistant","content":if done{vec![json!({"type":"refusal","refusal":text})]}else{vec![]}}),
             ),
             Content::Text(text) => Ok(
-                json!({"type":"message","id":format!("msg_{}_{}",self.id,index),"status":if done{"completed"}else{"in_progress"},"role":"assistant","content":if done{vec![json!({"type":"output_text","text":text,"annotations":[]})]}else{vec![]}}),
+                json!({"type":"message","id":format!("msg_{}_{}",self.id,index),"status":if done{"completed"}else{"in_progress"},"role":"assistant","content":if done{vec![json!({"type":"output_text","text":text,"annotations":item.annotations})]}else{vec![]}}),
             ),
             Content::ToolCall { id, name, .. } => Ok(
                 json!({"type":"function_call","id":format!("fc_{}_{}",self.id,index),"status":if done{"completed"}else{"in_progress"},"call_id":id,"name":name,"arguments":if done{item.args.as_str()}else{""}}),
@@ -719,6 +756,7 @@ impl StreamEncoder for Encoder {
                                 signature: None,
                             },
                             args: String::new(),
+                            annotations: Vec::new(),
                         });
                         self.reasoning = Some(index);
                         self.text = None;
@@ -798,6 +836,7 @@ impl StreamEncoder for Encoder {
                             Content::Text(String::new())
                         },
                         args: String::new(),
+                            annotations: Vec::new(),
                     });
                     if refusal {
                         self.refusal = Some(index);
@@ -819,6 +858,17 @@ impl StreamEncoder for Encoder {
                 };
                 all.push_str(&text);
                 out.push(self.event(&format!("response.{kind}.delta"),json!({"item_id":format!("msg_{}_{}",self.id,index),"output_index":index,"content_index":0,"delta":text}))?);
+            }
+            Delta::Annotations(annotations) => {
+                let index = self.text.or_else(|| self.items.iter().rposition(|item| matches!(item.part, Content::Text(_))));
+                if let Some(index) = index {
+                    for annotation in annotations {
+                        self.retain(crate::json::to_vec(&annotation)?.len())?;
+                        let number = self.items[index].annotations.len();
+                        self.items[index].annotations.push(annotation.clone());
+                        out.push(self.event("response.output_text.annotation.added",json!({"item_id":format!("msg_{}_{}",self.id,index),"output_index":index,"content_index":0,"annotation_index":number,"annotation":annotation}))?);
+                    }
+                }
             }
             Delta::ToolStart { index, id, name, .. } => {
                 if !self.started
@@ -843,6 +893,7 @@ impl StreamEncoder for Encoder {
                         arguments: json!({}),
                     },
                     args: String::new(),
+                            annotations: Vec::new(),
                 });
                 out.push(self.event(
                     "response.output_item.added",
@@ -889,7 +940,7 @@ impl StreamEncoder for Encoder {
                             let mut done = json!({"item_id":format!("msg_{}_{}",self.id,i),"output_index":i,"content_index":0});
                             done[if refusal { "refusal" } else { "text" }] = json!(text);
                             out.push(self.event(&format!("response.{kind}.done"), done)?);
-                            out.push(self.event("response.content_part.done",json!({"item_id":format!("msg_{}_{}",self.id,i),"output_index":i,"content_index":0,"part":if refusal {json!({"type":"refusal","refusal":text})} else {json!({"type":"output_text","text":text,"annotations":[]})}}))?);
+                            out.push(self.event("response.content_part.done",json!({"item_id":format!("msg_{}_{}",self.id,i),"output_index":i,"content_index":0,"part":if refusal {json!({"type":"refusal","refusal":text})} else {json!({"type":"output_text","text":text,"annotations":self.items[index].annotations})}}))?);
                             canonical.push(content);
                         }
                         content @ Content::Reasoning { .. } => {

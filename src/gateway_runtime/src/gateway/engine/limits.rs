@@ -29,6 +29,7 @@ pub struct Resources {
     pub(crate) tasks: Arc<crate::integrations::tasks::Tasks>,
     pub(super) live_webrtc_grants: super::live_webrtc::Grants,
     pub(super) federation: super::federation::Bank,
+    pub(super) gemini_history: Arc<super::gemini_history::History>,
     routes: Mutex<HashMap<String, Weak<Scope>>>,
     readers: Mutex<HashMap<String, Weak<Scope>>>,
     upstreams: Mutex<HashMap<String, Weak<Scope>>>,
@@ -98,6 +99,7 @@ impl Resources {
             tasks,
             live_webrtc_grants: Default::default(),
             federation: Default::default(),
+            gemini_history: Default::default(),
             bodies: Arc::new(BodyBudget {
                 used: AtomicUsize::new(0),
                 max: c.max_buffered_body_bytes,

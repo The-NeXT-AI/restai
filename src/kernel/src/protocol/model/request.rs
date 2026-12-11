@@ -6,6 +6,8 @@ use serde_json::Value;
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum Content {
     Text(String),
+    /// Provider annotations carried separately from answer text.
+    Annotations(Vec<serde_json::Value>),
     Media(super::media::Media),
     Refusal(String),
     /// Visible provider reasoning, never ordinary answer text. Signatures are
@@ -81,6 +83,10 @@ pub struct GenerateRequest {
     pub parallel_tool_calls: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_format: Option<OutputFormat>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_function_calls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbosity: Option<String>,
     #[serde(default)]
     pub include_usage: bool,
 }

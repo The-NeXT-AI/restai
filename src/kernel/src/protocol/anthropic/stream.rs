@@ -406,6 +406,7 @@ pub struct Encoder {
     id: String,
     model: String,
     usage: Usage,
+    refused: bool,
     started: bool,
     ended: bool,
     reason: Option<StopReason>,
@@ -423,6 +424,7 @@ impl Encoder {
             id: "restai".into(),
             model: model.into(),
             usage: Usage::default(),
+            refused: false,
             started: false,
             ended: false,
             reason: None,
@@ -558,6 +560,7 @@ impl StreamEncoder for Encoder {
         }
         let mut out = Vec::new();
         match delta {
+            Delta::Annotations(_) => {}
             Delta::Start { id, model, usage } => {
                 if self.started {
                     return Err(protocol("duplicate Start"));
@@ -646,10 +649,9 @@ impl StreamEncoder for Encoder {
                     "structured Chat reasoning requires native Chat".into(),
                 ));
             }
-            Delta::Refusal(_) => {
-                return Err(Error::Unsupported(
-                    "target protocol has no lossless refusal delta".into(),
-                ));
+            Delta::Refusal(text) => {
+                self.refused = true;
+                return self.encode_text(&text);
             }
             Delta::ToolStart { index, id, name, .. } => {
                 if !self.started
@@ -709,7 +711,7 @@ impl StreamEncoder for Encoder {
                         out.push(Self::anthropic("content_block_stop", json!({"index":b}))?);
                     }
                 }
-                out.push(Self::anthropic("message_delta",json!({"delta":{"stop_reason":super::response::wire_reason(reason)?,"stop_sequence":null},"usage":super::response::wire_usage(self.usage)}))?);
+                out.push(Self::anthropic("message_delta",json!({"delta":{"stop_reason":super::response::wire_reason(if self.refused { StopReason::ContentFilter } else { reason })?,"stop_sequence":null},"usage":super::response::wire_usage(self.usage)}))?);
                 out.push(Self::anthropic("message_stop", json!({}))?);
 
                 self.ended = true;

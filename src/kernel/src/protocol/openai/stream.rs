@@ -14,6 +14,7 @@ pub struct Decoder {
     reasoning_open: bool,
     content_seen: bool,
     annotations: Vec<Value>,
+    legacy_call: bool,
     observe_content: bool,
     billing: Option<crate::billing::BillingRecord>,
     billing_final: bool,
@@ -32,6 +33,7 @@ impl Decoder {
             reasoning_open: false,
             content_seen: false,
             annotations: Vec::new(),
+            legacy_call: false,
             observe_content: false,
             billing: None,
             billing_final: false,
@@ -134,6 +136,8 @@ impl Decoder {
                         "reasoning",
                         "reasoning_details",
                         "annotations",
+                        "file_annotations",
+                        "function_call",
                     ]
                     .contains(&key)
                     {
@@ -162,6 +166,7 @@ impl Decoder {
             }
             if self.reasoning_open
                 && (d.at("content").as_str().is_some_and(|s| !s.is_empty())
+                    || d.get("function_call").is_some_and(|v| !v.is_null())
                     || d.get("refusal").is_some_and(|v| !v.is_null())
                     || d.at("tool_calls").as_array().is_some_and(|a| !a.is_empty())
                     || choice.at("finish_reason").is_string())
@@ -192,8 +197,8 @@ impl Decoder {
                     out.text(text);
                 }
             }
-            if let Some(annotations) = d.get("annotations").filter(|a| !a.is_null()) {
-                let annotations = annotations.as_array().ok_or_else(|| protocol("annotations must be array"))?;
+            for field in ["annotations", "file_annotations"] {
+                let annotations = super::super::media::annotations(d.at(field))?;
                 if (self.finished && !annotations.is_empty()) || self.annotations.len() + annotations.len() > 128 {
                     return Err(protocol("invalid streaming annotation position or count"));
                 }
@@ -203,12 +208,24 @@ impl Decoder {
                     if self.retained > self.max {
                         return Err(Error::Limit("stream annotation state"));
                     }
-                    self.annotations.push(annotation.to_owned());
+                    self.annotations.push(annotation);
+                }
+            }
+            if let Some(call) = d.get("function_call").filter(|call| !call.is_null()) {
+                if self.finished || (!self.tools.is_empty() && !self.legacy_call) {
+                    return Err(protocol("invalid legacy Chat function delta"));
+                }
+                if !self.legacy_call {
+                    self.tool(0, "call_legacy_0".into(), string(call, "name")?, None, out)?;
+                    self.legacy_call = true;
+                }
+                if let Some(args) = call.at("arguments").as_str().filter(|s| !s.is_empty()) {
+                    out.arguments(0, args);
                 }
             }
             if let Some(calls) = d.at("tool_calls").as_array() {
-                if self.finished {
-                    return Err(protocol("tool delta after finish_reason"));
+                if self.finished || self.legacy_call {
+                    return Err(protocol("invalid modern Chat tool delta"));
                 }
                 for call in calls {
                     let index = call
@@ -247,11 +264,8 @@ impl Decoder {
                 if self.finished {
                     return Err(protocol("duplicate finish_reason"));
                 }
-                let annotations = Value::Array(std::mem::take(&mut self.annotations));
-                let suffix = super::super::media::cited_text("", Ref::Compat(&annotations))?;
-                if !suffix.is_empty() {
-                    self.content_seen = true;
-                    out.push(Delta::Text(suffix));
+                if !self.annotations.is_empty() {
+                    out.push(Delta::Annotations(std::mem::take(&mut self.annotations)));
                 }
                 self.finished = true;
                 out.push(Delta::Finish(super::response::parse_reason(reason)?));
@@ -564,6 +578,14 @@ impl StreamEncoder for Encoder {
                 return Err(Error::Unsupported(
                     "signed/redacted thinking requires native Messages".into(),
                 ));
+            }
+            Delta::Annotations(annotations) => {
+                if !self.started || self.reason.is_some() {
+                    return Err(protocol("annotations outside active stream"));
+                }
+                let mut delta = json!({});
+                super::response::attach_annotations(&mut delta, annotations);
+                out.push(self.chat(delta, Value::Null)?);
             }
             Delta::Refusal(t) => {
                 if !self.started || self.reason.is_some() {

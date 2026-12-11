@@ -31,6 +31,8 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
             "reasoning",
             "reasoning_details",
             "annotations",
+            "file_annotations",
+            "function_call",
         ]
         .contains(&key)
         {
@@ -49,7 +51,9 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
         ));
     }
     if let Some(t) = m.at("content").as_str() {
-        c.content.push(Content::Text(super::super::media::cited_text(t, m.at("annotations"))?));
+        c.content.push(Content::Text(t.into()));
+        super::super::media::push_annotations(&mut c.content, m.at("annotations"))?;
+        super::super::media::push_annotations(&mut c.content, m.at("file_annotations"))?;
     } else if !m.at("content").is_null() {
         return Err(Error::Unsupported("non-text completion content".into()));
     }
@@ -68,6 +72,17 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
                 arguments: crate::json::from_str(&string(call.at("function"), "arguments")?)?,
             });
         }
+    }
+    if let Some(call) = m.get("function_call").filter(|call| !call.is_null()) {
+        if c.content.iter().any(|part| matches!(part, Content::ToolCall { .. })) {
+            return Err(Error::Protocol("mixed Chat tool response dialects".into()));
+        }
+        c.content.push(Content::ToolCall {
+            id: "call_legacy_0".into(),
+            name: string(call, "name")?,
+            arguments: crate::json::from_str(&string(call, "arguments")?)?,
+            thought_signature: None,
+        });
     }
     c.reason = parse_reason(&string(choice, "finish_reason")?)?;
     c.usage = usage(v.at("usage"));
@@ -121,10 +136,12 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
         let mut text = String::new();
         let mut tools = Vec::new();
         let mut refusal = None;
+        let mut annotations = Vec::new();
         for part in &c.content {
             match part {
                 Content::Reasoning{..}|Content::RedactedThinking(_)|Content::ReasoningDetails(_)=>{},
                 Content::Text(t)=>text.push_str(t),
+                Content::Annotations(citations) => annotations.extend_from_slice(citations),
                 Content::Refusal(t)=>{if refusal.replace(t).is_some(){return Err(Error::Unsupported("multiple refusal blocks cannot become one Chat refusal".into()));}},
                 Content::ToolCall { id, name, arguments, thought_signature } => {
                     let mut call = json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::json::to_string(arguments)?}});
@@ -144,6 +161,7 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
         if let Some(refusal) = refusal {
             m["refusal"] = json!(refusal);
         }
+        attach_annotations(&mut m, annotations);
         if !tools.is_empty() {
             m["tool_calls"] = json!(tools);
         }
@@ -151,11 +169,24 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
     })
 }
 
+pub(super) fn attach_annotations(message: &mut Value, citations: Vec<Value>) {
+    let (urls, files): (Vec<_>, Vec<_>) = citations.into_iter().partition(|c| c["type"] == "url_citation");
+    if !urls.is_empty() {
+        message["annotations"] = json!(urls.into_iter().map(|mut citation| {
+            citation.as_object_mut().expect("validated citation").remove("type");
+            json!({"type":"url_citation","url_citation":citation})
+        }).collect::<Vec<_>>());
+    }
+    if !files.is_empty() {
+        message["file_annotations"] = Value::Array(files);
+    }
+}
+
 pub(crate) fn parse_reason(s: &str) -> Result<StopReason> {
     match s {
         "stop" => Ok(StopReason::Stop),
         "length" => Ok(StopReason::Length),
-        "tool_calls" => Ok(StopReason::ToolCalls),
+        "tool_calls" | "function_call" => Ok(StopReason::ToolCalls),
         "content_filter" => Ok(StopReason::ContentFilter),
         _ => Err(Error::Unsupported(format!("finish reason {s}"))),
     }

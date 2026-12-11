@@ -345,6 +345,8 @@ fn can_construct_media_requests_without_wire_json() {
         tool_choice: None,
         parallel_tool_calls: None,
         output_format: None,
+        legacy_function_calls: false,
+        verbosity: None,
         include_usage: false,
     };
 }

@@ -17,6 +17,8 @@ pub(super) fn base(v: Ref<'_>) -> GenerateRequest {
         tool_choice: None,
         parallel_tool_calls: None,
         output_format: None,
+        legacy_function_calls: false,
+        verbosity: None,
         include_usage: false,
         reasoning: None,
     }
@@ -222,6 +224,15 @@ pub(super) fn check_cache_control(v: Ref<'_>) -> Result<()> {
         return Err(Error::Invalid("invalid cache_control".into()));
     }
     Ok(())
+}
+
+pub(super) fn verbosity(v: Ref<'_>) -> Result<Option<String>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_str().filter(|s| matches!(*s, "low" | "medium" | "high"))
+        .map(|s| Some(s.to_owned()))
+        .ok_or_else(|| Error::Invalid("verbosity must be low, medium or high".into()))
 }
 
 pub(super) fn schema_format(schema: Ref<'_>, descriptor: Ref<'_>) -> Result<OutputFormat> {

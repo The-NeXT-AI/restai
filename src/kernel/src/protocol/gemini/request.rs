@@ -143,6 +143,12 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
         allowed(t, &["mode", "allowedFunctionNames"])?;
         let mode = match t.at("mode").as_str() {
             Some("AUTO") => "auto",
+            Some("VALIDATED") => {
+                for tool in &mut r.tools {
+                    tool.strict = Some(true);
+                }
+                "auto"
+            }
             Some("NONE") => "none",
             Some("ANY") => "required",
             _ => return Err(unsupported("Gemini functionCallingConfig mode")),
@@ -242,8 +248,10 @@ pub(super) fn gemini_parts(parts: Array<'_>) -> Result<Vec<Content>> {
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("call_{i}")),
                     name: Some(string(f, "name")?),
-                    result: f.at("response").to_owned(),
-                    is_error: false,
+                    result: f.at("response").get("error")
+                        .filter(|_| f.at("response").as_object().is_some_and(|output| output.keys().count() == 1))
+                        .unwrap_or_else(|| f.at("response")).to_owned(),
+                    is_error: f.at("response").get("error").is_some(),
                 });
             }
             Err(unsupported("Gemini multimodal parts"))
@@ -260,6 +268,7 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         let mut parts = Vec::new();
         for c in &m.content {
             parts.push(match c {
+                Content::Annotations(_) => continue,
                 Content::Reasoning {
                     text,
                     signature: None,
@@ -347,19 +356,25 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         }
     }
     if !r.tools.is_empty() {
-        if r.parallel_tool_calls == Some(false) || r.tools.iter().any(|t| t.strict == Some(true)) {
+        if r.parallel_tool_calls == Some(false) {
             return Err(unsupported("Gemini route cannot enforce the requested tool constraints"));
         }
         v["tools"] = json!([{"functionDeclarations":r.tools.iter().map(|t|
             json!({"name":t.name,"description":t.description,"parametersJsonSchema":t.parameters})
         ).collect::<Vec<_>>()}]);
     }
+    let strict = r.tools.iter().any(|tool| tool.strict == Some(true));
     if let Some(t) = &r.tool_choice {
         validate_choice(t)?;
-        v["toolConfig"] = json!({"functionCallingConfig":match t.as_str() {
-            Some("auto") => json!({"mode":"AUTO"}), Some("none") => json!({"mode":"NONE"}), Some("required") => json!({"mode":"ANY"}),
+        v["toolConfig"] = json!({"functionCallingConfig": match t.as_str() {
+            Some("auto") if strict => json!({"mode":"VALIDATED"}),
+            Some("auto") => json!({"mode":"AUTO"}),
+            Some("none") => json!({"mode":"NONE"}),
+            Some("required") => json!({"mode":"ANY"}),
             _ => json!({"mode":"ANY","allowedFunctionNames":[t["function"]["name"]]}),
         }});
+    } else if strict {
+        v["toolConfig"] = json!({"functionCallingConfig":{"mode":"VALIDATED"}});
     }
 
     super::super::reasoning::encode(&r.reasoning, "gemini", &mut v)?;

@@ -135,17 +135,26 @@ pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
                     is_error: opt_bool(p, "is_error")?.unwrap_or(false),
                     result: if p.at("content").is_null() {
                         json!("")
-                    } else if p.at("content").is_array() {
-                        json!(
-                            texts(p.at("content"))?
-                                .into_iter()
-                                .filter_map(|c| if let Content::Text(t) = c {
-                                    Some(t)
-                                } else {
-                                    None
-                                })
-                                .collect::<String>()
-                        )
+                    } else if let Some(parts) = p.at("content").as_array() {
+                        let mut wire = Vec::new();
+                        let mut all_text = String::new();
+                        let mut has_media = false;
+                        for part in parts {
+                            if part.at("type") == "text" {
+                                allowed(part, &["type", "text", "cache_control"])?;
+                                check_cache_control(part)?;
+                                let text = string(part, "text")?;
+                                all_text.push_str(&text);
+                                wire.push(json!({"type":"input_text","text":text}));
+                            } else {
+                                let Content::Media(media) = super::super::media::decode_anthropic(part)? else {
+                                    return Err(unsupported("Anthropic tool result part"));
+                                };
+                                has_media = true;
+                                wire.push(super::super::media::encode_openai(&media, true)?);
+                            }
+                        }
+                        if has_media { json!(wire) } else { json!(all_text) }
                     } else if p.at("content").is_string() {
                         p.at("content").to_owned()
                     } else {
@@ -158,9 +167,18 @@ pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
         .collect()
 }
 pub(super) fn anthropic_blocks(content: &[Content]) -> Result<Vec<Value>> {
-    content
-        .iter()
-        .map(|c| Ok(match c {
+    let mut blocks: Vec<Value> = Vec::new();
+    for c in content {
+        let block = match c {
+            Content::Annotations(annotations) => {
+                if let Some(last) = blocks.last_mut().filter(|block| block["type"] == "text")
+                    && let Some(text) = last["text"].as_str()
+                    && !matches!(crate::json::from_str::<Value>(text), Ok(Value::Object(_) | Value::Array(_)))
+                {
+                    last["text"] = json!(super::super::media::cited_text(text, Ref::Compat(&json!(annotations)))?);
+                }
+                continue;
+            }
             Content::Reasoning { text, signature } => {
                 let mut b = json!({"type":"thinking","thinking":text});
                 if let Some(s) = signature { b["signature"] = json!(s); }
@@ -170,7 +188,7 @@ pub(super) fn anthropic_blocks(content: &[Content]) -> Result<Vec<Value>> {
             Content::ReasoningDetails(_) => return Err(unsupported("structured Chat reasoning has no lossless Messages mapping")),
             Content::Text(t) => json!({"type":"text","text":t}),
             Content::Media(m)=>super::super::media::encode_anthropic(m)?,
-            Content::Refusal(_)=>return Err(Error::Unsupported("Anthropic has no lossless refusal block".into())),
+            Content::Refusal(text) => json!({"type":"text","text":text}),
             Content::ToolCall {
                 id,
                 name,
@@ -178,12 +196,27 @@ pub(super) fn anthropic_blocks(content: &[Content]) -> Result<Vec<Value>> {
                 ..
             } => json!({"type":"tool_use","id":id,"name":name,"input":arguments}),
             Content::ToolResult { id, result, is_error, .. } => {
-                let mut content = json!({"type":"tool_result","tool_use_id":id,"content":tool_result_text(result, false)?});
+                let output = if let Some(parts) = result.as_array().filter(|parts| parts.iter().all(|part| {
+                    matches!(part["type"].as_str(), Some("input_text" | "input_image" | "input_file"))
+                })) {
+                    let mut blocks = Vec::new();
+                    for part in parts {
+                        blocks.push(match super::super::media::decode_openai(Ref::Compat(part))? {
+                            Content::Text(text) => json!({"type":"text","text":text}),
+                            Content::Media(media) => super::super::media::encode_anthropic(&media)?,
+                            _ => return Err(unsupported("unsupported Responses tool result part")),
+                        });
+                    }
+                    json!(blocks)
+                } else { json!(tool_result_text(result, false)?) };
+                let mut content = json!({"type":"tool_result","tool_use_id":id,"content":output});
                 if *is_error { content["is_error"] = json!(true); }
                 content
             }
-        }))
-        .collect()
+        };
+        blocks.push(block);
+    }
+    Ok(blocks)
 }
 
 pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
@@ -257,7 +290,11 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
             OutputFormat::JsonSchema { schema, .. } => {
                 v["output_config"]["format"] = json!({"type":"json_schema","schema":schema});
             }
-            OutputFormat::JsonObject => return Err(unsupported("Anthropic JSON output requires a schema")),
+            OutputFormat::JsonObject => {
+                let mut instructions = v["system"].as_array().cloned().unwrap_or_default();
+                instructions.push(json!({"type":"text","text":"Return a single valid JSON object as the complete final answer, without Markdown or other text. Follow any requested keys and values."}));
+                v["system"] = json!(instructions);
+            }
         }
     }
     Ok(v)

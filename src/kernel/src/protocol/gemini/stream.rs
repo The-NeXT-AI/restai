@@ -452,6 +452,7 @@ impl StreamEncoder for Encoder {
         }
         let mut out = Vec::new();
         match delta {
+            Delta::Annotations(_) => {}
             Delta::Start { id, model, usage } => {
                 if self.started {
                     return Err(protocol("duplicate Start"));
