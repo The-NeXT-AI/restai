@@ -68,6 +68,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<Completion> {
                     .ok_or_else(|| Error::Protocol("message content must be array".into()))?
                 {
                     c.content.push(media::decode_openai(p)?);
+                    media::push_annotations(&mut c.content, p.at("annotations"))?;
                 }
             }
             Some("reasoning") => {
@@ -78,7 +79,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<Completion> {
                     .ok_or_else(|| Error::Protocol("reasoning item must be object".into()))?
                     .keys()
                 {
-                    if !matches!(key, "type" | "id" | "summary") {
+                    if !matches!(key, "type" | "id" | "summary" | "status") {
                         return Err(Error::Unsupported(
                             "Responses reasoning item requires native passthrough".into(),
                         ));
@@ -154,6 +155,11 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
     for p in &c.content {
         match p {
             Content::Text(t) => parts.push(json!({"type":"output_text","text":t,"annotations":[]})),
+            Content::Annotations(annotations) => {
+                if let Some(last) = parts.last_mut().filter(|part| part["type"] == "output_text") {
+                    last["annotations"] = json!(annotations);
+                }
+            }
             Content::Refusal(t) => parts.push(json!({"type":"refusal","refusal":t})),
             Content::ToolCall {
                 id,

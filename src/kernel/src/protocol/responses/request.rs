@@ -41,6 +41,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
     if let Some(text) = v.get("text").filter(|text| !text.is_null()) {
         allowed(text, &["format", "verbosity"])?;
         r.output_format = decode_format(text.at("format"), false)?;
+        r.verbosity = verbosity(text.at("verbosity"))?;
     }
     r.max_tokens = opt_u64(v, "max_output_tokens")?;
     r.temperature = opt_f64(v, "temperature")?;
@@ -164,12 +165,45 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
                     "provider tool requires native Responses endpoint",
                 ));
             }
-            r.tools.push(tool(t, "parameters")?);
+            let mut definition = tool(t, "parameters")?;
+            if definition.strict.is_none() && strict_tool_schema(&definition.parameters) {
+                definition.strict = Some(true);
+            }
+            r.tools.push(definition);
         }
     }
     set_openai_tool_choice(&mut r, v.at("tool_choice"), false)?;
     validate(r, v)
 }
+// An omitted Responses tool strict flag opts into strict decoding when the
+// schema already fits the common closed-object subset. Other schemas retain
+// best-effort behavior when translated to a protocol with no automatic detection.
+fn strict_tool_schema(schema: &Value) -> bool {
+    fn compatible(schema: &Value) -> bool {
+        let Some(fields) = schema.as_object() else { return false };
+        if fields.keys().any(|key| !matches!(key.as_str(),
+            "type" | "title" | "description" | "properties" | "required" | "additionalProperties" | "items" | "enum" | "anyOf"))
+        {
+            return false;
+        }
+        if let Some(variants) = schema["anyOf"].as_array() {
+            return !variants.is_empty() && variants.iter().all(compatible);
+        }
+        match schema["type"].as_str() {
+            Some("object") => {
+                let Some(properties) = schema["properties"].as_object() else { return false };
+                let Some(required) = schema["required"].as_array() else { return properties.is_empty() && schema["additionalProperties"] == false };
+                schema["additionalProperties"] == false && properties.len() == required.len()
+                    && properties.iter().all(|(key, value)| required.iter().any(|name| name == key) && compatible(value))
+            }
+            Some("array") => compatible(&schema["items"]),
+            Some("string" | "integer" | "number" | "boolean" | "null") => true,
+            _ => false,
+        }
+    }
+    schema["type"] == "object" && compatible(schema)
+}
+
 pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     if !r.stop.is_empty() {
         return Err(unsupported("Responses has no equivalent stop parameter"));
@@ -184,6 +218,7 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         };
         for c in &m.content {
             match c{
+            Content::Annotations(_) => continue,
             Content::Reasoning{signature:None,text}=>{flush(&mut input,&mut parts);input.push(json!({"type":"reasoning","id":format!("rs_{}",input.len()),"summary":[{"type":"summary_text","text":text}]}));},
             Content::Reasoning{signature:Some(_),..}|Content::RedactedThinking(_)|Content::ReasoningDetails(_)=>return Err(unsupported("reasoning history requires native Responses items")),
             Content::Text(text)=>parts.push(json!({"type":if m.role=="assistant"{"output_text"}else{"input_text"},"text":text})),
@@ -228,6 +263,9 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     }
     if let Some(format) = &r.output_format {
         v["text"] = json!({"format":encode_openai_format(format, false)});
+    }
+    if let Some(verbosity) = &r.verbosity {
+        v["text"]["verbosity"] = json!(verbosity);
     }
     super::super::reasoning::encode(&r.reasoning, "openai-responses", &mut v)?;
     super::super::reasoning::normalize_openai_sampling(&r.model, "openai-responses", &mut v);

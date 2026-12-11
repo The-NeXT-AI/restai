@@ -9,11 +9,12 @@ pub(super) struct StopSequences {
     sequences: Vec<String>,
     pending: String,
     matched: bool,
+    saw_tool: bool,
 }
 
 impl StopSequences {
     pub(super) fn new(sequences: Vec<String>) -> Self {
-        Self { sequences, pending: String::new(), matched: false }
+        Self { sequences, pending: String::new(), matched: false, saw_tool: false }
     }
 
     fn text(&mut self, text: &str) -> String {
@@ -49,7 +50,7 @@ impl StopSequences {
                     if !text.is_empty() {
                         kept.push(Content::Text(text));
                     }
-                    if self.matched {
+                    if self.matched && !self.saw_tool {
                         completion.reason = StopReason::Stop;
                         break;
                     }
@@ -58,11 +59,12 @@ impl StopSequences {
                     if !self.pending.is_empty() {
                         kept.push(Content::Text(std::mem::take(&mut self.pending)));
                     }
-                    // A declared tool call must reach the client as a complete batch.
                     if matches!(part, Content::ToolCall { .. }) {
-                        self.sequences.clear();
+                        self.saw_tool = true;
+                        kept.push(part);
+                    } else if !self.matched {
+                        kept.push(part);
                     }
-                    kept.push(part);
                 }
             }
         }
@@ -83,7 +85,14 @@ impl StopSequences {
                     }
                 }
                 Delta::Usage(_) | Delta::Heartbeat => out.push(delta),
-                Delta::Finish(_) if self.matched => out.push(Delta::Finish(StopReason::Stop)),
+                Delta::Finish(_) if self.matched && !self.saw_tool => out.push(Delta::Finish(StopReason::Stop)),
+                Delta::Finish(_) if self.matched => out.push(delta),
+                Delta::ToolStart { .. } if !self.matched || self.saw_tool => {
+                    self.flush(&mut out);
+                    self.saw_tool = true;
+                    out.push(delta);
+                }
+                Delta::ToolArguments { .. } if self.saw_tool => out.push(delta),
                 Delta::End => {
                     self.flush(&mut out);
                     out.push(Delta::End);
@@ -91,9 +100,6 @@ impl StopSequences {
                 _ if self.matched => {}
                 delta => {
                     self.flush(&mut out);
-                    if matches!(delta, Delta::ToolStart { .. }) {
-                        self.sequences.clear();
-                    }
                     out.push(delta);
                 }
             }

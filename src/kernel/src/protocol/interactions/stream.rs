@@ -507,6 +507,7 @@ impl StreamEncoder for Encoder {
         }
         let mut out = Vec::new();
         match delta {
+            Delta::Annotations(_) => {}
             Delta::ReasoningSignature(_)
             | Delta::RedactedThinking(_)
             | Delta::ReasoningDetails(_) => {

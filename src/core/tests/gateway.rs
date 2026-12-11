@@ -3303,3 +3303,68 @@ async fn inference_retry_is_cancelled_when_the_caller_disconnects() {
     tokio::time::sleep(Duration::from_millis(1400)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn restores_gemini_tool_signature_through_responses_without_sharing_it_across_credentials() {
+    let upstream = mock(|req| async move {
+        let streaming = req.uri().path().ends_with(":streamGenerateContent");
+        let body: Value = serde_json::from_slice(&req.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let history = body["contents"].as_array().unwrap();
+        let reply = if history.len() == 1 {
+            json!({"responseId":"gemini_test","modelVersion":"fixture","candidates":[{"index":0,
+                "content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"city":"杭州"}},
+                "thoughtSignature":"c2lnbmF0dXJl"}]},"finishReason":"STOP"}],
+                "usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}})
+        } else {
+            if history[1]["parts"][0]["thoughtSignature"] != "c2lnbmF0dXJl" {
+                return Response::builder().status(StatusCode::BAD_REQUEST)
+                    .body(full(json!({"error":{"message":"Missing fixture signature"}}))).unwrap();
+            }
+            assert_eq!(history[1]["parts"][0]["functionCall"]["id"], history[2]["parts"][0]["functionResponse"]["id"]);
+            json!({"responseId":"gemini_test_done","modelVersion":"fixture","candidates":[{"index":0,
+                "content":{"role":"model","parts":[{"text":"Done"}]},"finishReason":"STOP"}],
+                "usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3}})
+        };
+        if streaming {
+            let event = format!("data: {reply}\n\n");
+            Response::builder().header("content-type","text/event-stream")
+                .body(stream(futures_util::stream::once(async move { Ok(Frame::data(Bytes::from(event))) }))).unwrap()
+        } else {
+            Response::new(full(reply))
+        }
+    }).await;
+    let mut config = config(&upstream.url, "openai-responses", "gemini");
+    config.routes[0].upstream_url = format!("{}/v1beta/models/provider-model:generateContent", upstream.url);
+    let server = gateway(config, Registry::builtins()).await;
+    let url = format!("{}/v1/chat/completions", server.url);
+    let http = client();
+    for streaming in [false, true] {
+        let reply = http.post(&url).bearer_auth("fixture-a")
+            .json(&json!({"model":"fixture","input":"Look it up.","store":false,"stream":streaming}))
+            .send().await.unwrap().error_for_status().unwrap();
+        let first: Value = if streaming {
+            let events = reply.text().await.unwrap();
+            events.lines().filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|event| event["type"] == "response.completed")
+                .expect("Responses terminal")["response"].clone()
+        } else {
+            reply.json().await.unwrap()
+        };
+        let call = &first["output"][0];
+        assert_eq!(call["name"], "lookup");
+        let input = |call: &Value| json!({"model":"fixture","store":false,"input":[
+            {"role":"user","content":"Look it up."},call,
+            {"type":"function_call_output","call_id":call["call_id"],"output":"Found"}
+        ]});
+        let wrong_credential = http.post(&url).bearer_auth("fixture-b").json(&input(call)).send().await.unwrap();
+        assert_eq!(wrong_credential.status(), StatusCode::BAD_REQUEST);
+        let mut changed = call.clone();
+        changed["arguments"] = json!("{\"city\":\"上海\"}");
+        let wrong_args = http.post(&url).bearer_auth("fixture-a").json(&input(&changed)).send().await.unwrap();
+        assert_eq!(wrong_args.status(), StatusCode::BAD_REQUEST);
+        let result: Value = http.post(&url).bearer_auth("fixture-a").json(&input(call)).send().await
+            .unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(result["output"][0]["content"][0]["text"], "Done");
+    }
+}

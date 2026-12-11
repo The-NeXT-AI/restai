@@ -6,6 +6,7 @@ mod catalog;
 mod channel;
 mod counting;
 mod federation;
+mod gemini_history;
 mod http_policy;
 mod inference_retry;
 mod live_webrtc;
@@ -15,6 +16,7 @@ pub(crate) mod body;
 mod limits;
 mod media;
 mod operations;
+mod response_compat;
 mod server_tools;
 mod speech_bridge;
 mod speech_websocket;
@@ -168,6 +170,7 @@ pub struct PreparedGateway {
     config: Config,
     registry: Registry,
     routes: Vec<PreparedRoute>,
+    gemini_replay: bool,
     routing: crate::routing::PreparedRouting,
     metric_series: Vec<Option<Arc<crate::telemetry::Series>>>,
     unmatched_metrics: Option<Arc<crate::telemetry::Series>>,
@@ -975,6 +978,7 @@ impl PreparedGateway {
             upstream_limit,
             config,
             registry,
+            gemini_replay: routes.iter().any(|route| route.upstream.name() == "gemini"),
             routes,
             http,
             gateway_key,
@@ -1692,6 +1696,7 @@ impl PreparedGateway {
             .map(|spec| operations::RequestHead::new(&req, spec))
             .transpose()?;
         let (parts, body) = req.into_parts();
+        let replay_identity = self.gemini_replay.then(|| gemini_history::request_identity(&parts.headers));
         let client_head = route
             .http_policy
             .is_some()
@@ -2251,11 +2256,45 @@ impl PreparedGateway {
                     .as_ref()
                     .is_some_and(|d| d.requires_metering()));
         let mut request_owner = None;
-        let apply_local_stop = convert && route.upstream.name() == "openai-responses";
-        let take_local_stop = move |request: &mut crate::protocol::GenerateRequest| {
-            if apply_local_stop { std::mem::take(&mut request.stop) } else { Vec::new() }
-        };
+        let replay = replay_identity.filter(|_| convert && route.upstream.name() == "gemini")
+            .map(|identity| gemini_history::Session::new(
+                self.resources.gemini_history.clone(), &route.config.path,
+                &route.config.upstream_url, &identity, &route.headers,
+            ));
+        let mut replay_scope = None;
+        let mut compat = response_compat::Options::default();
         let mut local_stop = Vec::new();
+        let upstream_name = route.upstream.name().to_owned();
+        let prepare = move |session: Option<&gemini_history::Session>, request: &mut crate::protocol::GenerateRequest| {
+            let replay = if let Some(session) = session {
+                session.restore(request)?;
+                Some(session.scope(&request.model))
+            } else { None };
+            let provider_serial = matches!(upstream_name.as_str(), "gemini" | "gemini-interactions");
+            let legacy_chat = request.legacy_function_calls;
+            let serial_tools = legacy_chat || (provider_serial && request.parallel_tool_calls == Some(false));
+            if provider_serial {
+                request.parallel_tool_calls = None;
+                if serial_tools && !request.tools.is_empty() {
+                    request.messages.insert(0, crate::protocol::Message {
+                        role: "system".into(),
+                        content: vec![crate::protocol::Content::Text(
+                            "Use at most one tool in this response and wait for its result before using another tool.".into(),
+                        )],
+                    });
+                }
+            } else if legacy_chat {
+                request.parallel_tool_calls = Some(false);
+            }
+            let model = request.model.rsplit('/').next().unwrap_or_default();
+            let no_upstream_stop = upstream_name == "openai-responses"
+                || (upstream_name == "openai" && (model == "o3" || model.starts_with("o3-")
+                    || model == "o4-mini" || model.starts_with("o4-mini-")));
+            let stop = if no_upstream_stop { std::mem::take(&mut request.stop) } else { Vec::new() };
+            let validate_json = upstream_name == "anthropic"
+                && matches!(request.output_format, Some(crate::protocol::OutputFormat::JsonObject));
+            Ok::<_, Error>((replay, stop, response_compat::Options { legacy_chat, serial_tools, validate_json }))
+        };
         let (metadata, chain) = if let Some(mut canonical) = routing_canonical.take() {
             let metadata = crate::protocol::RequestMetadata {
                 model: canonical.model.clone(),
@@ -2267,7 +2306,7 @@ impl PreparedGateway {
             if let Some(model) = &route.config.upstream_model {
                 canonical.model = model.clone();
             }
-            local_stop = take_local_stop(&mut canonical);
+            (replay_scope, local_stop, compat) = prepare(replay.as_ref(), &mut canonical)?;
             let output = if route.upstream.asynchronous() {
                 route.upstream.encode_request_async(&canonical).await?
             } else {
@@ -2343,7 +2382,8 @@ impl PreparedGateway {
                     .resources
                     .tasks
                     .enter(crate::integrations::tasks::Kind::Json);
-                let (metadata, chain, budget, stop) = tokio::task::spawn_blocking(move || {
+                let replay_for_job = replay.clone();
+                let (metadata, chain, budget, scope, stop, options) = tokio::task::spawn_blocking(move || {
                     let _activity = activity;
                     let _job = job;
                     let (metadata, mut canonical) =
@@ -2353,7 +2393,7 @@ impl PreparedGateway {
                     if let Some(model) = config.upstream_model {
                         canonical.model = model;
                     }
-                    let stop = take_local_stop(&mut canonical);
+                    let (scope, stop, options) = prepare(replay_for_job.as_ref(), &mut canonical)?;
                     let output = upstream.encode_request(&canonical)?;
                     let output = Bytes::from(crate::json::to_vec(&output)?);
                     drop(lease);
@@ -2363,13 +2403,17 @@ impl PreparedGateway {
                         metadata,
                         crate::buffer::BufferChain::from(output),
                         request_budget,
+                        scope,
                         stop,
+                        options,
                     ))
                 })
                 .await
                 .map_err(|_| Error::Protocol("request conversion task failed".into()))??;
                 request_budget = budget;
                 local_stop = stop;
+                replay_scope = scope;
+                compat = options;
                 (metadata, chain)
             } else {
                 let (metadata, mut canonical) = if route.client.asynchronous() {
@@ -2387,7 +2431,7 @@ impl PreparedGateway {
                 if let Some(model) = &route.config.upstream_model {
                     canonical.model = model.clone();
                 }
-                local_stop = take_local_stop(&mut canonical);
+                (replay_scope, local_stop, compat) = prepare(replay.as_ref(), &mut canonical)?;
                 let output = if route.upstream.asynchronous() {
                     route.upstream.encode_request_async(&canonical).await?
                 } else {
@@ -2430,7 +2474,7 @@ impl PreparedGateway {
                 if let Some(model) = &route.config.upstream_model {
                     canonical.model = model.clone();
                 }
-                local_stop = take_local_stop(&mut canonical);
+                (replay_scope, local_stop, compat) = prepare(replay.as_ref(), &mut canonical)?;
                 if route.upstream.asynchronous() {
                     route.upstream.encode_request_async(&canonical).await?
                 } else {
@@ -2638,21 +2682,25 @@ impl PreparedGateway {
             // so same-protocol funded streams stay raw byte passthrough.
             let emit_usage = include_usage || life.strict_metering() || life.byok_active;
             let codecs = if convert {
-                let upstream = route.upstream.stream_decoder(c.max_event_bytes);
+                let mut upstream = route.upstream.stream_decoder(c.max_event_bytes);
+                if let Some((session, scope)) = replay.zip(replay_scope) {
+                    upstream = Box::new(gemini_history::Decoder { upstream, session, scope });
+                }
                 let decoder: Box<dyn StreamDecoder> = if local_stop.is_empty() {
                     upstream
                 } else {
                     Box::new(stop_sequences::Decoder { upstream, stop: stop_sequences::StopSequences::new(local_stop) })
                 };
-                Some((
-                    decoder,
-                    route.client.stream_encoder_at(
-                        &model,
-                        emit_usage,
-                        c.max_event_bytes,
-                        crate::integrations::epoch_seconds(),
-                    ),
-                ))
+                let decoder = if compat.serial_tools || compat.validate_json {
+                    Box::new(response_compat::Decoder::new(decoder, compat, c.max_event_bytes)) as Box<dyn StreamDecoder>
+                } else { decoder };
+                let encoder = route.client.stream_encoder_at(
+                    &model, emit_usage, c.max_event_bytes, crate::integrations::epoch_seconds(),
+                );
+                let encoder = if compat.legacy_chat {
+                    Box::new(response_compat::LegacyEncoder(encoder)) as Box<dyn StreamEncoder>
+                } else { encoder };
+                Some((decoder, encoder))
             } else {
                 None
             };
@@ -2887,16 +2935,23 @@ impl PreparedGateway {
                         upstream.decode_response_buffer(lease.data_mut())
                     }
                     .map_err(|e| Error::Protocol(e.to_string()))?;
+                    if let Some((session, scope)) = replay.zip(replay_scope) {
+                        session.complete(scope, &mut completion)?;
+                    }
                     if !local_stop.is_empty() {
                         stop_sequences::StopSequences::new(local_stop).complete(&mut completion);
                     }
+                    compat.complete(&mut completion)?;
                     completion.model = model;
                     // Return a validated source meter even if client encoding or
                     // output-budget admission fails. Those are delivery failures.
                     let output = client
                         .encode_response_at(&completion, crate::integrations::epoch_seconds())
                         .map_err(|e| Error::Protocol(e.to_string()))
-                        .and_then(|value| crate::json::to_vec(&value).map(Bytes::from))
+                        .and_then(|mut value| {
+                            if compat.legacy_chat { response_compat::legacy_chat(&mut value); }
+                            crate::json::to_vec(&value).map(Bytes::from)
+                        })
                         .and_then(|output| {
                             budget.resize(output.len())?;
                             Ok(output)
@@ -2932,11 +2987,15 @@ impl PreparedGateway {
                         }
                         .map_err(|e| Error::Protocol(e.to_string()))?;
                         life.upstream_complete = true;
+                        if let Some((session, scope)) = replay.zip(replay_scope) {
+                            session.complete(scope, &mut completion)?;
+                        }
                         if !local_stop.is_empty() {
                             stop_sequences::StopSequences::new(local_stop).complete(&mut completion);
                         }
+                        compat.complete(&mut completion)?;
                         completion.model = model;
-                        if route.client.asynchronous() {
+                        let mut converted = if route.client.asynchronous() {
                             route.client.encode_response_async(&completion).await
                         } else {
                             route.client.encode_response_at(
@@ -2944,7 +3003,9 @@ impl PreparedGateway {
                                 crate::integrations::epoch_seconds(),
                             )
                         }
-                        .map_err(|e| Error::Protocol(e.to_string()))?
+                        .map_err(|e| Error::Protocol(e.to_string()))?;
+                        if compat.legacy_chat { response_compat::legacy_chat(&mut converted); }
+                        converted
                     } else {
                         let value = crate::json::from_mut_slice(lease.data_mut())
                             .map_err(|_| Error::Protocol("invalid upstream JSON".into()))?;

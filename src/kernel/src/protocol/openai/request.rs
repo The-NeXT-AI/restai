@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 
 pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
     let mut r = base(v);
+    r.legacy_function_calls = v.get("functions").is_some_and(|f| !f.is_null())
+        || v.get("function_call").is_some_and(|f| !f.is_null());
+    r.verbosity = verbosity(v.at("verbosity"))?;
     allowed(
         v,
         &[
@@ -21,6 +24,7 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             "tool_choice",
             "stream_options",
             "response_format",
+            "verbosity",
             "parallel_tool_calls",
             "metadata",
             "functions",
@@ -263,6 +267,7 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         let before = messages.len();
         for c in &m.content {
             match c {
+            Content::Annotations(_) => continue,
             Content::Reasoning{..}|Content::RedactedThinking(_)|Content::ReasoningDetails(_)=>{},
             Content::Text(t)=>text.push_str(t),
             Content::Media(_)|Content::Refusal(_)=>unreachable!("handled media branch"),
@@ -316,6 +321,9 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     }
     if let Some(parallel) = r.parallel_tool_calls {
         v["parallel_tool_calls"] = json!(parallel);
+    }
+    if let Some(verbosity) = &r.verbosity {
+        v["verbosity"] = json!(verbosity);
     }
     if let Some(format) = &r.output_format {
         v["response_format"] = encode_openai_format(format, true);

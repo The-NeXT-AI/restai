@@ -11,6 +11,8 @@ pub enum Delta {
         usage: Usage,
     },
     Text(String),
+    /// Provider annotations carried separately from answer text.
+    Annotations(Vec<serde_json::Value>),
     Refusal(String),
     Reasoning(String),
     ReasoningSignature(String),

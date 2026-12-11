@@ -227,6 +227,7 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
     let mut steps = Vec::new();
     for p in &c.content {
         steps.push(match p {
+            Content::Annotations(_) => continue,
             Content::Reasoning {
                 text,
                 signature: None,

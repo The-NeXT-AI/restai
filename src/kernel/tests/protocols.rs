@@ -716,7 +716,60 @@ fn responses_preserves_usage_and_citations_in_chat_json() {
             "input_tokens_details":{"cached_tokens":8},"output_tokens_details":{"reasoning_tokens":2}}
     })).unwrap();
     let wire = BuiltinAdapter(WireProtocol::Openai).encode_response(&completion).unwrap();
-    assert_eq!(wire["choices"][0]["message"]["content"], "Answer\n\n[Reference](<https://example.org/reference>)");
+    assert_eq!(wire["choices"][0]["message"]["content"], "Answer");
+    assert_eq!(wire["choices"][0]["message"]["annotations"][0]["url_citation"]["url"], "https://example.org/reference");
     assert_eq!(wire["usage"]["prompt_tokens_details"]["cached_tokens"], 8);
     assert_eq!(wire["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);
+}
+
+#[test]
+fn admits_the_same_bounded_json_and_function_fields_after_translation() {
+    let chat = BuiltinAdapter(WireProtocol::Openai);
+    let mut input = request();
+    input["stream"] = json!(false);
+    input.as_object_mut().unwrap().remove("stop");
+    input["response_format"] = json!({"type":"json_schema","json_schema":{"name":"fixture","schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false},"strict":true}});
+    let canonical = chat.decode_request(input).unwrap();
+    for protocol in ["openai", "openai-responses", "gemini"] {
+        let adapter = restai_kernel::protocol::builtin_adapter(protocol).unwrap();
+        let wire = adapter.encode_request(&canonical).unwrap();
+        let result = adapter.inspect_metered_request(restai_kernel::json::Ref::Compat(&wire), false, "test").unwrap();
+        assert_eq!(result.output_cap, Some(128), "{protocol}");
+    }
+}
+
+#[test]
+fn citations_are_outside_structured_json_in_a_converted_chat_stream() {
+    let source = restai_kernel::protocol::responses::Adapter;
+    let mut decoder = source.stream_decoder(16384);
+    let mut encoder = BuiltinAdapter(WireProtocol::Openai).stream_encoder("test", true, 16384);
+    let text = r#"{"city":"杭州"}"#;
+    let annotation = json!({"type":"url_citation","title":"Reference","url":"https://example.org/reference","start_index":0,"end_index":6});
+    let part = json!({"type":"output_text","text":text,"annotations":[annotation]});
+    let item = json!({"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[part]});
+    let terminal = json!({"id":"r","object":"response","model":"test","status":"completed","output":[item],"usage":{"input_tokens":12,"output_tokens":2,"total_tokens":14}});
+    let events = [
+        ("response.created", json!({"response":{"id":"r","object":"response","model":"test","status":"in_progress","output":[]}})),
+        ("response.output_item.added", json!({"output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","content":[]}})),
+        ("response.content_part.added", json!({"output_index":0,"item_id":"msg_1","content_index":0,"part":{"type":"output_text","text":"","annotations":[]}})),
+        ("response.output_text.done", json!({"output_index":0,"item_id":"msg_1","content_index":0,"text":text})),
+        ("response.content_part.done", json!({"output_index":0,"item_id":"msg_1","content_index":0,"part":part})),
+        ("response.output_item.done", json!({"output_index":0,"item":item})),
+        ("response.completed", json!({"response":terminal})),
+    ];
+    let mut delivered = String::new();
+    let mut citation_seen = false;
+    for (i, (kind, mut event)) in events.into_iter().enumerate() {
+        event["type"] = json!(kind);
+        event["sequence_number"] = json!(i);
+        for event in decoder.transcode(Event::json(Some(kind), &event).unwrap(), encoder.as_mut()).unwrap() {
+            if let Ok(reply) = serde_json::from_slice::<Value>(&event.data) {
+                let delta = &reply["choices"][0]["delta"];
+                delivered.push_str(delta["content"].as_str().unwrap_or(""));
+                citation_seen |= delta["annotations"][0]["url_citation"]["title"] == "Reference";
+            }
+        }
+    }
+    assert_eq!(serde_json::from_str::<Value>(&delivered).unwrap(), json!({"city":"杭州"}));
+    assert!(citation_seen);
 }

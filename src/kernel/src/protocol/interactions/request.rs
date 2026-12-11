@@ -179,6 +179,8 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
             });
         }
     }
+    let mut tool_subset = None;
+    let mut strict_tools = false;
     if let Some(g) = v.get("generation_config") {
         allowed(
             g,
@@ -197,28 +199,25 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
             r.stop = crate::json::string_vec(stop)?;
         }
         if let Some(choice) = g.get("tool_choice") {
-            r.tool_choice = Some(if let Some(mode) = choice.as_str() {
-                match mode {
+            if let Some(mode) = choice.as_str() {
+                strict_tools = mode == "validated";
+                r.tool_choice = Some(match mode {
                     "auto" | "none" => json!(mode),
                     "any" => json!("required"),
+                    "validated" => json!("auto"),
                     _ => return Err(unsupported("Interactions tool choice mode")),
-                }
+                });
             } else {
                 allowed(choice, &["allowed_tools"])?;
-                let a = choice.at("allowed_tools");
-                allowed(a, &["mode", "tools"])?;
-                let names = array(a, "tools")?;
-                if a.at("mode") != "any" || names.len() != 1 {
-                    return Err(unsupported(
-                        "Interactions allowed_tools choice has no exact mapping",
-                    ));
+                let allowed = choice.at("allowed_tools");
+                super::super::request_support::allowed(allowed, &["mode", "tools"])?;
+                let mut mode = string(allowed, "mode")?;
+                if mode == "validated" {
+                    strict_tools = true;
+                    mode = "auto".into();
                 }
-                let name = names
-                    .get(0)
-                    .and_then(|n| n.as_str())
-                    .ok_or_else(|| Error::Invalid("tool name must be string".into()))?;
-                json!({"type":"function","function":{"name":name}})
-            });
+                tool_subset = Some((mode, crate::json::string_vec(allowed.at("tools"))?));
+            }
         }
     }
     if let Some(format) = v.get("response_format").filter(|f| !f.is_null()) {
@@ -245,6 +244,14 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
                 ));
             }
             r.tools.push(tool(t, "parameters")?);
+        }
+    }
+    if let Some((mode, names)) = tool_subset {
+        restrict_tools(&mut r, &mode, &names)?;
+    }
+    if strict_tools {
+        for tool in &mut r.tools {
+            tool.strict = Some(true);
         }
     }
     if let Some(choice) = &r.tool_choice {
@@ -282,6 +289,7 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         };
         for c in &m.content {
             match c {
+                Content::Annotations(_) => continue,
                 Content::Text(t) => parts.push(json!({"type":"text","text":t})),
                 Content::Media(m) if m.detail.is_none() && m.filename.is_none() && !m.mime_type.is_empty() => {
                     let kind = match m.kind {
@@ -359,14 +367,20 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     if !r.stop.is_empty() {
         g["stop_sequences"] = json!(r.stop);
     }
+    let strict = r.tools.iter().any(|tool| tool.strict == Some(true));
     if let Some(c) = &r.tool_choice {
         validate_choice(c)?;
         g["tool_choice"] = if let Some(mode) = c.as_str() {
-            json!(if mode == "required" { "any" } else { mode })
+            json!(match mode {
+                "required" => "any",
+                "auto" if strict => "validated",
+                mode => mode,
+            })
         } else {
             json!({"allowed_tools":{"mode":"any","tools":[c["function"]["name"]]}})
         };
     }
+    if strict && g.get("tool_choice").is_none() { g["tool_choice"] = json!("validated"); }
     if !g.as_object().expect("object").is_empty() {
         v["generation_config"] = g;
     }
@@ -377,7 +391,7 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         }
     }
     if !r.tools.is_empty() {
-        if r.parallel_tool_calls == Some(false) || r.tools.iter().any(|t| t.strict == Some(true)) {
+        if r.parallel_tool_calls == Some(false) {
             return Err(unsupported("Interactions route cannot enforce the requested tool constraints"));
         }
         v["tools"] = json!(r.tools.iter().map(|t| json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters})).collect::<Vec<_>>());
