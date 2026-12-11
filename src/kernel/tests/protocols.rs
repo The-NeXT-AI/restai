@@ -340,7 +340,11 @@ fn cached_anthropic_input_is_included_in_token_totals() {
     let c=a.decode_response(json!({"id":"m","model":"t","content":[{"type":"text","text":"x"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":7,"output_tokens":4}})).unwrap();
     assert_eq!(
         c.usage,
-        Usage::new(12, 4)
+        Usage {
+            cached_input: Some(7),
+            cache_write_input: Some(3),
+            ..Usage::new(12, 4)
+        }
     );
     let mut d = a.stream_decoder(4096);
     let start=d.decode(Event::json(Some("message_start"),&json!({"type":"message_start","message":{"id":"m","model":"t","usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":7,"output_tokens":0}}})).unwrap()).unwrap();
@@ -489,11 +493,10 @@ fn tools_without_optional_schema_have_valid_empty_object_schema() {
 fn malformed_tool_schema_and_usage_flags_are_rejected() {
     let mut v = request();
     v["tools"][0]["function"]["parameters"] = json!(null);
-    assert!(
-        BuiltinAdapter(WireProtocol::Openai)
-            .decode_request(v)
-            .is_err()
-    );
+    let chat = BuiltinAdapter(WireProtocol::Openai);
+    assert_eq!(chat.decode_request(v.clone()).unwrap().tools[0].parameters, json!({"type":"object","properties":{}}));
+    v["tools"][0]["function"]["parameters"] = json!([]);
+    assert!(chat.decode_request(v).is_err());
     let mut v = request();
     v["stream_options"]["include_usage"] = json!("yes");
     assert!(
