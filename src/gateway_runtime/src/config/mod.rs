@@ -36,7 +36,7 @@ pub struct Config {
     pub max_inflight: usize,
     /// Independent admission for request bodies, before upstream slots are acquired.
     pub max_reading: usize,
-    /// None divides the global capacity among configured routes/origins.
+    /// None shares global execution capacity without fixed route/origin shares.
     pub max_route_inflight: Option<usize>,
     pub max_upstream_inflight: Option<usize>,
     /// Encoded request/non-streaming response payloads, shared across workers.
