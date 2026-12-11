@@ -167,7 +167,7 @@ fn unsupported_state_agents_reasoning_hosted_tools_and_media_fail_closed_in_conv
         ("tools", json!([{"type":"google_search"}])),
         (
             "input",
-            json!({"type":"image","data":"YQ==","mime_type":"image/png"}),
+            json!({"type":"image","data":"YQ==","mime_type":"audio/wav"}),
         ),
         ("stream", json!("yes")),
     ] {
