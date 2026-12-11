@@ -5,7 +5,7 @@ max_connections = 1024
 max_inflight = 256
 # Separate request-body admission; slow uploads do not reserve execution slots.
 max_reading = 256
-# Omit to divide max_inflight across routes / distinct upstream origins.
+# Omit to share max_inflight across routes and upstream origins.
 # max_route_inflight = 128
 # max_upstream_inflight = 256
 # Encoded request / buffered JSON response payload budget across all workers.

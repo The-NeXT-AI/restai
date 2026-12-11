@@ -2054,6 +2054,52 @@ async fn slow_upload_does_not_reserve_upstream_execution_and_readers_are_route_i
 }
 
 #[tokio::test]
+async fn default_execution_quotas_allow_a_hot_route_to_use_idle_capacity() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = gate.clone();
+    let a = mock(move |_| {
+        let gate = held.clone();
+        async move {
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(stream(async_stream::try_stream! {
+                    yield Frame::data(Bytes::from_static(b"data: live\n\n"));
+                    let _permit = gate.acquire().await.unwrap();
+                }))
+                .unwrap()
+        }
+    })
+    .await;
+    let b = mock(|_| async { Response::new(full(json!({}))) }).await;
+    let mut c = config(&a.url, "openai", "openai");
+    c.max_inflight = 2;
+    let mut other = c.routes[0].clone();
+    other.path = "/other".into();
+    other.upstream_url = format!("{}/upstream", b.url);
+    c.routes.push(other);
+    let server = gateway(c, Registry::builtins()).await;
+    let http = client();
+    let url = format!("{}/v1/chat/completions", server.url);
+    let mut active = Vec::new();
+    for _ in 0..2 {
+        let r = http.post(&url).json(&chat(true)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let mut body = r.bytes_stream();
+        assert!(body.next().await.unwrap().is_ok());
+        active.push(body);
+    }
+    let r = http
+        .post(format!("{}/other", server.url))
+        .json(&chat(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(active);
+    gate.add_permits(2);
+}
+
+#[tokio::test]
 async fn upstream_and_route_quotas_leave_other_upstreams_available() {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let held = gate.clone();
@@ -2073,6 +2119,8 @@ async fn upstream_and_route_quotas_leave_other_upstreams_available() {
     let b = mock(|_| async { Response::new(full(json!({}))) }).await;
     let mut c = config(&a.url, "openai", "openai");
     c.max_inflight = 2;
+    c.max_route_inflight = Some(1);
+    c.max_upstream_inflight = Some(1);
     let mut alias = c.routes[0].clone();
     alias.path = "/alias".into();
     c.routes.push(alias);

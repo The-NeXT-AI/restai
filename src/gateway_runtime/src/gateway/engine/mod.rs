@@ -769,29 +769,10 @@ impl PreparedGateway {
             .filter(|r| r.client_protocol != "openai-live")
             .count();
         let limit_route_count = if existing_routes == 0 { base_count } else { existing_routes };
-        let origin_count = all_routes
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(i, r)| {
-                (*i >= base_count || !routing.has_path(*i))
-                    && (existing_routes == 0 || r.client_protocol != "openai-live")
-            })
-            .map(|(_, r)| {
-                reqwest::Url::parse(&r.upstream_url)
-                    .expect("validated URL")
-                    .origin()
-                    .ascii_serialization()
-            })
-            .collect::<std::collections::HashSet<_>>()
-            .len();
         let reading_limit = config.max_reading.div_ceil(limit_route_count.max(1));
-        let route_limit = config
-            .max_route_inflight
-            .unwrap_or_else(|| config.max_inflight.div_ceil(limit_route_count.max(1)));
-        let upstream_limit = config
-            .max_upstream_inflight
-            .unwrap_or_else(|| config.max_inflight.div_ceil(origin_count.max(1)));
+        // Execution shares the global budget unless the operator sets an isolation limit.
+        let route_limit = config.max_route_inflight.unwrap_or(config.max_inflight);
+        let upstream_limit = config.max_upstream_inflight.unwrap_or(config.max_inflight);
         let access_lane = previous
             .map(|p| p.access_lane)
             .unwrap_or_else(|| resources.next_access_lane.fetch_add(1, Ordering::Relaxed));
