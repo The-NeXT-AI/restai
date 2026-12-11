@@ -3431,6 +3431,7 @@ async fn restores_gemini_tool_signature_through_responses_without_sharing_it_acr
         }
     }).await;
     let mut config = config(&upstream.url, "openai-responses", "gemini");
+    config.routes[0].upstream_model = None;
     config.routes[0].upstream_url = format!("{}/v1beta/models/provider-model:generateContent", upstream.url);
     let server = gateway(config, Registry::builtins()).await;
     let url = format!("{}/v1/chat/completions", server.url);
