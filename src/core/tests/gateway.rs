@@ -180,7 +180,7 @@ async fn chat_with_legacy_thinking_off_reaches_a_responses_upstream() {
         assert!(body.get("thinking").is_none());
         assert_eq!(body["max_output_tokens"], 280);
         Response::new(full(json!({
-            "id":"resp_compat","model":"provider-model","status":"completed",
+            "id":"resp_compat","object":"response","model":"provider-model","status":"completed",
             "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],
             "usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}
         })))
