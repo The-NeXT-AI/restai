@@ -94,7 +94,11 @@ pub(super) fn usage(v: Ref<'_>) -> Usage {
     Usage {
         input: v.at("prompt_tokens").as_u64().unwrap_or(0),
         output: v.at("completion_tokens").as_u64().unwrap_or(0),
-        cached_input: v.at("prompt_tokens_details").at("cached_tokens").as_u64(),
+        cached_input: v
+            .at("prompt_tokens_details")
+            .at("cached_tokens")
+            .as_u64()
+            .or_else(|| v.at("prompt_cache_hit_tokens").as_u64()),
         cache_write_input: v.at("prompt_tokens_details").at("cache_write_tokens").as_u64(),
         reasoning_output: v.at("completion_tokens_details").at("reasoning_tokens").as_u64(),
     }

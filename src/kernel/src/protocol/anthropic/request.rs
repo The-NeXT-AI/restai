@@ -4,7 +4,14 @@ use crate::json::Ref;
 use crate::{Error, Result};
 use serde_json::{Value, json};
 
+fn tool_search_requires_native() -> Error {
+    unsupported("Anthropic Tool Search requires a native Messages upstream; set ENABLE_TOOL_SEARCH=false in Claude Code to send complete tool definitions")
+}
+
 pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
+    if v.get("safeguards").is_some() {
+        return Err(unsupported("Anthropic safeguards require a native Messages upstream; the gateway cannot enforce the permission classifier through protocol conversion"));
+    }
     let mut r = base(v);
     allowed(
         v,
@@ -45,10 +52,14 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
     for m in array(v, "messages")? {
         allowed(m, &["role", "content"])?;
         let role = string(m, "role")?;
-        if !["user", "assistant"].contains(&role.as_str()) {
-            return Err(unsupported(format!("Anthropic role {role}")));
-        }
-        let content = anthropic_content(m.at("content"))?;
+        let content = match role.as_str() {
+            "user" | "assistant" => anthropic_content(m.at("content"))?,
+            // Keep inline system instructions in sequence rather than merging
+            // them into the top-level instruction before the conversation.
+            "system" if !m.at("content").is_null() => texts(m.at("content"))?,
+            "system" => return Err(Error::Invalid("Anthropic system message requires text content".into())),
+            _ => return Err(unsupported(format!("Anthropic role {role}"))),
+        };
         r.messages.push(Message { role, content });
     }
     if let Some(stop) = v.get("stop_sequences") {
@@ -59,11 +70,22 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             .as_array()
             .ok_or_else(|| Error::Invalid("tools must be array".into()))?
         {
-            allowed(t, &["type", "name", "description", "input_schema", "strict", "cache_control"])?;
+            if t.at("type").as_str().is_some_and(|kind| kind.starts_with("tool_search_tool_")) {
+                return Err(tool_search_requires_native());
+            }
+            allowed(t, &["type", "name", "description", "input_schema", "strict", "cache_control", "defer_loading"])?;
             if !t.at("type").is_null() && t.at("type") != "custom" {
                 return Err(unsupported("Anthropic hosted tool requires native support"));
             }
             check_cache_control(t)?;
+            if let Some(flag) = t.get("defer_loading") {
+                match flag.as_bool() {
+                    // False is equivalent to an ordinary, eagerly declared function.
+                    Some(false) => {}
+                    Some(true) => return Err(tool_search_requires_native()),
+                    None => return Err(Error::Invalid("Anthropic defer_loading must be boolean".into())),
+                }
+            }
             r.tools.push(tool(t, "input_schema")?);
         }
     }
@@ -96,14 +118,18 @@ pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
                 allowed(p, &["type", "thinking", "signature"])?;
                 Ok(Content::Reasoning {
                     text: string(p, "thinking")?,
+                    // Some clients echo unsigned thinking with an empty placeholder.
+                    // Preserve opaque nonempty signatures exactly.
                     signature: p
                         .get("signature")
                         .map(|s| {
-                            s.as_str().map(str::to_owned).ok_or_else(|| {
+                            s.as_str().ok_or_else(|| {
                                 Error::Invalid("thinking signature must be string".into())
                             })
                         })
-                        .transpose()?,
+                        .transpose()?
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
                 })
             }
             Some("redacted_thinking") => {
@@ -146,6 +172,8 @@ pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
                                 let text = string(part, "text")?;
                                 all_text.push_str(&text);
                                 wire.push(json!({"type":"input_text","text":text}));
+                            } else if part.at("type") == "tool_reference" {
+                                return Err(tool_search_requires_native());
                             } else {
                                 let Content::Media(media) = super::super::media::decode_anthropic(part)? else {
                                     return Err(unsupported("Anthropic tool result part"));
@@ -162,6 +190,7 @@ pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
                     },
                 })
             }
+            Some("tool_reference" | "tool_search_tool_result") => Err(tool_search_requires_native()),
             _ => Err(unsupported("unsupported Anthropic content block")),
         })
         .collect()
@@ -226,12 +255,14 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     let mut messages: Vec<Value> = Vec::new();
     for m in &r.messages {
         if matches!(m.role.as_str(), "system" | "developer") {
-            for c in &m.content {
-                if let Content::Text(t) = c {
-                    systems.push(json!({"type":"text","text":t}));
-                } else {
-                    return Err(unsupported("non-text system content"));
-                }
+            if m.content.iter().any(|part| !matches!(part, Content::Text(_))) {
+                return Err(unsupported("non-text system content"));
+            }
+            let content = anthropic_blocks(&m.content)?;
+            if messages.is_empty() || m.role == "developer" {
+                systems.extend(content);
+            } else {
+                messages.push(json!({"role":"system","content":content}));
             }
         } else {
             let role = if m.role == "tool" { "user" } else { &m.role };

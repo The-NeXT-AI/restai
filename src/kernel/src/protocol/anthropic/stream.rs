@@ -29,7 +29,7 @@ pub struct Decoder {
     tools: BTreeMap<usize, bool>,
     max: usize,
     retained: usize,
-    input_parts: [u64; 3],
+    uncached_input: u64,
 }
 impl Decoder {
     pub fn new(max: usize) -> Self {
@@ -47,7 +47,7 @@ impl Decoder {
             tools: BTreeMap::new(),
             max,
             retained: 0,
-            input_parts: [0; 3],
+            uncached_input: 0,
         }
     }
     fn start(&mut self, v: Ref<'_>, out: &mut Output<'_>) {
@@ -132,18 +132,11 @@ impl Decoder {
                     return Err(protocol("duplicate message_start"));
                 }
                 let m = v.at("message");
-                self.usage = super::response::usage(m.at("usage"));
-                self.input_parts = [
-                    m.at("usage").at("input_tokens").as_u64().unwrap_or(0),
-                    m.at("usage")
-                        .at("cache_creation_input_tokens")
-                        .as_u64()
-                        .unwrap_or(0),
-                    m.at("usage")
-                        .at("cache_read_input_tokens")
-                        .as_u64()
-                        .unwrap_or(0),
-                ];
+                super::response::update_usage(
+                    m.at("usage"),
+                    &mut self.uncached_input,
+                    &mut self.usage,
+                );
                 self.start(m, out);
             }
             "content_block_start" => {
@@ -252,27 +245,11 @@ impl Decoder {
                 if !self.started || !self.blocks.is_empty() {
                     return Err(protocol("message_delta before blocks closed"));
                 }
-                for (i, key) in [
-                    "input_tokens",
-                    "cache_creation_input_tokens",
-                    "cache_read_input_tokens",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    if let Some(n) = v.at("usage").at(key).as_u64() {
-                        self.input_parts[i] = n;
-                    }
-                }
-                self.usage.input = self
-                    .input_parts
-                    .iter()
-                    .fold(0u64, |sum, n| sum.saturating_add(*n));
-                if let Some(n) = v.at("usage").at("output_tokens").as_u64() {
-                    self.usage.output = n;
-                }
-                self.usage.cache_write_input = v.at("usage").at("cache_creation_input_tokens").as_u64().or(self.usage.cache_write_input);
-                self.usage.cached_input = v.at("usage").at("cache_read_input_tokens").as_u64().or(self.usage.cached_input);
+                super::response::update_usage(
+                    v.at("usage"),
+                    &mut self.uncached_input,
+                    &mut self.usage,
+                );
                 out.push(Delta::Usage(self.usage));
                 if let Some(s) = v.at("delta").at("stop_reason").as_str() {
                     if self.finished {

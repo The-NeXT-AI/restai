@@ -295,6 +295,57 @@ fn interleaved_stream_order_matches_owned_and_fused_paths_across_every_supported
     }
 }
 #[test]
+fn anthropic_empty_signature_is_unsigned_in_chat_tool_history() {
+    let messages = adapter("anthropic");
+    let chat = adapter("openai");
+    let mut request = json!({
+        "model":"m", "max_tokens":128,
+        "messages":[
+            {"role":"user","content":"run the tool"},
+            {"role":"assistant","content":[
+                {"type":"thinking","thinking":"prior thought","signature":""},
+                {"type":"tool_use","id":"call_1","name":"f","input":{}}
+            ]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ok"}]}
+        ]
+    });
+    let mut buffer = serde_json::to_vec(&request).unwrap();
+    let (_, parsed) = messages
+        .decode_request_buffer(&mut buffer, "/v1/messages")
+        .unwrap();
+    let wire = chat.encode_request(&parsed).unwrap();
+    assert_eq!(wire["messages"][1]["reasoning_content"], "prior thought");
+    assert_eq!(wire["messages"][1]["tool_calls"][0]["id"], "call_1");
+    assert_eq!(
+        wire["messages"][2],
+        json!({"role":"tool","tool_call_id":"call_1","content":"ok"})
+    );
+    let owned = messages.decode_request(request.clone()).unwrap();
+    assert_eq!(chat.encode_request(&owned).unwrap(), wire);
+
+    for signature in ["opaque-signature", " "] {
+        request["messages"][1]["content"][0]["signature"] = json!(signature);
+        let parsed = messages.decode_request(request.clone()).unwrap();
+        assert!(
+            chat.encode_request(&parsed).is_err(),
+            "nonempty signatures stay opaque"
+        );
+        assert_eq!(
+            messages.encode_request(&parsed).unwrap()["messages"][1]["content"][0]["signature"],
+            signature
+        );
+    }
+    request["messages"][1]["content"][0]["signature"] = json!(42);
+    assert!(messages.decode_request(request.clone()).is_err());
+    request["messages"][1]["content"][0] = json!({"type":"redacted_thinking","data":"opaque"});
+    let parsed = messages.decode_request(request).unwrap();
+    assert!(
+        chat.encode_request(&parsed).is_err(),
+        "redacted blocks stay opaque"
+    );
+}
+
+#[test]
 fn signed_omitted_and_redacted_anthropic_blocks_roundtrip_without_fabricating_signatures() {
     let v = json!({"id":"c","model":"m","content":[{"type":"thinking","thinking":"","signature":"opaque"},{"type":"redacted_thinking","data":"encrypted"},{"type":"text","text":"answer"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":7}});
     let c = adapter("anthropic").decode_response(v.clone()).unwrap();

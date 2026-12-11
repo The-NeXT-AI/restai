@@ -265,6 +265,9 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     let mut contents = Vec::new();
     let mut names = HashMap::new();
     for m in &r.messages {
+        if m.role == "system" && !contents.is_empty() {
+            return Err(unsupported("Gemini GenerateContent cannot preserve an inline system message"));
+        }
         let mut parts = Vec::new();
         for c in &m.content {
             parts.push(match c {

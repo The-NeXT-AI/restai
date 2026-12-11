@@ -1,0 +1,58 @@
+# Start after setting RESTAI_API_KEY in the same PowerShell session:
+# .\restai.exe -c .\restai.qwen-multiprotocol.toml
+# The Qwen backend remains local on port 18906; only RestAI listens on all IPv4 interfaces.
+listen = "0.0.0.0:18907"
+gateway_api_key_env = "RESTAI_API_KEY"
+workers = 2
+
+# Existing OpenAI Chat Completions route (same-protocol passthrough).
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:18906/v1/chat/completions"
+upstream_model = "Qwen/Qwen4-35B-A3B"
+
+# Anthropic Messages -> OpenAI Chat Completions.
+[[routes]]
+path = "/v1/messages"
+client_protocol = "anthropic"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:18906/v1/chat/completions"
+upstream_model = "Qwen/Qwen4-35B-A3B"
+
+# Stateless OpenAI Responses -> OpenAI Chat Completions.
+[[routes]]
+path = "/v1/responses"
+client_protocol = "openai-responses"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:18906/v1/chat/completions"
+upstream_model = "Qwen/Qwen4-35B-A3B"
+
+# Gemini GenerateContent: the client-side model alias is qwen.
+[[routes]]
+path = "/v1beta/models/qwen:generateContent"
+client_protocol = "gemini"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:18906/v1/chat/completions"
+upstream_model = "Qwen/Qwen4-35B-A3B"
+
+# Gemini streaming method is a separate route. Clients can append ?alt=sse.
+[[routes]]
+path = "/v1beta/models/qwen:streamGenerateContent"
+client_protocol = "gemini"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:18906/v1/chat/completions"
+upstream_model = "Qwen/Qwen4-35B-A3B"
+
+# Stateless Gemini Interactions -> OpenAI Chat Completions.
+[[routes]]
+path = "/v1beta/interactions"
+client_protocol = "gemini-interactions"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:18906/v1/chat/completions"
+upstream_model = "Qwen/Qwen4-35B-A3B"
+
+# Drop Anthropic reasoning controls that the local Qwen Chat API rejects.
+[request_fields."/v1/messages"]
+drop = ["/thinking", "/output_config"]

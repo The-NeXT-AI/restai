@@ -46,6 +46,145 @@ fn request_conversion_matrix() {
     }
 }
 #[test]
+fn anthropic_inline_system_and_tool_results_convert_in_order() {
+    let request = json!({
+        "model":"qwen", "max_tokens":384, "system":"initial instruction",
+        "messages":[
+            {"role":"user","content":"use the test tool"},
+            {"role":"system","content":[{"type":"text","text":"late instruction"}]},
+            {"role":"assistant","content":[{"type":"tool_use","id":"call_test","name":"test_tool","input":{"value":1}}]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"call_test","is_error":true,"content":[{"type":"text","text":"not found"}]},
+                {"type":"text","text":"please continue"}
+            ]}
+        ]
+    });
+    let anthropic = BuiltinAdapter(WireProtocol::Anthropic);
+    let chat = BuiltinAdapter(WireProtocol::Openai);
+    let canonical = anthropic.decode_request(request.clone()).unwrap();
+    let converted = chat.encode_request(&canonical).unwrap();
+    let messages = converted["messages"].as_array().unwrap();
+    assert_eq!(
+        messages[0],
+        json!({"role":"system","content":"initial instruction"})
+    );
+    assert_eq!(
+        messages[1],
+        json!({"role":"user","content":"use the test tool"})
+    );
+    assert_eq!(
+        messages[2],
+        json!({"role":"system","content":"late instruction"})
+    );
+    assert_eq!(messages[3]["tool_calls"][0]["id"], "call_test");
+    assert_eq!(
+        messages[3]["tool_calls"][0]["function"]["arguments"],
+        "{\"value\":1}"
+    );
+    assert_eq!(messages[4]["role"], "tool");
+    assert_eq!(messages[4]["tool_call_id"], "call_test");
+    let error: serde_json::Value =
+        serde_json::from_str(messages[4]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(error, json!({"status":"error","output":"not found"}));
+    assert_eq!(
+        messages[5],
+        json!({"role":"user","content":"please continue"})
+    );
+    chat.decode_request(converted).unwrap();
+
+    let encoded = anthropic.encode_request(&canonical).unwrap();
+    assert_eq!(encoded["system"][0]["text"], "initial instruction");
+    assert_eq!(encoded["messages"][1]["role"], "system");
+    assert_eq!(
+        encoded["messages"][1]["content"][0]["text"],
+        "late instruction"
+    );
+    let gemini = BuiltinAdapter(WireProtocol::Gemini);
+    assert!(
+        gemini
+            .encode_request(&canonical)
+            .unwrap_err()
+            .to_string()
+            .contains("inline system message")
+    );
+    let interactions = restai_kernel::protocol::builtin_adapter("gemini-interactions").unwrap();
+    assert!(
+        interactions
+            .encode_request(&canonical)
+            .unwrap_err()
+            .to_string()
+            .contains("inline system message")
+    );
+
+    let mut invalid = request;
+    invalid["messages"][3]["content"][0]["is_error"] = json!("true");
+    assert!(
+        anthropic
+            .decode_request(invalid)
+            .unwrap_err()
+            .to_string()
+            .contains("is_error must be boolean")
+    );
+}
+
+#[test]
+fn anthropic_tool_search_and_safeguards_fail_explicitly_without_changing_eager_tools() {
+    let source = BuiltinAdapter(WireProtocol::Anthropic);
+    let chat = BuiltinAdapter(WireProtocol::Openai);
+    let mut request = json!({
+        "model":"m", "max_tokens":32, "messages":[{"role":"user","content":"test"}],
+        "tools":[{"name":"f","description":"test tool","input_schema":{"type":"object"},"defer_loading":false}]
+    });
+    let parsed = source.decode_request(request.clone()).unwrap();
+    let wire = chat.encode_request(&parsed).unwrap();
+    assert_eq!(
+        wire["tools"][0],
+        json!({"type":"function","function":{"name":"f","description":"test tool","parameters":{"type":"object"}}})
+    );
+
+    request["tools"][0]["defer_loading"] = json!(true);
+    let error = source.decode_request(request.clone()).unwrap_err();
+    assert!(error.to_string().contains("ENABLE_TOOL_SEARCH=false"));
+    request["tools"][0]["defer_loading"] = json!("false");
+    assert!(
+        source
+            .decode_request(request.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("must be boolean")
+    );
+    request["tools"][0] =
+        json!({"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"});
+    assert!(
+        source
+            .decode_request(request.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("Tool Search")
+    );
+    request.as_object_mut().unwrap().remove("tools");
+
+    let mut referenced = request.clone();
+    referenced["messages"][0]["content"] = json!([{"type":"tool_result","tool_use_id":"id","content":[{"type":"tool_reference","tool_name":"f"}]}]);
+    assert!(
+        source
+            .decode_request(referenced)
+            .unwrap_err()
+            .to_string()
+            .contains("Tool Search")
+    );
+
+    request["safeguards"] = json!([{"type":"permission_classifier","classifier_context":{}}]);
+    assert!(
+        source
+            .decode_request(request)
+            .unwrap_err()
+            .to_string()
+            .contains("safeguards require a native Messages upstream")
+    );
+}
+
+#[test]
 fn response_conversion_matrix() {
     let c = Completion {
         id: "msg_1".into(),
@@ -358,7 +497,13 @@ fn cached_anthropic_input_is_included_in_token_totals() {
     let events=d.decode(Event::json(Some("message_delta"),&json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}})).unwrap()).unwrap();
     assert!(matches!(
         events[0],
-        Delta::Usage(Usage { input: 12, output: 4, .. })
+        Delta::Usage(Usage {
+            input: 12,
+            output: 4,
+            cached_input: Some(7),
+            cache_write_input: Some(3),
+            ..
+        })
     ));
 }
 #[test]

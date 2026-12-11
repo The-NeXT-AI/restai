@@ -1,6 +1,7 @@
 pub mod federation;
 pub mod inference_retry;
 mod live_webrtc;
+pub mod request_fields;
 mod speech_bridge;
 pub mod websocket;
 use crate::{Error, Result, plugin::Registry};
@@ -86,6 +87,8 @@ pub struct Config {
     pub observability: crate::telemetry::ObservabilityConfig,
     pub logging: crate::logging::LoggingConfig,
     pub routes: Vec<Route>,
+    /// Explicit JSON field exceptions on fixed cross-protocol inference routes.
+    pub request_fields: std::collections::BTreeMap<String, request_fields::RequestFieldPolicy>,
     /// Set once a portal catalog merge ran; a [byok] section may then legally
     /// have zero channels while the catalog is empty (portal-managed entries).
     #[serde(skip)]
@@ -166,6 +169,7 @@ impl Default for Config {
             observability: Default::default(),
             logging: Default::default(),
             routes: Vec::new(),
+            request_fields: Default::default(),
             javascript: Vec::new(),
             portal_catalog_applied: false,
             portal_secrets: Default::default(),
@@ -642,6 +646,7 @@ impl Config {
             }
             upstream.upstream_urls(u, r.upstream_model.as_deref())?;
         }
+        request_fields::validate(self, registry)?;
         self.token_counting.validate_origins(self, registry)?;
         Ok(())
     }

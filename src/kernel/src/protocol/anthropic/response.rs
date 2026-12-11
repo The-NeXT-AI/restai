@@ -22,7 +22,8 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
             }
         }
     }
-    c.usage = usage(v.at("usage"));
+    let mut uncached_input = 0;
+    update_usage(v.at("usage"), &mut uncached_input, &mut c.usage);
 
     super::super::response_support::validate(c)
 }
@@ -70,19 +71,22 @@ pub(crate) fn wire_reason(reason: StopReason) -> Result<&'static str> {
     }
 }
 
-pub(super) fn usage(v: Ref<'_>) -> Usage {
-    Usage {
-        input: v
-            .at("input_tokens")
-            .as_u64()
-            .unwrap_or(0)
-            .saturating_add(v.at("cache_creation_input_tokens").as_u64().unwrap_or(0))
-            .saturating_add(v.at("cache_read_input_tokens").as_u64().unwrap_or(0)),
-        output: v.at("output_tokens").as_u64().unwrap_or(0),
-        cached_input: v.at("cache_read_input_tokens").as_u64(),
-        cache_write_input: v.at("cache_creation_input_tokens").as_u64(),
-        reasoning_output: None,
+pub(super) fn update_usage(v: Ref<'_>, uncached_input: &mut u64, usage: &mut Usage) {
+    if let Some(n) = v.at("input_tokens").as_u64() {
+        *uncached_input = n;
     }
+    if let Some(n) = v.at("output_tokens").as_u64() {
+        usage.output = n;
+    }
+    if let Some(n) = v.at("cache_read_input_tokens").as_u64() {
+        usage.cached_input = Some(n);
+    }
+    if let Some(n) = v.at("cache_creation_input_tokens").as_u64() {
+        usage.cache_write_input = Some(n);
+    }
+    usage.input = uncached_input
+        .saturating_add(usage.cached_input.unwrap_or(0))
+        .saturating_add(usage.cache_write_input.unwrap_or(0));
 }
 
 pub(super) fn wire_usage(usage: Usage) -> Value {

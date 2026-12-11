@@ -47,6 +47,7 @@ pub struct GatewayConfig {
     pub observability: crate::telemetry::ObservabilityConfig,
     pub logging: crate::logging::LoggingConfig,
     pub routes: Vec<Route>,
+    pub request_fields: std::collections::BTreeMap<String, crate::config::request_fields::RequestFieldPolicy>,
     pub portal_catalog_applied: bool,
     pub portal_secrets: crate::config::secrets::MapSecrets,
     pub portal_channels:
@@ -101,6 +102,7 @@ impl From<Config> for GatewayConfig {
             observability: c.observability,
             logging: c.logging,
             routes: c.routes,
+            request_fields: c.request_fields,
             portal_catalog_applied: c.portal_catalog_applied,
             portal_secrets: c.portal_secrets,
             portal_channels: c.portal_channels,
@@ -164,6 +166,7 @@ impl GatewayConfig {
             observability: self.observability.clone(),
             logging: self.logging.clone(),
             routes: self.routes.clone(),
+            request_fields: self.request_fields.clone(),
             portal_catalog_applied: self.portal_catalog_applied,
             portal_secrets: self.portal_secrets.clone(),
             portal_channels: self.portal_channels.clone(),

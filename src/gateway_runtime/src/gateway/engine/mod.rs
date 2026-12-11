@@ -33,7 +33,7 @@ use body::{WireBody, event_batches, frames, full, json_body};
 use crate::{
     Error, Result,
     buffer::{BufferLease, BufferPool, PooledBytes},
-    config::{Config, Route},
+    config::{Config, Route, request_fields},
     plugin::{self, Filter, Registry, RequestContext},
     protocol::{ProtocolAdapter, StreamDecoder, StreamEncoder},
     sse,
@@ -81,6 +81,7 @@ struct PreparedRoute {
     http_policy: Option<Arc<dyn plugin::HttpPolicy>>,
     headers: http::HeaderMap,
     model_json: Option<Bytes>,
+    request_fields: Option<Arc<request_fields::Prepared>>,
     operation_price: Option<Arc<crate::billing::Pricing>>,
     urls: [reqwest::Url; 2],
     pools: [Option<Arc<transport::OriginPool>>; 2],
@@ -124,6 +125,53 @@ impl PreparedRoute {
         }
     }
 }
+type ForwardedFields = Option<serde_json::Map<String, Value>>;
+
+fn decode_conversion_request(
+    client: &dyn ProtocolAdapter,
+    input: &mut [u8],
+    path: &str,
+    model_in_path: bool,
+    policy: Option<&request_fields::Prepared>,
+) -> Result<(
+    crate::protocol::RequestMetadata,
+    crate::protocol::GenerateRequest,
+    ForwardedFields,
+)> {
+    let Some(policy) = policy else {
+        let (metadata, canonical) = client.decode_request_buffer(input, path)?;
+        return Ok((metadata, canonical, None));
+    };
+    let mut input: Value = crate::json::from_mut_slice(input)?;
+    let forwarded = policy.extract(&mut input)?;
+    let metadata = client.request_metadata(&input, path)?;
+    if model_in_path {
+        input["model"] = json!(metadata.model);
+        input["stream"] = json!(metadata.stream);
+    }
+    let canonical = client.decode_request(input)?;
+    Ok((metadata, canonical, Some(forwarded)))
+}
+
+fn merge_forwarded(mut output: Value, fields: ForwardedFields) -> Result<Value> {
+    if let Some(fields) = fields
+        && !fields.is_empty()
+    {
+        let object = output.as_object_mut().ok_or_else(|| {
+            Error::Protocol("cannot forward fields to a non-object upstream request".into())
+        })?;
+        for (key, value) in fields {
+            if object.contains_key(&key) {
+                return Err(Error::Invalid(format!(
+                    "forwarded request field conflicts with converted upstream field: {key}"
+                )));
+            }
+            object.insert(key, value);
+        }
+    }
+    Ok(output)
+}
+
 // Keep correlation LAST, including duplicate-value order, and retain reqwest's
 // header validation/error mapping. The ordinary no-correlation path only moves
 // the request; it never constructs another builder or clones the client.
@@ -742,6 +790,13 @@ impl PreparedGateway {
                         .path_metadata(&r.path)?,
                     client: registry.adapter(&r.client_protocol)?,
                     http_policy: registry.http_policy(&r.path),
+                    request_fields: config
+                        .request_fields
+                        .get(&r.path)
+                        .map(request_fields::RequestFieldPolicy::prepare)
+                        .transpose()?
+                        .flatten()
+                        .map(Arc::new),
                     upstream,
                     headers,
                     model_json: r
@@ -2391,6 +2446,7 @@ impl PreparedGateway {
                 let client = route.client.clone();
                 let upstream = route.upstream.clone();
                 let config = route.config.clone();
+                let policy = route.request_fields.clone();
                 let activity = self
                     .resources
                     .tasks
@@ -2399,15 +2455,20 @@ impl PreparedGateway {
                 let (metadata, chain, budget, scope, stop, options) = tokio::task::spawn_blocking(move || {
                     let _activity = activity;
                     let _job = job;
-                    let (metadata, mut canonical) =
-                        client.decode_request_buffer(lease.data_mut(), &config.path)?;
+                    let (metadata, mut canonical, forwarded) = decode_conversion_request(
+                        client.as_ref(),
+                        lease.data_mut(),
+                        &config.path,
+                        model_in_path,
+                        policy.as_deref(),
+                    )?;
                     canonical.stream = config.stream.unwrap_or(metadata.stream);
                     canonical.include_usage |= force_upstream_usage;
                     if let Some(model) = config.upstream_model {
                         canonical.model = model;
                     }
                     let (scope, stop, options) = prepare(replay_for_job.as_ref(), &mut canonical)?;
-                    let output = upstream.encode_request(&canonical)?;
+                    let output = merge_forwarded(upstream.encode_request(&canonical)?, forwarded)?;
                     let output = Bytes::from(crate::json::to_vec(&output)?);
                     drop(lease);
                     drop(canonical);
@@ -2429,15 +2490,20 @@ impl PreparedGateway {
                 compat = options;
                 (metadata, chain)
             } else {
-                let (metadata, mut canonical) = if route.client.asynchronous() {
-                    route
+                let (metadata, mut canonical, forwarded) = if route.client.asynchronous() {
+                    let (metadata, canonical) = route
                         .client
                         .decode_request_buffer_async(lease.data_mut(), &route.config.path)
-                        .await?
+                        .await?;
+                    (metadata, canonical, None)
                 } else {
-                    route
-                        .client
-                        .decode_request_buffer(lease.data_mut(), &route.config.path)?
+                    decode_conversion_request(
+                        route.client.as_ref(),
+                        lease.data_mut(),
+                        &route.config.path,
+                        model_in_path,
+                        route.request_fields.as_deref(),
+                    )?
                 };
                 canonical.stream = route.config.stream.unwrap_or(metadata.stream);
                 canonical.include_usage |= force_upstream_usage;
@@ -2450,6 +2516,7 @@ impl PreparedGateway {
                 } else {
                     route.upstream.encode_request(&canonical)?
                 };
+                let output = merge_forwarded(output, forwarded)?;
                 let mut chain = crate::buffer::BufferChain::default();
                 chain.push(Bytes::from(crate::json::to_vec(&output)?));
                 drop(lease);
@@ -2457,6 +2524,11 @@ impl PreparedGateway {
             }
         } else {
             let mut input = filtered_input.take().expect("filtered request JSON");
+            let forwarded = route
+                .request_fields
+                .as_ref()
+                .map(|policy| policy.extract(&mut input))
+                .transpose()?;
             let mut decoded = if route.client.asynchronous() {
                 Some(route.client.decode_request_async(input.clone()).await?)
             } else {
@@ -2513,6 +2585,7 @@ impl PreparedGateway {
                 }
                 input
             };
+            let output = merge_forwarded(output, forwarded)?;
             let mut chain = crate::buffer::BufferChain::default();
             chain.push(Bytes::from(crate::json::to_vec(&output)?));
             drop(lease);

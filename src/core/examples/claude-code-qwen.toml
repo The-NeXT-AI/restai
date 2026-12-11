@@ -1,0 +1,26 @@
+# Claude Code Messages -> local Qwen Chat Completions.
+# Set ANTHROPIC_BASE_URL to http://127.0.0.1:18907 when the client is on this machine.
+# Set ENABLE_TOOL_SEARCH=false for this Claude Code profile to send complete tools.
+# Anthropic safeguards require a native Messages upstream; they are not dropped here.
+listen = "127.0.0.1:18907"
+
+[[routes]]
+path = "/v1/messages"
+client_protocol = "anthropic"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:18906/v1/chat/completions"
+upstream_model = "Qwen/Qwen4-35B-A3B"
+
+[request_fields."/v1/messages"]
+forward = ["chat_template_kwargs"]
+drop = [
+  "/metadata",
+  "/context_management",
+  "/cache_control",
+  "/system/*/cache_control",
+  "/messages/*/content/*/cache_control",
+  "/messages/*/content/*/content/*/cache_control",
+  "/tools/*/cache_control",
+  "/thinking",
+  "/output_config",
+]

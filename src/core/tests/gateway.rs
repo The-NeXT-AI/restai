@@ -237,6 +237,187 @@ async fn anthropic_conversion_delivers_openai_url_citations() {
 }
 
 #[tokio::test]
+async fn request_fields_forward_and_drop_only_configured_fields() {
+    let observed = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let shared = observed.clone();
+    let upstream = mock(move |request| {
+        let seen = shared.clone();
+        async move {
+            let raw = request.into_body().collect().await.unwrap().to_bytes();
+            seen.lock().unwrap().push(serde_json::from_slice(&raw).unwrap());
+            Response::new(full(json!({
+                "id":"chatcmpl-fields", "model":"provider-model",
+                "choices":[{"index":0,"message":{"role":"assistant","content":"converted"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":5,"completion_tokens":2}
+            })))
+        }
+    }).await;
+    let payload = json!({
+        "model":"client-model", "max_tokens":32,
+        "metadata":{"user_id":"drop-me"}, "context_management":{"edits":[]},
+        "system":[{"type":"text","text":"instructions","cache_control":{"type":"ephemeral"}}],
+        "messages":[
+            {"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]},
+            {"role":"system","content":[{"type":"text","text":"late instruction","cache_control":{"type":"ephemeral"}}]}
+        ],
+        "chat_template_kwargs":{"enable_thinking":false}
+    });
+    let http = client();
+    for (threshold, enabled, hook) in [
+        (1, false, false),
+        (1, true, false),
+        (8192, true, false),
+        (8192, true, true),
+    ] {
+        let mut config = config(&upstream.url, "anthropic", "openai");
+        config.routes[0].path = "/v1/messages".into();
+        config.json_offload_threshold_bytes = threshold;
+        if enabled {
+            let parsed = restai_embed::GatewayConfig::from_toml(r#"
+                [request_fields."/v1/messages"]
+                forward = ["chat_template_kwargs", "reasoning_effort"]
+                drop = ["/metadata", "/context_management", "/system/*/cache_control", "/messages/*/content/*/cache_control"]
+            "#).unwrap();
+            config.request_fields = parsed.request_fields;
+        }
+        let mut registry = Registry::builtins();
+        if hook {
+            registry
+                .register_module(Arc::new(SuffixModule(Arc::new(AtomicUsize::new(0)))))
+                .unwrap();
+            config.routes[0].filters.push("suffix".into());
+        }
+        let proxy = gateway(config, registry).await;
+        let url = format!("{}/v1/messages", proxy.url);
+        let response = http.post(&url).json(&payload).send().await.unwrap();
+        if !enabled {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(observed.lock().unwrap().is_empty());
+            continue;
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["content"][0]["text"],
+            "converted"
+        );
+        let out = observed.lock().unwrap().pop().unwrap();
+        assert_eq!(out["chat_template_kwargs"], payload["chat_template_kwargs"]);
+        assert_eq!(out["model"], "provider-model");
+        assert_eq!(out["max_tokens"], 32);
+        assert_eq!(
+            out["messages"],
+            json!([
+                {"role":"system", "content":"instructions"},
+                {"role":"user", "content":"hi"},
+                {"role":"system", "content":"late instruction"}
+            ])
+        );
+        assert!(out.get("metadata").is_none() && out.get("context_management").is_none());
+        if hook {
+            assert_eq!(out["temperature"], 0.1);
+        }
+
+        let mut unknown = payload.clone();
+        unknown["not_configured"] = json!(42);
+        let response = http.post(&url).json(&unknown).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("field not_configured")
+        );
+
+        let mut collision = payload.clone();
+        collision["output_config"] = json!({"effort":"high"});
+        collision["reasoning_effort"] = json!("low");
+        let response = http.post(&url).json(&collision).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("conflicts with converted upstream field")
+        );
+        assert!(observed.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn request_fields_reject_invalid_rules_and_ineligible_routes() {
+    for (client_protocol, entry, rules, message) in [
+        (
+            "anthropic",
+            "/missing",
+            r#"forward = ["metadata"]"#,
+            "unknown route",
+        ),
+        (
+            "openai",
+            "/v1/chat/completions",
+            r#"forward = ["metadata"]"#,
+            "cross-protocol",
+        ),
+        (
+            "anthropic",
+            "/v1/chat/completions",
+            r#"forward = ["model"]"#,
+            "reserved",
+        ),
+        (
+            "anthropic",
+            "/v1/chat/completions",
+            r#"drop = ["/stream"]"#,
+            "reserved",
+        ),
+        (
+            "anthropic",
+            "/v1/chat/completions",
+            r#"drop = ["/messages/*"]"#,
+            "invalid",
+        ),
+        (
+            "anthropic",
+            "/v1/chat/completions",
+            r#"drop = ["/safeguards"]"#,
+            "reserved",
+        ),
+        (
+            "anthropic",
+            "/v1/chat/completions",
+            r#"forward = ["safeguards"]"#,
+            "reserved",
+        ),
+        (
+            "anthropic",
+            "/v1/chat/completions",
+            r#"drop = ["/tools/*/defer_loading"]"#,
+            "reserved",
+        ),
+        (
+            "anthropic",
+            "/v1/chat/completions",
+            "forward = [\"metadata\"]\ndrop = [\"/metadata/user_id\"]",
+            "conflicting",
+        ),
+    ] {
+        let mut cfg = config("http://127.0.0.1:9", client_protocol, "openai");
+        let parsed = restai_embed::GatewayConfig::from_toml(&format!(
+            "[request_fields.\"{entry}\"]\n{rules}"
+        ))
+        .unwrap();
+        cfg.request_fields = parsed.request_fields;
+        let error = cfg.validate(&Registry::builtins()).unwrap_err().to_string();
+        assert!(
+            error.contains("request_fields") && error.contains(message),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn token_count_never_reenters_its_inference_bridge() {
     let mut c = config("http://127.0.0.1:18090", "anthropic", "openai");
     c.listen = "127.0.0.1:18090".parse().unwrap();
@@ -693,6 +874,122 @@ async fn openai_upstream_converts_to_anthropic_client() {
     assert!(body.contains("\"input_tokens\":5"));
     assert!(!body.contains("[DONE]"));
 }
+#[tokio::test]
+async fn chat_cache_usage_survives_messages_and_responses_conversion() {
+    let upstream = mock(|request| async move {
+        let raw = request.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&raw).unwrap();
+        let mut usage = json!({"prompt_tokens":43,"completion_tokens":8,"total_tokens":51});
+        match body["messages"][0]["content"].as_str().unwrap() {
+            "hit" => {
+                usage["prompt_tokens_details"] = json!({"cached_tokens":34,"cache_write_tokens":3});
+                usage["prompt_cache_hit_tokens"] = json!(40);
+            }
+            "miss" => usage["prompt_tokens_details"] = json!({"cached_tokens":0}),
+            "legacy" => {
+                usage["prompt_cache_hit_tokens"] = json!(43);
+                usage["prompt_cache_miss_tokens"] = json!(0);
+            }
+            "missing" => {}
+            other => panic!("unexpected test prompt {other}"),
+        }
+        if body["stream"] == true {
+            assert_eq!(body["stream_options"]["include_usage"], true);
+            let events = [
+                json!({"id":"c","model":"t","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":null}]}),
+                json!({"id":"c","model":"t","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                json!({"id":"c","model":"t","choices":[],"usage":usage}),
+            ];
+            let sse = events.map(|event| format!("data: {event}\n\n")).concat() + "data: [DONE]\n\n";
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(stream(futures_util::stream::once(async move {
+                    Ok(Frame::data(Bytes::from(sse)))
+                })))
+                .unwrap()
+        } else {
+            Response::new(full(json!({"id":"c","model":"t","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":usage})))
+        }
+    }).await;
+
+    let mut cfg = config(&upstream.url, "anthropic", "openai");
+    cfg.routes[0].path = "/v1/messages".into();
+    let mut responses = cfg.routes[0].clone();
+    responses.path = "/v1/responses".into();
+    responses.client_protocol = "openai-responses".into();
+    cfg.routes.push(responses);
+    let server = gateway(cfg, Registry::builtins()).await;
+    let client = client();
+    for (prompt, cached, written) in [
+        ("hit", Some(34u64), Some(3u64)),
+        ("miss", Some(0), None),
+        ("legacy", Some(43), None),
+        ("missing", None, None),
+    ] {
+        let mut messages_usage = json!({
+            "input_tokens":43 - cached.unwrap_or(0) - written.unwrap_or(0), "output_tokens":8
+        });
+        let mut responses_usage = json!({"input_tokens":43,"output_tokens":8,"total_tokens":51});
+        if let Some(cached) = cached {
+            messages_usage["cache_read_input_tokens"] = json!(cached);
+            responses_usage["input_tokens_details"]["cached_tokens"] = json!(cached);
+        }
+        if let Some(written) = written {
+            messages_usage["cache_creation_input_tokens"] = json!(written);
+            responses_usage["input_tokens_details"]["cache_write_tokens"] = json!(written);
+        }
+        for streaming in [false, true] {
+            for (path, payload, expected) in [
+                (
+                    "/v1/messages",
+                    json!({"model":"alias","max_tokens":12,"messages":[{"role":"user","content":prompt}],"stream":streaming}),
+                    &messages_usage,
+                ),
+                (
+                    "/v1/responses",
+                    json!({"model":"alias","max_output_tokens":12,"input":prompt,"stream":streaming}),
+                    &responses_usage,
+                ),
+            ] {
+                let response = client
+                    .post(format!("{}{path}", server.url))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                let usage = if streaming {
+                    let bytes = response.bytes().await.unwrap();
+                    let mut decoder = restai::sse::Decoder::new(4096);
+                    let events = decoder.push(&bytes).unwrap();
+                    let terminal = if path == "/v1/messages" {
+                        "message_delta"
+                    } else {
+                        "response.completed"
+                    };
+                    let event = events
+                        .iter()
+                        .find(|e| e.event.as_deref() == Some(terminal))
+                        .unwrap();
+                    let value: Value = serde_json::from_slice(&event.data).unwrap();
+                    if path == "/v1/messages" {
+                        value["usage"].clone()
+                    } else {
+                        value["response"]["usage"].clone()
+                    }
+                } else {
+                    response.json::<Value>().await.unwrap()["usage"].clone()
+                };
+                assert_eq!(
+                    &usage, expected,
+                    "{path}, stream={streaming}, prompt={prompt}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn gemini_upstream_uses_stream_endpoint_and_sse_query() {
     let upstream=mock(|req|async{

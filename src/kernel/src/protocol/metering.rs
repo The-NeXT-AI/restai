@@ -432,11 +432,16 @@ pub fn inspect_metered(
             }
             for m in nonempty(v.at("messages"), "messages")?.iter() {
                 fields(m, &["role", "content"])?;
-                if !matches!(m.at("role").as_str(), Some("user" | "assistant")) {
-                    return Err(invalid(format!(
-                        "metered messages roles must be \"user\" or \"assistant\", got {:?}",
-                        m.at("role").as_str().unwrap_or("<missing>")
-                    )));
+                match m.at("role").as_str() {
+                    Some("system") => {
+                        text(m.at("content"))?;
+                        continue;
+                    }
+                    Some("user" | "assistant") => {}
+                    role => return Err(invalid(format!(
+                        "metered messages role must be user, assistant or text-only system, got {:?}",
+                        role.unwrap_or("<missing>")
+                    ))),
                 }
                 if m.at("role") != "assistant"
                     && m.at("content").as_array().is_some_and(|parts| {

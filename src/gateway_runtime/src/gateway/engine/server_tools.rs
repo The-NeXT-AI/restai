@@ -474,12 +474,14 @@ impl PreparedGateway {
                     trusted.cache_creation_input_tokens,
                 ),
             ] {
-                *aggregate = Some(
-                    aggregate
-                        .unwrap_or(0)
-                        .checked_add(update.unwrap_or(0))
-                        .ok_or(Error::Limit("MCP aggregate cache usage"))?,
-                );
+                if let Some(tokens) = update {
+                    *aggregate = Some(
+                        aggregate
+                            .unwrap_or(0)
+                            .checked_add(tokens)
+                            .ok_or(Error::Limit("MCP aggregate cache usage"))?,
+                    );
+                }
             }
             life.ctx.billing = total.clone();
             if let Some(o) = &mut life.observation {

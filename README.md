@@ -182,6 +182,33 @@ cargo run --locked --release
 
 `upstream_url` 必须是完整固定 API endpoint。默认上游密钥从环境读取，不转发客户端的 Authorization、Cookie 或任意请求头；显式启用 BYOK 的路由仅提取指定凭据，按目标上游协议重新构造认证头；禁用重定向和环境代理。上游错误保留 4xx/5xx 和 Retry-After，并在最多读取 16 KiB / 200 ms 后提取 JSON 中的 `error.message`、字符串 `error` 或 `message`，遮蔽已知凭据、限制消息长度后放入客户端协议的错误体；空白、非 JSON、过大、压缩或读取失败的错误体回退为包含上游 HTTP 状态的说明，不透传原始 metadata/HTML，也不盲目重试计费请求。
 
+### 跨协议请求字段：显式转发或丢弃
+
+默认仍严格校验协议字段。对固定上游的跨协议推理入口，可以在现有 `[[routes]]` **之后**按入口的精确 `path` 加规则。例如 Anthropic Messages → Qwen Chat Completions：
+
+```toml
+[request_fields."/v1/messages"]
+forward = ["chat_template_kwargs"]
+drop = [
+  "/metadata",
+  "/context_management",
+  "/system/*/cache_control",
+  "/messages/*/content/*/cache_control",
+]
+```
+
+- `forward`：只接受顶层字段名。把这些字段暂时取出，常规转换成功后以原字段名、原 JSON 值加到上游请求。上游必须支持该字段；如果与转换生成的字段冲突，拒绝请求，不覆盖。
+- `drop`：转换前删除指定的 JSON 对象字段。路径以 `/` 开头，`*` 只匹配数组中的元素（不能放在末尾）；不存在的字段不报错。两份列表之外的字段仍遵守适配器白名单。
+- 只处理请求 JSON，不处理 HTTP headers、响应或 SSE。不能覆盖模型、流式、token 上限等网关控制字段。仅支持固定内置跨协议推理路由，不与该路由的模型调度、BYOK 或启用的 access、Portal、联邦、服务端工具共用；同协议透传行为不变。规则本身不改写消息角色。
+
+Messages → Chat Completions 支持文本型的内联 `messages[].role = "system"`，保留它在对话中的位置。顶层 `system` 仍作为开头的系统提示。带 `is_error: true` 的工具结果继续作为对应的 `role: "tool"` 消息转发，其文本内容是包含 `status: "error"` 和原始 `output` 的 JSON。Gemini GenerateContent 和 Interactions 只支持全局系统提示，因此会拒绝无法保留内联系统消息顺序的请求。
+
+Claude Code 接入本地 Qwen 的配置见 [claude-code-qwen.toml](src/core/examples/claude-code-qwen.toml)。该示例丢弃不能直接交给本地 Chat API 的 Anthropic 缓存、上下文管理和思考控制字段；这不会替 Qwen 自身开启或关闭思考。
+
+- 与 Qwen 配套的 Claude Code profile 建议设 `ENABLE_TOOL_SEARCH=false`，由客户端发完整工具定义。显式 `defer_loading: false` 等同普通函数；真正的延迟工具、Tool Search 和 `tool_reference` 需要原生 Messages，不通过删除延迟标志来模拟。
+- Claude Code 有时会给无签名的思考历史补 `signature: ""`；桥接时保留思考文本，将空串视为无签名。非空签名和 `redacted_thinking` 不会被丢弃或转换成普通 Chat 文本。
+- `safeguards` 依赖原生上游的权限分类器，不可转发到 Chat 或通过字段规则删除后继续。需要此能力时使用提供该分类器的原生 Messages 路由。
+
 ### 推理限流重试
 
 `inference_retry` 按字段合并配置，优先级依次为模型路由、实际出站协议、全局默认。内置默认关闭，开启时默认最多重试两次，`max_retries` 不含首次请求，设为 `0` 时直接返回。下面的模型路由引用已配置的 `openai-direct-responses` deployment。

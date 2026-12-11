@@ -269,6 +269,9 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     let mut system = Vec::new();
     for m in &r.messages {
         if matches!(m.role.as_str(), "system" | "developer") {
+            if !input.is_empty() {
+                return Err(unsupported("Gemini Interactions cannot preserve an inline system message"));
+            }
             for c in &m.content {
                 if let Content::Text(t) = c {
                     system.push(t.as_str());

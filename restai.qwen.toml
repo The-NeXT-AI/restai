@@ -1,0 +1,13 @@
+# Start with: .\restai.exe -c .\restai.qwen.toml
+# Clients call http://127.0.0.1:18907/v1/chat/completions.
+# The model server must already be running locally on port 18906.
+listen = "127.0.0.1:18907"
+workers = 2
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:18906/v1/chat/completions"
+upstream_model = "Qwen/Qwen4-35B-A3B"
+# Keep sampling, thinking, streaming and usage options in the client's JSON body.
