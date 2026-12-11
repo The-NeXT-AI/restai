@@ -1,5 +1,6 @@
-//! Reasoning is not answer text. Native controls round-trip exactly; only
-//! explicitly equivalent controls cross wire protocols. No inferred budgets.
+//! Reasoning is not answer text. Native controls round-trip exactly.
+//! Cross-protocol conversion carries portable preferences and leaves unsupported
+//! tuning to the upstream default.
 use crate::{Error, Result, json::Ref};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -216,68 +217,145 @@ pub(super) fn encode(config: &Option<ReasoningConfig>, target: &str, v: &mut Val
         destination.extend(config.options.as_object().ok_or_else(unsupported)?.clone());
         return Ok(());
     }
-    if ["openai", "anthropic"].contains(&config.protocol.as_str())
-        && ["openai", "anthropic"].contains(&target)
+    let options = &config.options;
+    let thinking = &options["thinking"];
+    let reasoning = &options["reasoning"];
+    let gemini = &options["thinkingConfig"];
+    let shared_thinking = matches!(config.protocol.as_str(), "openai" | "anthropic")
+        && matches!(target, "openai" | "anthropic");
+
+    // Context scope and retention controls cannot become ordinary effort hints.
+    if thinking.get("clear_thinking").is_some()
+        || thinking.get("keep").is_some()
+        || reasoning.get("context").is_some()
     {
-        let options = config.options.as_object().ok_or_else(unsupported)?;
-        if options
-            .keys()
-            .all(|k| ["thinking", "reasoning_effort", "output_config"].contains(&k.as_str()))
-        {
-            if let Some(thinking) = options.get("thinking") {
-                if thinking.as_object().is_none_or(|o| {
-                    o.keys()
-                        .any(|k| ["clear_thinking", "keep"].contains(&k.as_str()))
-                }) {
-                    return Err(unsupported());
-                }
-                v["thinking"] = thinking.clone();
-            }
-            let effort = options
-                .get("reasoning_effort")
-                .or_else(|| options.get("output_config").and_then(|c| c.get("effort")));
-            if let Some(e) = effort {
-                if target == "anthropic"
-                    && !["low", "medium", "high", "max"].contains(&e.as_str().unwrap_or(""))
-                {
-                    return Err(unsupported());
-                }
-                if target == "anthropic" {
-                    v["output_config"] = json!({"effort":e});
-                } else {
-                    v["reasoning_effort"] = e.clone();
-                }
-            }
-            return Ok(());
-        }
+        return Err(unsupported());
     }
-    // Effort is shared by Chat, Messages output_config, and Responses. Budget,
-    // display, retention, and encrypted reasoning controls are NOT equivalent.
-    let options = config.options.as_object().ok_or_else(unsupported)?;
-    let effort = match config.protocol.as_str() {
-        "openai" if options.len() == 1 => options.get("reasoning_effort"),
-        "anthropic" if options.len() == 1 => {
-            options.get("output_config").and_then(|v| v.get("effort"))
-        }
-        "openai-responses" if options.len() == 1 => options
-            .get("reasoning")
-            .filter(|v| v.as_object().is_some_and(|o| o.len() == 1))
-            .and_then(|v| v.get("effort")),
-        _ => None,
-    }
-    .ok_or_else(unsupported)?;
+
+    let level = options["reasoning_effort"]
+        .as_str()
+        .or_else(|| options["output_config"]["effort"].as_str())
+        .or_else(|| reasoning["effort"].as_str())
+        .or_else(|| match gemini["thinkingLevel"].as_str()? {
+            "MINIMAL" | "minimal" => Some("minimal"),
+            "LOW" | "low" => Some("low"),
+            "MEDIUM" | "medium" => Some("medium"),
+            "HIGH" | "high" => Some("high"),
+            _ => None,
+        });
+    let disabled = thinking["type"] == "disabled"
+        || options["enable_thinking"] == false
+        || reasoning["enabled"] == false
+        || gemini["thinkingBudget"] == 0;
+    let budget = thinking["budget_tokens"]
+        .as_u64()
+        .or_else(|| options["thinking_budget"].as_u64())
+        .or_else(|| reasoning["max_tokens"].as_u64())
+        .or_else(|| gemini["thinkingBudget"].as_u64())
+        .filter(|budget| *budget > 0);
+    let level = if disabled {
+        None
+    } else {
+        level.or_else(|| {
+            if shared_thinking && thinking.get("budget_tokens").is_some() {
+                return None;
+            }
+            budget.map(effort_for_budget)
+        })
+    };
+
+    let hidden = matches!(thinking["display"].as_str(), Some("omitted"))
+        || reasoning["exclude"] == true
+        || gemini["includeThoughts"] == false;
     match target {
-        "openai" => v["reasoning_effort"] = effort.clone(),
-        "anthropic" => {
-            if !["low", "medium", "high", "max"].contains(&effort.as_str().unwrap_or("")) {
+        "openai" | "anthropic" => {
+            if target == "anthropic" && level == Some("none") {
+                v["thinking"] = json!({"type": "disabled"});
+            } else if shared_thinking && !thinking.is_null() {
+                v["thinking"] = thinking.clone();
+            } else if target == "anthropic" && disabled {
+                v["thinking"] = json!({"type": "disabled"});
+            }
+            if hidden && !disabled && level != Some("none")
+                && v["thinking"]["display"] != "omitted"
+            {
                 return Err(unsupported());
             }
-            v["output_config"] = json!({"effort":effort});
+            if let Some(level) = level {
+                if target == "openai" {
+                    v["reasoning_effort"] = json!(level);
+                } else if let Some(level) = anthropic_effort(level) {
+                    v["output_config"] = json!({"effort": level});
+                }
+            }
         }
-        "openai-responses" => v["reasoning"] = json!({"effort":effort}),
+        "openai-responses" => {
+            // Legacy off switches are optional hints. Responses deployments can
+            // require reasoning and reject "none"; an explicit effort remains
+            // available to clients and provider-specific routing policies.
+            if hidden && level != Some("none") {
+                return Err(unsupported());
+            }
+            if let Some(level) = level.filter(|level| *level != "auto") {
+                let level = if level == "ultra" { "max" } else { level };
+                v["reasoning"]["effort"] = json!(level);
+            }
+        }
+        "gemini" => {
+            if let Some(level) = level.and_then(gemini_effort) {
+                v["generationConfig"]["thinkingConfig"]["thinkingLevel"] = json!(level);
+            }
+            if hidden {
+                v["generationConfig"]["thinkingConfig"]["includeThoughts"] = json!(false);
+            }
+        }
         _ => return Err(unsupported()),
     }
     Ok(())
+}
+
+#[cfg(any(
+    feature = "protocol-openai",
+    feature = "protocol-anthropic",
+    feature = "protocol-gemini"
+))]
+fn effort_for_budget(budget: u64) -> &'static str {
+    // Effort is a hint, not an output-token cap. Keep the caller's separate cap.
+    match budget {
+        0..=4_095 => "low",
+        4_096..=16_383 => "medium",
+        16_384..=32_767 => "high",
+        _ => "xhigh",
+    }
+}
+
+#[cfg(any(
+    feature = "protocol-openai",
+    feature = "protocol-anthropic",
+    feature = "protocol-gemini"
+))]
+fn anthropic_effort(level: &str) -> Option<&str> {
+    match level {
+        "minimal" | "low" => Some("low"),
+        "medium" | "high" => Some(level),
+        "xhigh" | "max" | "ultra" => Some("max"),
+        _ => None,
+    }
+}
+
+#[cfg(any(
+    feature = "protocol-openai",
+    feature = "protocol-anthropic",
+    feature = "protocol-gemini"
+))]
+fn gemini_effort(level: &str) -> Option<&'static str> {
+    match level {
+        "minimal" => Some("MINIMAL"),
+        "low" => Some("LOW"),
+        "medium" => Some("MEDIUM"),
+        "high" | "xhigh" | "max" | "ultra" => Some("HIGH"),
+        _ => None,
+    }
 }
 
 #[cfg(feature = "protocol-openai")]
