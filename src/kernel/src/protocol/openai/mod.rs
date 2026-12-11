@@ -5,8 +5,15 @@ mod request;
 pub(super) mod response;
 mod stream;
 
-fn empty_annotations(value: crate::json::Ref<'_>) -> bool {
-    value.is_null() || value.as_array().is_some_and(|items| items.is_empty())
+fn google_tool_signature(call: crate::json::Ref<'_>) -> crate::Result<Option<String>> {
+    super::model::request::thought_signature(
+        call.at("extra_content").at("google").at("thought_signature"),
+    )
+}
+fn attach_google_tool_signature(call: &mut serde_json::Value, signature: Option<&str>) {
+    if let Some(signature) = signature {
+        call["extra_content"]["google"]["thought_signature"] = serde_json::json!(signature);
+    }
 }
 use super::{
     Completion, GenerateRequest, ProtocolAdapter, RequestMetadata, StreamDecoder, StreamEncoder,

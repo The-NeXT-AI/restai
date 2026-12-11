@@ -274,6 +274,7 @@ impl Prepared {
                         name: wire.clone(),
                         description: description.into(),
                         parameters: input.model_value(),
+                        strict: None,
                     },
                     session: session.clone(),
                     remote: name.into(),
@@ -337,6 +338,7 @@ impl Catalogue {
                 id,
                 name,
                 arguments,
+                ..
             } = part
             {
                 count += 1;
@@ -375,6 +377,7 @@ impl Catalogue {
                 id,
                 name,
                 arguments,
+                ..
             } = part
             else {
                 unreachable!()

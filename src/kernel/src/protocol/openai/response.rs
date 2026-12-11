@@ -22,11 +22,6 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
         .as_object()
         .ok_or_else(|| Error::Protocol("completion message must be object".into()))?;
     for key in fields.keys() {
-        // Native Chat Completions attaches an empty annotations array even
-        // to plain text replies. It carries no metadata to translate.
-        if key == "annotations" && super::empty_annotations(m.at(key)) {
-            continue;
-        }
         if ![
             "role",
             "content",
@@ -35,6 +30,7 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
             "reasoning_content",
             "reasoning",
             "reasoning_details",
+            "annotations",
         ]
         .contains(&key)
         {
@@ -53,7 +49,7 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
         ));
     }
     if let Some(t) = m.at("content").as_str() {
-        c.content.push(Content::Text(t.into()));
+        c.content.push(Content::Text(super::super::media::cited_text(t, m.at("annotations"))?));
     } else if !m.at("content").is_null() {
         return Err(Error::Unsupported("non-text completion content".into()));
     }
@@ -66,6 +62,7 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
                 return Err(Error::Unsupported("non-function tool response".into()));
             }
             c.content.push(Content::ToolCall {
+                thought_signature: super::google_tool_signature(call)?,
                 id: string(call, "id")?,
                 name: string(call.at("function"), "name")?,
                 arguments: crate::json::from_str(&string(call.at("function"), "arguments")?)?,
@@ -73,14 +70,33 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
         }
     }
     c.reason = parse_reason(&string(choice, "finish_reason")?)?;
-    c.usage = Usage {
-        input: v.at("usage").at("prompt_tokens").as_u64().unwrap_or(0),
-        output: v.at("usage").at("completion_tokens").as_u64().unwrap_or(0),
-    };
+    c.usage = usage(v.at("usage"));
 
     super::super::response_support::validate(c)
 }
 
+pub(super) fn usage(v: Ref<'_>) -> Usage {
+    Usage {
+        input: v.at("prompt_tokens").as_u64().unwrap_or(0),
+        output: v.at("completion_tokens").as_u64().unwrap_or(0),
+        cached_input: v.at("prompt_tokens_details").at("cached_tokens").as_u64(),
+        cache_write_input: v.at("prompt_tokens_details").at("cache_write_tokens").as_u64(),
+        reasoning_output: v.at("completion_tokens_details").at("reasoning_tokens").as_u64(),
+    }
+}
+pub(super) fn wire_usage(usage: Usage) -> Value {
+    let mut value = json!({"prompt_tokens":usage.input,"completion_tokens":usage.output,"total_tokens":usage.total()});
+    if let Some(n) = usage.cached_input {
+        value["prompt_tokens_details"]["cached_tokens"] = json!(n);
+    }
+    if let Some(n) = usage.cache_write_input {
+        value["prompt_tokens_details"]["cache_write_tokens"] = json!(n);
+    }
+    if let Some(n) = usage.reasoning_output {
+        value["completion_tokens_details"]["reasoning_tokens"] = json!(n);
+    }
+    value
+}
 fn string(v: Ref<'_>, field: &str) -> Result<String> {
     v.at(field)
         .as_str()
@@ -110,7 +126,11 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
                 Content::Reasoning{..}|Content::RedactedThinking(_)|Content::ReasoningDetails(_)=>{},
                 Content::Text(t)=>text.push_str(t),
                 Content::Refusal(t)=>{if refusal.replace(t).is_some(){return Err(Error::Unsupported("multiple refusal blocks cannot become one Chat refusal".into()));}},
-                Content::ToolCall{id,name,arguments}=>tools.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::json::to_string(arguments)?}})),
+                Content::ToolCall { id, name, arguments, thought_signature } => {
+                    let mut call = json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::json::to_string(arguments)?}});
+                    super::attach_google_tool_signature(&mut call, thought_signature.as_deref());
+                    tools.push(call);
+                }
                 _=>return Err(Error::Protocol("tool result in completion".into())),
             }
         }
@@ -127,7 +147,7 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
         if !tools.is_empty() {
             m["tool_calls"] = json!(tools);
         }
-        json!({"id":c.id,"object":"chat.completion","created":super::super::now(),"model":c.model,"choices":[{"index":0,"message":m,"finish_reason":reason}],"usage":{"prompt_tokens":c.usage.input,"completion_tokens":c.usage.output,"total_tokens":c.usage.total()}})
+        json!({"id":c.id,"object":"chat.completion","created":super::super::now(),"model":c.model,"choices":[{"index":0,"message":m,"finish_reason":reason}],"usage":wire_usage(c.usage)})
     })
 }
 

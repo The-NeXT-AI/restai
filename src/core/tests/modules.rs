@@ -214,6 +214,8 @@ mod native {
             stop: Vec::new(),
             tools: Vec::new(),
             tool_choice: None,
+            parallel_tool_calls: None,
+            output_format: None,
             include_usage: true,
         };
         let request = adapter.encode_request(&canonical).unwrap();
@@ -233,10 +235,7 @@ mod native {
             model: "test".into(),
             content: vec![Content::Text("reply 世界".into())],
             reason: StopReason::Stop,
-            usage: Usage {
-                input: 5,
-                output: 2,
-            },
+            usage: Usage::new(5, 2),
         };
         let response = adapter.encode_response(&completion).unwrap();
         let mut bytes = restai::json::to_vec(&response).unwrap();

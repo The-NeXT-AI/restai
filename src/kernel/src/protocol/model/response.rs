@@ -5,8 +5,17 @@ use serde::{Deserialize, Serialize};
 pub struct Usage {
     pub input: u64,
     pub output: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_output: Option<u64>,
 }
 impl Usage {
+    pub const fn new(input: u64, output: u64) -> Self {
+        Self { input, output, cached_input: None, cache_write_input: None, reasoning_output: None }
+    }
     pub fn total(self) -> u64 {
         self.input.saturating_add(self.output)
     }

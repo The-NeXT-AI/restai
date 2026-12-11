@@ -115,10 +115,7 @@ async fn run_matrix(streaming: bool, tools: bool, offload: bool) {
                     .unwrap();
                 assert_eq!(
                     c.usage,
-                    sdk::protocol::Usage {
-                        input: 11,
-                        output: 7
-                    }
+                    sdk::protocol::Usage::new(11, 7)
                 );
                 assert_eq!(
                     c.reason,

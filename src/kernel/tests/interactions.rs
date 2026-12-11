@@ -29,6 +29,8 @@ fn request() -> GenerateRequest {
         stop: vec![],
         tools: vec![],
         tool_choice: None,
+        parallel_tool_calls: None,
+        output_format: None,
         include_usage: true,
     }
 }
@@ -38,10 +40,7 @@ fn completion() -> Completion {
         model: "test".into(),
         content: vec![Content::Text("你好".into())],
         reason: StopReason::Stop,
-        usage: Usage {
-            input: 3,
-            output: 2,
-        },
+        usage: Usage::new(3, 2),
     }
 }
 fn event(v: Value) -> Event {
@@ -195,6 +194,7 @@ fn json_response_roundtrip_and_all_compiled_targets() {
         completion(),
         Completion {
             content: vec![Content::ToolCall {
+                thought_signature: None,
                 id: "call_1".into(),
                 name: "weather".into(),
                 arguments: json!({"city":"上海"}),
@@ -294,10 +294,7 @@ fn reasoning_sse_roundtrip_preserves_step_order_terminal_content_and_usage() {
         Delta::Reasoning("思考".into()),
         Delta::ReasoningEnd,
         Delta::Text("你好".into()),
-        Delta::Usage(Usage {
-            input: 3,
-            output: 2,
-        }),
+        Delta::Usage(Usage::new(3, 2)),
         Delta::Finish(StopReason::Stop),
         Delta::End,
     ] {
@@ -328,10 +325,7 @@ fn reasoning_sse_roundtrip_preserves_step_order_terminal_content_and_usage() {
     );
     assert_eq!(
         usage,
-        Some(Usage {
-            input: 3,
-            output: 2
-        })
+        Some(Usage::new(3, 2))
     );
 }
 
@@ -440,10 +434,7 @@ fn text_sse_is_incremental_and_final_usage_is_observed() {
                 Delta::Text(t) => text.push_str(&t),
                 Delta::Usage(u) => assert_eq!(
                     u,
-                    Usage {
-                        input: 3,
-                        output: 2
-                    }
+                    Usage::new(3, 2)
                 ),
                 Delta::End => terminal = true,
                 _ => {}
@@ -463,11 +454,13 @@ fn tool_deltas() -> Vec<Delta> {
             usage: Usage::default(),
         },
         Delta::ToolStart {
+            thought_signature: None,
             index: 0,
             id: "call_a".into(),
             name: "a".into(),
         },
         Delta::ToolStart {
+            thought_signature: None,
             index: 1,
             id: "call_b".into(),
             name: "b".into(),
@@ -484,10 +477,7 @@ fn tool_deltas() -> Vec<Delta> {
             index: 0,
             json: "1}".into(),
         },
-        Delta::Usage(Usage {
-            input: 3,
-            output: 2,
-        }),
+        Delta::Usage(Usage::new(3, 2)),
         Delta::Finish(StopReason::ToolCalls),
         Delta::End,
     ]
@@ -521,6 +511,7 @@ fn no_argument_tools_emit_valid_empty_object() {
             usage: Usage::default(),
         },
         Delta::ToolStart {
+            thought_signature: None,
             index: 0,
             id: "call_a".into(),
             name: "a".into(),
@@ -555,10 +546,7 @@ fn streaming_conversion_to_and_from_every_compiled_adapter() {
                     usage: Usage::default(),
                 },
                 Delta::Text("你好".into()),
-                Delta::Usage(Usage {
-                    input: 3,
-                    output: 2,
-                }),
+                Delta::Usage(Usage::new(3, 2)),
                 Delta::Finish(StopReason::Stop),
                 Delta::End,
             ] {
@@ -839,6 +827,7 @@ fn native_terminal_requires_an_id_and_usage_requires_an_object() {
         .unwrap();
     encoder
         .encode(Delta::ToolStart {
+            thought_signature: None,
             index: 0,
             id: "same".into(),
             name: "a".into(),
@@ -847,6 +836,7 @@ fn native_terminal_requires_an_id_and_usage_requires_an_object() {
     assert!(
         encoder
             .encode(Delta::ToolStart {
+                thought_signature: None,
                 index: 1,
                 id: "same".into(),
                 name: "b".into()

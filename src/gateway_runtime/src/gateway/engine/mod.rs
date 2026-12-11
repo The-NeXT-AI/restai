@@ -18,6 +18,7 @@ mod operations;
 mod server_tools;
 mod speech_bridge;
 mod speech_websocket;
+mod stop_sequences;
 mod transport;
 mod upstream;
 mod video;
@@ -2250,6 +2251,11 @@ impl PreparedGateway {
                     .as_ref()
                     .is_some_and(|d| d.requires_metering()));
         let mut request_owner = None;
+        let apply_local_stop = convert && route.upstream.name() == "openai-responses";
+        let take_local_stop = move |request: &mut crate::protocol::GenerateRequest| {
+            if apply_local_stop { std::mem::take(&mut request.stop) } else { Vec::new() }
+        };
+        let mut local_stop = Vec::new();
         let (metadata, chain) = if let Some(mut canonical) = routing_canonical.take() {
             let metadata = crate::protocol::RequestMetadata {
                 model: canonical.model.clone(),
@@ -2261,6 +2267,7 @@ impl PreparedGateway {
             if let Some(model) = &route.config.upstream_model {
                 canonical.model = model.clone();
             }
+            local_stop = take_local_stop(&mut canonical);
             let output = if route.upstream.asynchronous() {
                 route.upstream.encode_request_async(&canonical).await?
             } else {
@@ -2336,7 +2343,7 @@ impl PreparedGateway {
                     .resources
                     .tasks
                     .enter(crate::integrations::tasks::Kind::Json);
-                let (metadata, chain, budget) = tokio::task::spawn_blocking(move || {
+                let (metadata, chain, budget, stop) = tokio::task::spawn_blocking(move || {
                     let _activity = activity;
                     let _job = job;
                     let (metadata, mut canonical) =
@@ -2346,6 +2353,7 @@ impl PreparedGateway {
                     if let Some(model) = config.upstream_model {
                         canonical.model = model;
                     }
+                    let stop = take_local_stop(&mut canonical);
                     let output = upstream.encode_request(&canonical)?;
                     let output = Bytes::from(crate::json::to_vec(&output)?);
                     drop(lease);
@@ -2355,11 +2363,13 @@ impl PreparedGateway {
                         metadata,
                         crate::buffer::BufferChain::from(output),
                         request_budget,
+                        stop,
                     ))
                 })
                 .await
                 .map_err(|_| Error::Protocol("request conversion task failed".into()))??;
                 request_budget = budget;
+                local_stop = stop;
                 (metadata, chain)
             } else {
                 let (metadata, mut canonical) = if route.client.asynchronous() {
@@ -2377,6 +2387,7 @@ impl PreparedGateway {
                 if let Some(model) = &route.config.upstream_model {
                     canonical.model = model.clone();
                 }
+                local_stop = take_local_stop(&mut canonical);
                 let output = if route.upstream.asynchronous() {
                     route.upstream.encode_request_async(&canonical).await?
                 } else {
@@ -2419,6 +2430,7 @@ impl PreparedGateway {
                 if let Some(model) = &route.config.upstream_model {
                     canonical.model = model.clone();
                 }
+                local_stop = take_local_stop(&mut canonical);
                 if route.upstream.asynchronous() {
                     route.upstream.encode_request_async(&canonical).await?
                 } else {
@@ -2626,8 +2638,14 @@ impl PreparedGateway {
             // so same-protocol funded streams stay raw byte passthrough.
             let emit_usage = include_usage || life.strict_metering() || life.byok_active;
             let codecs = if convert {
+                let upstream = route.upstream.stream_decoder(c.max_event_bytes);
+                let decoder: Box<dyn StreamDecoder> = if local_stop.is_empty() {
+                    upstream
+                } else {
+                    Box::new(stop_sequences::Decoder { upstream, stop: stop_sequences::StopSequences::new(local_stop) })
+                };
                 Some((
-                    route.upstream.stream_decoder(c.max_event_bytes),
+                    decoder,
                     route.client.stream_encoder_at(
                         &model,
                         emit_usage,
@@ -2869,6 +2887,9 @@ impl PreparedGateway {
                         upstream.decode_response_buffer(lease.data_mut())
                     }
                     .map_err(|e| Error::Protocol(e.to_string()))?;
+                    if !local_stop.is_empty() {
+                        stop_sequences::StopSequences::new(local_stop).complete(&mut completion);
+                    }
                     completion.model = model;
                     // Return a validated source meter even if client encoding or
                     // output-budget admission fails. Those are delivery failures.
@@ -2911,6 +2932,9 @@ impl PreparedGateway {
                         }
                         .map_err(|e| Error::Protocol(e.to_string()))?;
                         life.upstream_complete = true;
+                        if !local_stop.is_empty() {
+                            stop_sequences::StopSequences::new(local_stop).complete(&mut completion);
+                        }
                         completion.model = model;
                         if route.client.asynchronous() {
                             route.client.encode_response_async(&completion).await

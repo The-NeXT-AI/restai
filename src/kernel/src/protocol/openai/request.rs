@@ -20,6 +20,11 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             "tools",
             "tool_choice",
             "stream_options",
+            "response_format",
+            "parallel_tool_calls",
+            "metadata",
+            "functions",
+            "function_call",
             "n",
             "thinking",
             "reasoning_effort",
@@ -29,7 +34,7 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             "reasoning",
         ],
     )?;
-    if v.get("n").is_some() && v.at("n") != 1 {
+    if v.get("n").is_some_and(|v| !v.is_null() && v != 1) {
         return Err(unsupported("n != 1"));
     }
     r.reasoning = super::super::reasoning::decode(
@@ -45,18 +50,19 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
         ],
     )?;
     r.model = string(v, "model")?;
-    if v.get("max_tokens").is_some() && v.get("max_completion_tokens").is_some() {
+    r.parallel_tool_calls = opt_bool(v, "parallel_tool_calls")?;
+    r.output_format = decode_format(v.at("response_format"), true)?;
+    check_metadata(v)?;
+    if !v.at("max_tokens").is_null() && !v.at("max_completion_tokens").is_null() {
         return Err(Error::Invalid("specify only one token limit".into()));
     }
     r.max_tokens = opt_u64(v, "max_completion_tokens")?.or(opt_u64(v, "max_tokens")?);
     r.temperature = opt_f64(v, "temperature")?;
     r.top_p = opt_f64(v, "top_p")?;
-    if let Some(opts) = v.get("stream_options") {
-        allowed(opts, &["include_usage"])?;
-        if opts.get("include_usage").is_some_and(|v| !v.is_boolean()) {
-            return Err(Error::Invalid("include_usage must be boolean".into()));
-        }
-        r.include_usage = opts.at("include_usage").as_bool().unwrap_or(false);
+    if let Some(opts) = v.get("stream_options").filter(|opts| !opts.is_null()) {
+        allowed(opts, &["include_usage", "include_obfuscation"])?;
+        opt_bool(opts, "include_obfuscation")?;
+        r.include_usage = opt_bool(opts, "include_usage")?.unwrap_or(false);
     }
     if let Some(stop) = v.get("stop").filter(|x| !x.is_null()) {
         r.stop = if let Some(s) = stop.as_str() {
@@ -65,13 +71,15 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             crate::json::string_vec(stop)?
         };
     }
-    for m in array(v, "messages")? {
+    let mut legacy_calls = std::collections::HashMap::<String, std::collections::VecDeque<String>>::new();
+    for (index, m) in array(v, "messages")?.iter().enumerate() {
         allowed(
             m,
             &[
                 "role",
                 "content",
                 "tool_calls",
+                "function_call",
                 "tool_call_id",
                 "name",
                 "reasoning_content",
@@ -79,12 +87,12 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
                 "reasoning_details",
             ],
         )?;
-        let role = string(m, "role")?;
-        if !["system", "user", "assistant", "tool"].contains(&role.as_str()) {
+        let mut role = string(m, "role")?;
+        if !["system", "developer", "user", "assistant", "tool", "function"].contains(&role.as_str()) {
             return Err(unsupported(format!("role {role}")));
         }
         let tool_name = match m.get("name") {
-            Some(_) if role == "tool" => Some(string(m, "name")?),
+            Some(_) if ["tool", "function"].contains(&role.as_str()) => Some(string(m, "name")?),
             Some(_) => {
                 return Err(unsupported(
                     "field name; use same-protocol passthrough or a custom adapter",
@@ -104,14 +112,33 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
         } else {
             texts(cv)?
         };
-        if role == "tool" {
+        if role == "tool" || role == "function" {
+            let id = if role == "function" {
+                role = "tool".into();
+                tool_name.as_ref().and_then(|name| legacy_calls.get_mut(name))
+                    .and_then(|calls| calls.pop_front())
+                    .ok_or_else(|| Error::Invalid("legacy function result has no matching call".into()))?
+            } else {
+                string(m, "tool_call_id")?
+            };
             content = vec![Content::ToolResult {
-                id: string(m, "tool_call_id")?,
-                name: tool_name,
-                result: m.at("content").to_owned(),
+                id, name: tool_name, result: m.at("content").to_owned(), is_error: false,
             }];
         }
-        if let Some(calls) = m.get("tool_calls") {
+        if let Some(call) = m.get("function_call").filter(|call| !call.is_null()) {
+            if !m.at("tool_calls").is_null() {
+                return Err(Error::Invalid("mixed legacy and modern tool calls".into()));
+            }
+            allowed(call, &["name", "arguments"])?;
+            let name = string(call, "name")?;
+            let id = format!("restai_legacy_call_{index}");
+            legacy_calls.entry(name.clone()).or_default().push_back(id.clone());
+            content.push(Content::ToolCall {
+                thought_signature: None,
+                id, name, arguments: crate::json::from_str(&string(call, "arguments")?)?,
+            });
+        }
+        if let Some(calls) = m.get("tool_calls").filter(|calls| !calls.is_null()) {
             for call in calls
                 .as_array()
                 .ok_or_else(|| Error::Invalid("tool_calls must be array".into()))?
@@ -119,9 +146,10 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
                 if call.at("type") != "function" {
                     return Err(unsupported("non-function tool"));
                 }
-                allowed(call, &["id", "type", "function"])?;
+                allowed(call, &["id", "type", "function", "extra_content"])?;
                 allowed(call.at("function"), &["name", "arguments"])?;
                 content.push(Content::ToolCall {
+                    thought_signature: super::google_tool_signature(call)?,
                     id: string(call, "id")?,
                     name: string(call.at("function"), "name")?,
                     arguments: crate::json::from_str(
@@ -141,7 +169,7 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             content: reasoning,
         });
     }
-    if let Some(tools) = v.get("tools") {
+    if let Some(tools) = v.get("tools").filter(|tools| !tools.is_null()) {
         for t in tools
             .as_array()
             .ok_or_else(|| Error::Invalid("tools must be array".into()))?
@@ -151,11 +179,34 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             }
             allowed(t, &["type", "function"])?;
             let f = t.at("function");
+            allowed(f, &["name", "description", "parameters", "strict"])?;
+            r.tools.push(tool(f, "parameters")?);
+        }
+    }
+    if let Some(functions) = v.get("functions").filter(|functions| !functions.is_null()) {
+        if !v.at("tools").is_null() {
+            return Err(Error::Invalid("mixed legacy and modern tool definitions".into()));
+        }
+        for f in functions.as_array().ok_or_else(|| Error::Invalid("functions must be an array".into()))? {
             allowed(f, &["name", "description", "parameters"])?;
             r.tools.push(tool(f, "parameters")?);
         }
     }
-    r.tool_choice = v.get("tool_choice").map(Ref::to_owned);
+    if let Some(choice) = v.get("function_call").filter(|choice| !choice.is_null()) {
+        if !v.at("tool_choice").is_null() {
+            return Err(Error::Invalid("mixed legacy and modern tool choice".into()));
+        }
+        let choice = if let Some(mode) = choice.as_str() {
+            json!(mode)
+        } else {
+            allowed(choice, &["name"])?;
+            json!({"type":"function","function":{"name":string(choice, "name")?}})
+        };
+        validate_choice(&choice)?;
+        r.tool_choice = Some(choice);
+    } else {
+        set_openai_tool_choice(&mut r, v.at("tool_choice"), true)?;
+    }
 
     validate(r, v)
 }
@@ -215,8 +266,12 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
             Content::Reasoning{..}|Content::RedactedThinking(_)|Content::ReasoningDetails(_)=>{},
             Content::Text(t)=>text.push_str(t),
             Content::Media(_)|Content::Refusal(_)=>unreachable!("handled media branch"),
-            Content::ToolCall{id,name,arguments}=>calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::json::to_string(arguments)?}})),
-            Content::ToolResult{id,result,..}=>{flush(&mut messages,&mut text,&mut calls);messages.push(json!({"role":"tool","tool_call_id":id,"content":if let Some(s)=result.as_str(){s.to_owned()}else{crate::json::to_string(result)?}}));}
+            Content::ToolCall { id, name, arguments, thought_signature } => {
+                let mut call = json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::json::to_string(arguments)?}});
+                super::attach_google_tool_signature(&mut call, thought_signature.as_deref());
+                calls.push(call);
+            }
+            Content::ToolResult{id,result,is_error,..}=>{flush(&mut messages,&mut text,&mut calls);messages.push(json!({"role":"tool","tool_call_id":id,"content":tool_result_text(result, *is_error)?}));}
         }
         }
         flush(&mut messages, &mut text, &mut calls);
@@ -232,7 +287,12 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     v["messages"] = json!(messages);
     v["stream"] = json!(r.stream);
     if let Some(n) = r.max_tokens {
-        v["max_tokens"] = json!(n);
+        let key = if super::super::reasoning::modern_openai_token_limit(&r.model) {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        v[key] = json!(n);
     }
     if let Some(n) = r.temperature {
         v["temperature"] = json!(n);
@@ -244,11 +304,21 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         v["stop"] = json!(r.stop);
     }
     if !r.tools.is_empty() {
-        v["tools"] = json!(r.tools.iter().map(|t|json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect::<Vec<_>>());
+        v["tools"] = json!(r.tools.iter().map(|tool| {
+            let mut function = json!({"name":tool.name,"description":tool.description,"parameters":tool.parameters});
+            if let Some(strict) = tool.strict { function["strict"] = json!(strict); }
+            json!({"type":"function","function":function})
+        }).collect::<Vec<_>>());
     }
     if let Some(t) = &r.tool_choice {
         validate_choice(t)?;
         v["tool_choice"] = t.clone();
+    }
+    if let Some(parallel) = r.parallel_tool_calls {
+        v["parallel_tool_calls"] = json!(parallel);
+    }
+    if let Some(format) = &r.output_format {
+        v["response_format"] = encode_openai_format(format, true);
     }
     // Request final usage to correctly translate into Messages/Gemini.
     if r.stream {
@@ -256,5 +326,6 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     }
 
     super::super::reasoning::encode(&r.reasoning, "openai", &mut v)?;
+    super::super::reasoning::normalize_openai_sampling(&r.model, "openai", &mut v);
     Ok(v)
 }

@@ -150,6 +150,7 @@ pub(super) fn content(steps: Ref<'_>) -> Result<Vec<Content>> {
                     return Err(Error::Protocol("duplicate Interactions call id".into()));
                 }
                 out.push(Content::ToolCall {
+                    thought_signature: None,
                     id: id.into(),
                     name: name.into(),
                     arguments: step.at("arguments").to_owned(),
@@ -203,6 +204,9 @@ pub(super) fn decode(v: Ref<'_>) -> Result<Completion> {
         usage: Usage {
             input: b.input_tokens.unwrap_or(0),
             output: b.output_tokens.unwrap_or(0),
+            cached_input: b.cached_input_tokens,
+            cache_write_input: b.cache_creation_input_tokens,
+            ..Usage::default()
         },
     })
 }
@@ -234,6 +238,7 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
                 id,
                 name,
                 arguments,
+                ..
             } if arguments.is_object() => {
                 json!({"type":"function_call","id":id,"name":name,"arguments":arguments})
             }

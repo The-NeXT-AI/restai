@@ -15,6 +15,8 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
             "top_p",
             "tools",
             "tool_choice",
+            "parallel_tool_calls",
+            "text",
             "store",
             "background",
             "metadata",
@@ -23,20 +25,23 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
     )?;
     if v.at("store").as_bool() == Some(true)
         || v.at("background").as_bool() == Some(true)
-        || v.get("metadata").is_some()
     {
         return Err(unsupported(
-            "Responses storage/background/metadata requires native Responses endpoint",
+            "Responses storage/background requires native Responses endpoint",
         ));
     }
+    check_metadata(v)?;
     for key in ["store", "background"] {
-        if v.get(key).is_some_and(|x| !x.is_boolean()) {
-            return Err(Error::Invalid(format!("{key} must be boolean")));
-        }
+        opt_bool(v, key)?;
     }
     let mut r = base(v);
     r.reasoning = super::super::reasoning::decode(v, "openai-responses", &["reasoning"])?;
     r.model = string(v, "model")?;
+    r.parallel_tool_calls = opt_bool(v, "parallel_tool_calls")?;
+    if let Some(text) = v.get("text").filter(|text| !text.is_null()) {
+        allowed(text, &["format", "verbosity"])?;
+        r.output_format = decode_format(text.at("format"), false)?;
+    }
     r.max_tokens = opt_u64(v, "max_output_tokens")?;
     r.temperature = opt_f64(v, "temperature")?;
     r.top_p = opt_f64(v, "top_p")?;
@@ -62,12 +67,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
                 "message" => {
                     allowed(item, &["type", "role", "content", "id", "status"])?;
                     let role = string(item, "role")?;
-                    let role = if role == "developer" {
-                        "system".into()
-                    } else {
-                        role
-                    };
-                    if !["user", "assistant", "system"].contains(&role.as_str()) {
+                    if !["user", "assistant", "system", "developer"].contains(&role.as_str()) {
                         return Err(unsupported("Responses message role"));
                     }
                     let content = if let Some(text) = item.at("content").as_str() {
@@ -88,6 +88,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
                     r.messages.push(Message {
                         role: "assistant".into(),
                         content: vec![Content::ToolCall {
+                            thought_signature: None,
                             id: string(item, "call_id")?,
                             name: string(item, "name")?,
                             arguments: crate::json::from_str(&string(item, "arguments")?)?,
@@ -96,17 +97,21 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
                 }
                 "function_call_output" => {
                     allowed(item, &["type", "call_id", "output", "id", "status"])?;
-                    if !item.at("output").is_string() {
-                        return Err(unsupported(
-                            "structured function output needs native Responses; it cannot be stringified losslessly",
-                        ));
+                    let output = item.at("output");
+                    if let Some(parts) = output.as_array() {
+                        for part in parts {
+                            media::decode_openai(part)?;
+                        }
+                    } else if !output.is_string() {
+                        return Err(Error::Invalid("tool output must be text or content parts".into()));
                     }
                     r.messages.push(Message {
                         role: "tool".into(),
                         content: vec![Content::ToolResult {
                             id: string(item, "call_id")?,
                             name: None,
-                            result: item.at("output").to_owned(),
+                            result: output.to_owned(),
+                            is_error: false,
                         }],
                     });
                 }
@@ -154,25 +159,15 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
             .ok_or_else(|| Error::Invalid("tools must be array".into()))?
         {
             allowed(t, &["type", "name", "description", "parameters", "strict"])?;
-            if t.at("type") != "function" || t.at("strict").as_bool() == Some(true) {
+            if t.at("type") != "function" {
                 return Err(unsupported(
-                    "provider/strict tool requires native Responses endpoint",
+                    "provider tool requires native Responses endpoint",
                 ));
             }
             r.tools.push(tool(t, "parameters")?);
         }
     }
-    if let Some(t) = v.get("tool_choice") {
-        r.tool_choice = Some(if t.is_string() {
-            t.to_owned()
-        } else {
-            allowed(t, &["type", "name"])?;
-            if t.at("type") != "function" {
-                return Err(unsupported("non-function tool choice"));
-            }
-            json!({"type":"function","function":{"name":string(t,"name")?}})
-        });
-    }
+    set_openai_tool_choice(&mut r, v.at("tool_choice"), false)?;
     validate(r, v)
 }
 pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
@@ -194,15 +189,22 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
             Content::Text(text)=>parts.push(json!({"type":if m.role=="assistant"{"output_text"}else{"input_text"},"text":text})),
             Content::Media(media)=>parts.push(media::encode_openai(media,true)?),
             Content::Refusal(text)=>parts.push(json!({"type":"refusal","refusal":text})),
-            Content::ToolCall{id,name,arguments}=>{flush(&mut input,&mut parts);input.push(json!({"type":"function_call","call_id":id,"name":name,"arguments":crate::json::to_string(arguments)?}));},
-            Content::ToolResult{id,result,..}=>{flush(&mut input,&mut parts);input.push(json!({"type":"function_call_output","call_id":id,"output":if result.is_string(){result.clone()}else{json!(crate::json::to_string(result)?)}}));}
+            Content::ToolCall{id,name,arguments, ..}=>{flush(&mut input,&mut parts);input.push(json!({"type":"function_call","call_id":id,"name":name,"arguments":crate::json::to_string(arguments)?}));},
+            Content::ToolResult{id,result,is_error,..}=>{
+                flush(&mut input,&mut parts);
+                let output = if !is_error && (result.is_string() || result.as_array().is_some_and(|parts|
+                    parts.iter().all(|part| media::decode_openai(Ref::Compat(part)).is_ok()))) {
+                    result.clone()
+                } else { json!(tool_result_text(result, *is_error)?) };
+                input.push(json!({"type":"function_call_output","call_id":id,"output":output}));
+            }
         }
         }
         flush(&mut input, &mut parts);
     }
     let mut v = json!({"model":r.model,"input":input,"stream":r.stream,"store":false});
     if let Some(n) = r.max_tokens {
-        v["max_output_tokens"] = json!(n);
+        v["max_output_tokens"] = json!(n.max(16));
     }
     if let Some(n) = r.temperature {
         v["temperature"] = json!(n);
@@ -211,7 +213,7 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         v["top_p"] = json!(n);
     }
     if !r.tools.is_empty() {
-        v["tools"]=json!(r.tools.iter().map(|t|json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters,"strict":false})).collect::<Vec<_>>());
+        v["tools"]=json!(r.tools.iter().map(|t|json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters,"strict":t.strict.unwrap_or(false)})).collect::<Vec<_>>());
     }
     if let Some(t) = &r.tool_choice {
         validate_choice(t)?;
@@ -221,6 +223,13 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
             json!({"type":"function","name":t["function"]["name"]})
         };
     }
+    if let Some(parallel) = r.parallel_tool_calls {
+        v["parallel_tool_calls"] = json!(parallel);
+    }
+    if let Some(format) = &r.output_format {
+        v["text"] = json!({"format":encode_openai_format(format, false)});
+    }
     super::super::reasoning::encode(&r.reasoning, "openai-responses", &mut v)?;
+    super::super::reasoning::normalize_openai_sampling(&r.model, "openai-responses", &mut v);
     Ok(v)
 }

@@ -37,10 +37,7 @@ async fn reply(req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
     if interactions {
         use restai::protocol::{Completion, Content, Delta, ProtocolAdapter, StopReason, Usage};
         let adapter = restai::protocol::interactions::Adapter;
-        let usage = Usage {
-            input: 5,
-            output: 2,
-        };
+        let usage = Usage::new(5, 2);
         let model = req["model"].as_str().unwrap_or("mock-model").to_owned();
         if req["stream"] == true {
             let mut encoder = adapter.stream_encoder(&model, true, 16384);

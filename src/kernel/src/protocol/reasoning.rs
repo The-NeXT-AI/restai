@@ -85,10 +85,12 @@ pub(super) fn decode(v: Ref<'_>, protocol: &str, keys: &[&str]) -> Result<Option
                 }
             }
             "output_config" => {
-                allowed(value, &["effort"])?;
-                if let Some(e) = value.get("effort") {
+                allowed(value, &["effort", "format"])?;
+                if let Some(e) = value.get("effort").filter(|v| !v.is_null()) {
                     effort(e)?;
+                    options.insert(key.into(), serde_json::json!({"effort":e.to_owned()}));
                 }
+                continue;
             }
             "reasoning" => {
                 let keys: &[&str] = if protocol == "openai-responses" {
@@ -409,4 +411,30 @@ pub(super) fn chat_fields(content: &[super::Content]) -> Result<Value> {
         fields["reasoning_details"] = json!(details);
     }
     Ok(fields)
+}
+
+#[cfg(feature = "protocol-openai")]
+pub(super) fn modern_openai_token_limit(model: &str) -> bool {
+    let model = model.rsplit('/').next().unwrap_or_default();
+    matches!(model.split('-').next(), Some("o1" | "o3" | "o4"))
+        || model.starts_with("gpt-5")
+        || model.starts_with("gpt-6")
+}
+
+#[cfg(feature = "protocol-openai")]
+pub(super) fn normalize_openai_sampling(model: &str, protocol: &str, body: &mut Value) {
+    let model = model.rsplit('/').next().unwrap_or_default();
+    let effort = if protocol == "openai-responses" {
+        &body["reasoning"]["effort"]
+    } else {
+        &body["reasoning_effort"]
+    };
+    let requires_default_sampling = matches!(model.split('-').next(), Some("o1" | "o3" | "o4"))
+        || ["gpt-5.1", "gpt-5.2", "gpt-5.4"].iter().any(|family|
+            model == *family || model.strip_prefix(family).is_some_and(|rest| rest.starts_with('-')));
+    if requires_default_sampling && effort != "none" {
+        let values = body.as_object_mut().expect("request object");
+        values.remove("temperature");
+        values.remove("top_p");
+    }
 }

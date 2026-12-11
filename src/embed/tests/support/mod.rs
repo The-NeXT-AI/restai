@@ -104,6 +104,8 @@ impl ProtocolAdapter for Private {
             stop: vec![],
             tools: vec![],
             tool_choice: None,
+            parallel_tool_calls: None,
+            output_format: None,
             include_usage: false,
         })
     }

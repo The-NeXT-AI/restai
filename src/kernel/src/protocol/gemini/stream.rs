@@ -57,20 +57,20 @@ impl Decoder {
             });
         }
     }
-    fn tool(&mut self, index: usize, id: String, name: String, out: &mut Output<'_>) -> Result<()> {
+    fn tool(&mut self, index: usize, id: String, name: String, thought_signature: Option<String>, out: &mut Output<'_>) -> Result<()> {
         if id.is_empty() || name.is_empty() || id.len() > 512 || name.len() > 256 {
             return Err(Error::Limit("tool metadata"));
         }
         if self.tools.contains_key(&index) {
             return Err(protocol("duplicate tool start"));
         }
-        self.retained = self.retained.saturating_add(id.len() + name.len());
+        self.retained = self.retained.saturating_add(id.len() + name.len() + thought_signature.as_ref().map_or(0, String::len));
         if self.tools.len() >= 128 || self.retained > self.max {
             return Err(Error::Limit("stream tool state"));
         }
         self.tools.insert(index, true);
         self.saw_tool = true;
-        out.push(Delta::ToolStart { index, id, name });
+        out.push(Delta::ToolStart { index, id, name, thought_signature });
         Ok(())
     }
 }
@@ -127,11 +127,11 @@ impl Decoder {
                         if part.get("thought").is_some_and(|b| !b.is_boolean()) {
                             return Err(protocol("thought must be boolean"));
                         }
-                        if fields.keys().filter(|k| *k != "thought").count() != 1 {
+                        if fields.keys().filter(|k| !matches!(*k, "thought" | "thoughtSignature")).count() != 1 {
                             return Err(protocol("Gemini part needs exactly one data field"));
                         }
                         for key in fields.keys() {
-                            if !["text", "functionCall", "functionResponse", "thought"]
+                            if !["text", "functionCall", "functionResponse", "thought", "thoughtSignature"]
                                 .contains(&key)
                             {
                                 return Err(protocol(format!("unsupported Gemini part {key}")));
@@ -166,7 +166,8 @@ impl Decoder {
                             } else {
                                 format!("call_{i}")
                             };
-                            self.tool(i, id, string(f, "name")?, out)?;
+                            let signature = super::super::model::request::thought_signature(part.at("thoughtSignature"))?;
+                            self.tool(i, id, string(f, "name")?, signature, out)?;
                             let args = f.get("args");
                             if args.is_some_and(|a| !a.is_object()) {
                                 return Err(protocol("tool arguments must be object"));
@@ -196,11 +197,16 @@ impl Decoder {
             }
         }
         if let Some(u) = v.get("usageMetadata") {
-            let (input, output) = super::billing::token_counts(u)?;
-            self.usage = Usage {
-                input: input.unwrap_or(0),
-                output: output.unwrap_or(0),
-            };
+            let mut usage = super::response::usage(u)?;
+            if u.get("promptTokenCount").is_none() {
+                usage.input = self.usage.input;
+            }
+            if u.get("candidatesTokenCount").is_none() {
+                usage.output = self.usage.output;
+            }
+            usage.cached_input = usage.cached_input.or(self.usage.cached_input);
+            usage.reasoning_output = usage.reasoning_output.or(self.usage.reasoning_output);
+            self.usage = usage;
             out.push(Delta::Usage(self.usage));
         }
         if v.get("promptFeedback").is_some() && v.get("candidates").is_none() {
@@ -314,6 +320,7 @@ struct ToolState {
     id: String,
     name: String,
     args: String,
+    thought_signature: Option<String>,
 }
 pub struct Encoder {
     id: String,
@@ -348,7 +355,7 @@ impl Encoder {
         }
         let mut v = json!({"responseId":self.id,"modelVersion":self.model,"candidates":[c]});
         if usage {
-            v["usageMetadata"] = json!({"promptTokenCount":self.usage.input,"candidatesTokenCount":self.usage.output,"totalTokenCount":self.usage.total()});
+            v["usageMetadata"] = super::response::wire_usage(self.usage);
         }
         Event::json(None, &v)
     }
@@ -472,7 +479,7 @@ impl StreamEncoder for Encoder {
                     "target protocol has no lossless refusal delta".into(),
                 ));
             }
-            Delta::ToolStart { index, id, name } => {
+            Delta::ToolStart { index, id, name, thought_signature } => {
                 if !self.started
                     || self.reason.is_some()
                     || self.tools.contains_key(&index)
@@ -480,7 +487,7 @@ impl StreamEncoder for Encoder {
                 {
                     return Err(protocol("invalid ToolStart"));
                 }
-                self.retain(id.len() + name.len())?;
+                self.retain(id.len() + name.len() + thought_signature.as_ref().map_or(0, String::len))?;
 
                 self.tools.insert(
                     index,
@@ -488,6 +495,7 @@ impl StreamEncoder for Encoder {
                         id,
                         name,
                         args: String::new(),
+                        thought_signature,
                     },
                 );
             }
@@ -515,7 +523,7 @@ impl StreamEncoder for Encoder {
                     if !args.is_object() {
                         return Err(protocol("tool arguments must be object"));
                     }
-                    parts.push(json!({"functionCall":{"id":t.id,"name":t.name,"args":args}}));
+                    parts.push(super::request::function_call(&t.id, &t.name, &args, t.thought_signature.as_deref()));
                 }
                 out.push(self.gemini(parts, Some(super::response::wire_reason(reason)?), true)?);
 

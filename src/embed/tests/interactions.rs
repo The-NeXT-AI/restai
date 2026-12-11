@@ -57,10 +57,7 @@ fn completion() -> protocol::Completion {
         model: "fixed".into(),
         content: vec![protocol::Content::Text("hello".into())],
         reason: protocol::StopReason::Stop,
-        usage: protocol::Usage {
-            input: 3,
-            output: 2,
-        },
+        usage: protocol::Usage::new(3, 2),
     }
 }
 fn canonical(stream: bool) -> protocol::GenerateRequest {
@@ -78,6 +75,8 @@ fn canonical(stream: bool) -> protocol::GenerateRequest {
         stop: vec![],
         tools: vec![],
         tool_choice: None,
+        parallel_tool_calls: None,
+        output_format: None,
         include_usage: true,
     }
 }
@@ -192,10 +191,7 @@ fn events() -> Vec<Bytes> {
             usage: protocol::Usage::default(),
         },
         protocol::Delta::Text("hello".into()),
-        protocol::Delta::Usage(protocol::Usage {
-            input: 3,
-            output: 2,
-        }),
+        protocol::Delta::Usage(protocol::Usage::new(3, 2)),
         protocol::Delta::Finish(protocol::StopReason::Stop),
         protocol::Delta::End,
     ] {
@@ -253,10 +249,7 @@ async fn real_http_json_and_sse_matrix_includes_interactions_on_both_sides() {
                                 usage: protocol::Usage::default(),
                             },
                             protocol::Delta::Text("hello".into()),
-                            protocol::Delta::Usage(protocol::Usage {
-                                input: 3,
-                                output: 2,
-                            }),
+                            protocol::Delta::Usage(protocol::Usage::new(3, 2)),
                             protocol::Delta::Finish(protocol::StopReason::Stop),
                             protocol::Delta::End,
                         ] {

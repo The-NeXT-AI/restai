@@ -211,18 +211,62 @@ fn inline(kind: MediaKind, mime: &str, data: &str) -> Result<Content> {
     m.validate()?;
     Ok(Content::Media(m))
 }
+/// Render web citations in the answer for protocols without a portable annotation field.
+/// Keep URL metadata separate from the answer until the source text is complete.
+pub(crate) fn cited_text(text: &str, annotations: Ref<'_>) -> Result<String> {
+    use std::fmt::Write;
+    let mut result = text.to_owned();
+    if annotations.is_null() {
+        return Ok(result);
+    }
+    let annotations = annotations.as_array()
+        .ok_or_else(|| Error::Protocol("text annotations must be an array".into()))?;
+    let mut seen = std::collections::HashSet::new();
+    for annotation in annotations {
+        let citation = match annotation.at("type").as_str() {
+            Some("url_citation") => annotation.get("url_citation").unwrap_or(annotation),
+            _ => return Err(Error::Unsupported("non-web citation requires native protocol".into())),
+        };
+        let raw_url = string(citation, "url")?;
+        let parsed = url::Url::parse(raw_url)
+            .map_err(|_| Error::Protocol("invalid citation URL".into()))?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none()
+            || !parsed.username().is_empty() || parsed.password().is_some()
+            || raw_url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(Error::Protocol("invalid citation URL".into()));
+        }
+        if seen.insert(raw_url) {
+            let title = citation.at("title").as_str().filter(|s| !s.trim().is_empty()).unwrap_or("Source");
+            let mut label = String::new();
+            for ch in title.chars() {
+                match ch {
+                    '\r' | '\n' => label.push(' '),
+                    '\\' | '[' | ']' | '<' | '>' | '&' | '`' | '*' | '_' => {
+                        label.push('\\');
+                        label.push(ch);
+                    }
+                    ch if !ch.is_control() => label.push(ch),
+                    _ => {}
+                }
+            }
+            let url = parsed.as_str().replace('<', "%3C").replace('>', "%3E").replace('\\', "%5C");
+            write!(result, "\n\n[{label}](<{url}>)").expect("write to String");
+        }
+    }
+    Ok(result)
+}
+
 pub fn decode_openai(v: Ref<'_>) -> Result<Content> {
     match v.at("type").as_str() {
         Some("text" | "input_text" | "output_text") => {
             fields(v, &["type", "text", "annotations", "logprobs"])?;
-            for key in ["annotations", "logprobs"] {
-                if let Some(a) = v.get(key).filter(|a| !a.is_null())
-                    && !a.as_array().is_some_and(|a| a.is_empty())
-                {
-                    return Err(Error::Unsupported(format!("unmapped text {key}")));
-                }
+            if let Some(logprobs) = v.get("logprobs").filter(|values| !values.is_null())
+                && !logprobs.as_array().is_some_and(|values| values.is_empty())
+            {
+                return Err(Error::Unsupported("unmapped text logprobs".into()));
             }
-            Ok(Content::Text(string(v, "text")?.into()))
+            Ok(Content::Text(cited_text(string(v, "text")?, v.at("annotations"))?))
         }
         Some("image_url" | "input_image") => {
             fields(v, &["type", "image_url", "file_id", "detail"])?;

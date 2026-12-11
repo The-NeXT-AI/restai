@@ -30,12 +30,7 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
     {
         c.reason = StopReason::ToolCalls;
     }
-    let (input, output) = super::billing::token_counts(v.at("usageMetadata"))?;
-    c.usage = Usage {
-        input: input.unwrap_or(0),
-        output: output.unwrap_or(0),
-    };
-
+    c.usage = usage(v.at("usageMetadata"))?;
     super::super::response_support::validate(c)
 }
 
@@ -74,13 +69,14 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
                         id,
                         name,
                         arguments,
-                    } => json!({"functionCall":{"id":id,"name":name,"args":arguments}}),
+                        thought_signature,
+                    } => super::request::function_call(id, name, arguments, thought_signature.as_deref()),
                     Content::Media(m) => super::super::media::encode_gemini(m)?,
                     _ => return Err(Error::Unsupported("Gemini completion content".into())),
                 })
             })
             .collect::<Result<_>>()?;
-        json!({"responseId":c.id,"modelVersion":c.model,"candidates":[{"index":0,"content":{"role":"model","parts":parts},"finishReason":reason}],"usageMetadata":{"promptTokenCount":c.usage.input,"candidatesTokenCount":c.usage.output,"totalTokenCount":c.usage.total()}})
+        json!({"responseId":c.id,"modelVersion":c.model,"candidates":[{"index":0,"content":{"role":"model","parts":parts},"finishReason":reason}],"usageMetadata":wire_usage(c.usage)})
     })
 }
 
@@ -103,4 +99,26 @@ pub(crate) fn wire_reason(reason: StopReason) -> Result<&'static str> {
         StopReason::ToolCalls => Ok("STOP"),
         StopReason::ContentFilter => Ok("SAFETY"),
     }
+}
+
+pub(super) fn usage(v: Ref<'_>) -> Result<Usage> {
+    let (input, output) = super::billing::token_counts(v)?;
+    Ok(Usage {
+        input: input.unwrap_or(0),
+        output: output.unwrap_or(0),
+        cached_input: v.at("cachedContentTokenCount").as_u64(),
+        reasoning_output: v.at("thoughtsTokenCount").as_u64(),
+        cache_write_input: None,
+    })
+}
+pub(super) fn wire_usage(usage: Usage) -> Value {
+    let candidates = usage.output.saturating_sub(usage.reasoning_output.unwrap_or(0));
+    let mut value = json!({"promptTokenCount":usage.input,"candidatesTokenCount":candidates,"totalTokenCount":usage.total()});
+    if let Some(n) = usage.cached_input {
+        value["cachedContentTokenCount"] = json!(n);
+    }
+    if let Some(n) = usage.reasoning_output {
+        value["thoughtsTokenCount"] = json!(n);
+    }
+    value
 }

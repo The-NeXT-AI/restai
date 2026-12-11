@@ -46,7 +46,7 @@ pub use metering::{
 };
 pub use model::media;
 pub use model::{
-    Completion, Content, Delta, GenerateRequest, Media, MediaKind, MediaSource, Message,
+    Completion, Content, Delta, GenerateRequest, Media, MediaKind, MediaSource, Message, OutputFormat,
     StopReason, Tool, Usage,
 };
 pub use transcode::{finish_stream, transcode_event, transcode_event_bounded};

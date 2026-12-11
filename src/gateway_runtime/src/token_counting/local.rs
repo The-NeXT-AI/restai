@@ -413,7 +413,7 @@ impl Loaded {
                 for content in &message.content {
                     match content {
                         Content::Text(t) => text.push_str(t),
-                        Content::ToolCall { id, name, arguments } => calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}})),
+                        Content::ToolCall { id, name, arguments, .. } => calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}})),
                         Content::ToolResult { id, result, .. } => {
                             flush(&mut messages, &mut text, &mut calls);
                             messages.push(json!({"role":"tool","tool_call_id":id,"content":result.as_str().map(str::to_owned).unwrap_or_else(|| result.to_string())}));

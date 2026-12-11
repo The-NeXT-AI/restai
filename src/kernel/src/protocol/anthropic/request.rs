@@ -1,5 +1,5 @@
 use super::super::request_support::*;
-use super::super::{Content, GenerateRequest, Message};
+use super::super::{Content, GenerateRequest, Message, OutputFormat};
 use crate::json::Ref;
 use crate::{Error, Result};
 use serde_json::{Value, json};
@@ -21,9 +21,14 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             "tool_choice",
             "thinking",
             "output_config",
+            "metadata",
+            "cache_control",
         ],
     )?;
     r.reasoning = super::super::reasoning::decode(v, "anthropic", &["thinking", "output_config"])?;
+    r.output_format = decode_format(v.at("output_config").at("format"), false)?;
+    check_cache_control(v)?;
+    check_metadata(v)?;
     r.model = string(v, "model")?;
     r.max_tokens = opt_u64(v, "max_tokens")?;
     if r.max_tokens.is_none() {
@@ -54,12 +59,17 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             .as_array()
             .ok_or_else(|| Error::Invalid("tools must be array".into()))?
         {
-            allowed(t, &["name", "description", "input_schema"])?;
+            allowed(t, &["type", "name", "description", "input_schema", "strict", "cache_control"])?;
+            if !t.at("type").is_null() && t.at("type") != "custom" {
+                return Err(unsupported("Anthropic hosted tool requires native support"));
+            }
+            check_cache_control(t)?;
             r.tools.push(tool(t, "input_schema")?);
         }
     }
     if let Some(t) = v.get("tool_choice") {
-        allowed(t, &["type", "name"])?;
+        allowed(t, &["type", "name", "disable_parallel_tool_use"])?;
+        r.parallel_tool_calls = opt_bool(t, "disable_parallel_tool_use")?.map(|disabled| !disabled);
         r.tool_choice = Some(match t.at("type").as_str() {
             Some("auto") => json!("auto"),
             Some("any") => json!("required"),
@@ -101,24 +111,31 @@ pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
                 Ok(Content::RedactedThinking(string(p, "data")?))
             }
             Some("text") => {
-                allowed(p, &["type", "text"])?;
+                allowed(p, &["type", "text", "cache_control"])?;
+                check_cache_control(p)?;
                 Ok(Content::Text(string(p, "text")?))
             }
             Some("image" | "document") => super::super::media::decode_anthropic(p),
             Some("tool_use") => {
-                allowed(p, &["type", "id", "name", "input"])?;
+                allowed(p, &["type", "id", "name", "input", "cache_control"])?;
+                check_cache_control(p)?;
                 Ok(Content::ToolCall {
+                    thought_signature: None,
                     id: string(p, "id")?,
                     name: string(p, "name")?,
                     arguments: p.at("input").to_owned(),
                 })
             }
             Some("tool_result") => {
-                allowed(p, &["type", "tool_use_id", "content"])?;
+                allowed(p, &["type", "tool_use_id", "content", "is_error", "cache_control"])?;
+                check_cache_control(p)?;
                 Ok(Content::ToolResult {
                     id: string(p, "tool_use_id")?,
                     name: None,
-                    result: if p.at("content").is_array() {
+                    is_error: opt_bool(p, "is_error")?.unwrap_or(false),
+                    result: if p.at("content").is_null() {
+                        json!("")
+                    } else if p.at("content").is_array() {
                         json!(
                             texts(p.at("content"))?
                                 .into_iter()
@@ -158,9 +175,12 @@ pub(super) fn anthropic_blocks(content: &[Content]) -> Result<Vec<Value>> {
                 id,
                 name,
                 arguments,
+                ..
             } => json!({"type":"tool_use","id":id,"name":name,"input":arguments}),
-            Content::ToolResult { id, result, .. } => {
-                json!({"type":"tool_result","tool_use_id":id,"content":if result.is_string(){result.clone()}else{json!(crate::json::to_string(result).expect("serializable tool result"))}})
+            Content::ToolResult { id, result, is_error, .. } => {
+                let mut content = json!({"type":"tool_result","tool_use_id":id,"content":tool_result_text(result, false)?});
+                if *is_error { content["is_error"] = json!(true); }
+                content
             }
         }))
         .collect()
@@ -168,13 +188,11 @@ pub(super) fn anthropic_blocks(content: &[Content]) -> Result<Vec<Value>> {
 
 pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     let mut v;
-    let max = r
-        .max_tokens
-        .ok_or_else(|| Error::Invalid("max_tokens is required when targeting Anthropic".into()))?;
+    let max = r.max_tokens.unwrap_or(4096);
     let mut systems = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
     for m in &r.messages {
-        if m.role == "system" {
+        if matches!(m.role.as_str(), "system" | "developer") {
             for c in &m.content {
                 if let Content::Text(t) = c {
                     systems.push(json!({"type":"text","text":t}));
@@ -209,7 +227,11 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         v["stop_sequences"] = json!(r.stop);
     }
     if !r.tools.is_empty() {
-        v["tools"] = json!(r.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters})).collect::<Vec<_>>());
+        v["tools"] = json!(r.tools.iter().map(|t| {
+            let mut tool = json!({"name":t.name,"description":t.description,"input_schema":t.parameters});
+            if let Some(strict) = t.strict { tool["strict"] = json!(strict); }
+            tool
+        }).collect::<Vec<_>>());
     }
     if let Some(t) = &r.tool_choice {
         validate_choice(t)?;
@@ -221,6 +243,22 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         };
     }
 
+    if let Some(parallel) = r.parallel_tool_calls
+        && !r.tools.is_empty()
+    {
+        if v.get("tool_choice").is_none() { v["tool_choice"] = json!({"type":"auto"}); }
+        if v["tool_choice"]["type"] != "none" {
+            v["tool_choice"]["disable_parallel_tool_use"] = json!(!parallel);
+        }
+    }
     super::super::reasoning::encode(&r.reasoning, "anthropic", &mut v)?;
+    if let Some(format) = &r.output_format {
+        match format {
+            OutputFormat::JsonSchema { schema, .. } => {
+                v["output_config"]["format"] = json!({"type":"json_schema","schema":schema});
+            }
+            OutputFormat::JsonObject => return Err(unsupported("Anthropic JSON output requires a schema")),
+        }
+    }
     Ok(v)
 }

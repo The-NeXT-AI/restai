@@ -102,6 +102,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<Completion> {
             }
             Some("function_call") => {
                 c.content.push(Content::ToolCall {
+                    thought_signature: None,
                     id: item
                         .at("call_id")
                         .as_str()
@@ -135,6 +136,9 @@ pub(super) fn decode(v: Ref<'_>) -> Result<Completion> {
     c.usage = Usage {
         input: b.input_tokens.unwrap_or(0),
         output: b.output_tokens.unwrap_or(0),
+        cached_input: b.cached_input_tokens,
+        cache_write_input: b.cache_creation_input_tokens,
+        reasoning_output: v.at("usage").at("output_tokens_details").at("reasoning_tokens").as_u64(),
     };
     super::super::response_support::validate(c)
 }
@@ -155,6 +159,7 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
                 id,
                 name,
                 arguments,
+                ..
             } => {
                 flush(&mut output, &mut parts);
                 output.push(json!({"id":format!("fc_{id}"),"type":"function_call","status":"completed","call_id":id,"name":name,"arguments":crate::json::to_string(arguments)?}));
@@ -188,6 +193,20 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
         _ => None,
     };
     Ok(
-        json!({"id":c.id,"object":"response","created_at":crate::clock::now(),"model":c.model,"status":if incomplete.is_some(){"incomplete"}else{"completed"},"error":null,"incomplete_details":incomplete.map(|reason|json!({"reason":reason})),"output":output,"parallel_tool_calls":true,"tool_choice":"auto","tools":[],"usage":{"input_tokens":c.usage.input,"output_tokens":c.usage.output,"total_tokens":c.usage.total()}}),
+        json!({"id":c.id,"object":"response","created_at":crate::clock::now(),"model":c.model,"status":if incomplete.is_some(){"incomplete"}else{"completed"},"error":null,"incomplete_details":incomplete.map(|reason|json!({"reason":reason})),"output":output,"parallel_tool_calls":true,"tool_choice":"auto","tools":[],"usage":wire_usage(c.usage)}),
     )
+}
+
+fn wire_usage(usage: Usage) -> Value {
+    let mut value = json!({"input_tokens":usage.input,"output_tokens":usage.output,"total_tokens":usage.total()});
+    if let Some(n) = usage.cached_input {
+        value["input_tokens_details"]["cached_tokens"] = json!(n);
+    }
+    if let Some(n) = usage.cache_write_input {
+        value["input_tokens_details"]["cache_write_tokens"] = json!(n);
+    }
+    if let Some(n) = usage.reasoning_output {
+        value["output_tokens_details"]["reasoning_tokens"] = json!(n);
+    }
+    value
 }
