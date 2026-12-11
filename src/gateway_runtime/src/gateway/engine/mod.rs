@@ -1746,7 +1746,7 @@ impl PreparedGateway {
         let federated = self
             .federation
             .as_ref()
-            .filter(|f| peer.is_some() || f.imports_at(index));
+            .filter(|f| peer.is_some() || f.imports_at(index) || f.imports_conversion_at(route));
         let reading_scope = route.reading_admission.acquire(self.reading_limit)?;
         let reading = self
             .resources
@@ -2118,6 +2118,7 @@ impl PreparedGateway {
         let mut imported = false;
         let mut retry_output_cap = None;
         let mut peer_alias = None;
+        let mut peer_request_fields = None;
         let selected = if has_routing || federated.is_some() {
             let input_bytes: &[u8] = lease.data_mut();
             let filtered_metadata = if let Some(canonical) = &routing_canonical {
@@ -2169,6 +2170,7 @@ impl PreparedGateway {
             if let Some(remote) = remote {
                 imported = true;
                 peer_alias = remote.alias;
+                peer_request_fields = remote.request_fields;
                 routing_scan = scanned.map(crate::json::raw::Metadata::into_owned);
                 remote.route
             } else if !has_routing {
@@ -2274,7 +2276,30 @@ impl PreparedGateway {
         } else {
             index
         };
-        let route = &self.routes[selected];
+        let selected_route = &self.routes[selected];
+        if imported && native_identity.is_some() {
+            return Err(Error::Unsupported(
+                "native agent requests cannot use federation".into(),
+            ));
+        }
+        let imported_conversion = (imported
+            && route.config.client_protocol != selected_route.config.client_protocol)
+            .then(|| {
+                let mut converted = selected_route.clone();
+                converted.config.path.clone_from(&route.config.path);
+                converted
+                    .config
+                    .client_protocol
+                    .clone_from(&route.config.client_protocol);
+                converted.config.upstream_model =
+                    peer_alias.as_ref().map(|alias| alias.remote_id.to_string());
+                converted.client = route.client.clone();
+                converted.path_metadata = route.path_metadata.clone();
+                converted.http_policy = route.http_policy.clone();
+                converted.request_fields = peer_request_fields;
+                converted
+            });
+        let route = imported_conversion.as_ref().unwrap_or(selected_route);
         // Credential binding follows the selected channel: the caller key is
         // only consumed by the channel that opted into BYOK.
         life.byok_active = route.byok;

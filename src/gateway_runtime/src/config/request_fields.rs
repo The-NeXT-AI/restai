@@ -1,12 +1,12 @@
 //! Opt-in extension-field forwarding and removal for converted JSON requests.
 use super::Config;
 use crate::{Error, Result, plugin::Registry};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 
 /// Match one entry route by its exact `path`. Empty lists are the strict default.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RequestFieldPolicy {
     /// Top-level keys copied unchanged to the encoded upstream JSON object.
@@ -124,13 +124,14 @@ impl RequestFieldPolicy {
     }
 }
 
+pub(crate) fn inference_protocol(protocol: &str) -> bool {
+    matches!(
+        protocol,
+        "openai" | "openai-responses" | "anthropic" | "gemini" | "gemini-interactions"
+    )
+}
+
 pub(super) fn validate(config: &Config, registry: &Registry) -> Result<()> {
-    let chat = |protocol: &str| {
-        matches!(
-            protocol,
-            "openai" | "openai-responses" | "anthropic" | "gemini" | "gemini-interactions"
-        )
-    };
     for (path, policy) in &config.request_fields {
         let route = config
             .routes
@@ -144,8 +145,8 @@ pub(super) fn validate(config: &Config, registry: &Registry) -> Result<()> {
         }
         let client = registry.adapter(&route.client_protocol)?;
         let upstream = registry.adapter(&route.upstream_protocol)?;
-        if !chat(&route.client_protocol)
-            || !chat(&route.upstream_protocol)
+        if !inference_protocol(&route.client_protocol)
+            || !inference_protocol(&route.upstream_protocol)
             || route.client_protocol == route.upstream_protocol
             || client.builtin_protocol().is_none()
             || upstream.builtin_protocol().is_none()
@@ -162,11 +163,10 @@ pub(super) fn validate(config: &Config, registry: &Registry) -> Result<()> {
                 .any(|model| model.path == *path)
             || config.access.is_some()
             || config.portal.is_some()
-            || config.federation.is_some()
             || registry.server_tools().is_some()
         {
             return Err(Error::Config(format!(
-                "request_fields requires a fixed built-in cross-protocol inference route without BYOK, access, portal, federation or server tools: {path}"
+                "request_fields requires a fixed built-in cross-protocol inference route without BYOK, access, portal or server tools: {path}"
             )));
         }
     }

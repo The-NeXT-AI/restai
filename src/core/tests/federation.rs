@@ -197,6 +197,31 @@ async fn upstream() -> Upstream {
                                 let response = if model == "b-primary" && failure.load(Ordering::Relaxed) {
                                     Response::builder().status(StatusCode::SERVICE_UNAVAILABLE)
                                         .body(Full::new(Bytes::new()).boxed_unsync()).unwrap()
+                                } else if let Some(options) = request.get("chat_template_kwargs") {
+                                    let content = json!({
+                                        "model": model,
+                                        "options": options,
+                                        "context_management": request["context_management"],
+                                    }).to_string();
+                                    if request["stream"] == true {
+                                        let chunk = json!({
+                                            "id": "chatcmpl-policy", "object": "chat.completion.chunk",
+                                            "model": model,
+                                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": content},
+                                                "finish_reason": "stop"}],
+                                        });
+                                        Response::builder().header("content-type", "text/event-stream")
+                                            .body(Full::new(Bytes::from(format!("data: {chunk}\n\ndata: [DONE]\n\n")))
+                                                .boxed_unsync()).unwrap()
+                                    } else {
+                                        let completion = json!({
+                                            "id": "chatcmpl-policy", "object": "chat.completion", "model": model,
+                                            "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                                                "finish_reason": "stop"}],
+                                        });
+                                        Response::builder().header("content-type", "application/json")
+                                            .body(Full::new(Bytes::from(completion.to_string())).boxed_unsync()).unwrap()
+                                    }
                                 } else if request["stream"] == true {
                                     let stream = async_stream::stream! {
                                         yield Ok::<_, Infallible>(Frame::data(Bytes::from(format!(
@@ -897,6 +922,194 @@ async fn wait_ok(client: &reqwest::Client, center: &Gateway) -> reqwest::Respons
     })
     .await
     .expect("reverse federation data pool did not become available")
+}
+
+#[cfg(feature = "protocol-anthropic")]
+#[tokio::test]
+async fn federation_syncs_request_fields_for_the_selected_upstream() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    let upstream = upstream().await;
+    let messages_route = |model: &str| {
+        format!(
+            r#"
+[[routes]]
+path = "/v1/messages"
+client_protocol = "anthropic"
+upstream_protocol = "openai"
+upstream_url = "http://{}/upstream"
+upstream_model = "{model}"
+api_key_env = "TEST_UPSTREAM"
+"#,
+            upstream.address,
+        )
+    };
+    let (mut center, mut edge, mut other) = (Gateway::new(), Gateway::new(), Gateway::new());
+    center.write(&format!(
+        r#"{}
+[[federation.peers]]
+id = "c"
+url = "{}"
+import = true
+import_model_alias_prefix = "c/"
+dial_token_env = "TEST_A_TO_C"
+{}
+[request_fields."/v1/messages"]
+forward = ["chat_template_kwargs"]
+drop = ["/center_only"]
+"#,
+        reverse_center(&center, 1, 4).replacen(
+            "[federation]",
+            "json_offload_threshold_bytes = 1\n[federation]",
+            1,
+        ),
+        other.url(""),
+        messages_route("center-local"),
+    ));
+    let edge_config = |messages_model: &str| {
+        format!(
+            r#"{}
+{}
+[request_fields."/v1/messages"]
+forward = ["chat_template_kwargs"]
+drop = ["/context_management"]
+"#,
+            reverse_edge(&edge, &center, &upstream, 1),
+            messages_route(messages_model),
+        )
+    };
+    let shared_config = edge_config("local");
+    let different_config = edge_config("other-upstream");
+    edge.write(&shared_config);
+    other.write(&format!(
+        r#"{}
+[[federation.peers]]
+id = "a"
+share = true
+share_models = ["local"]
+accept_token_env = "TEST_A_TO_C"
+{}
+{}
+[request_fields."/v1/messages"]
+forward = ["chat_template_kwargs"]
+drop = ["/other_only"]
+"#,
+        other.config("c"),
+        fixed(&upstream, "local"),
+        messages_route("local"),
+    ));
+    center.start(&client).await;
+    edge.start(&client).await;
+    other.start(&client).await;
+    wait_models(&client, &center, &["b/local", "c/local", "center-local"]).await;
+
+    let messages = |gateway: &Gateway, model: &str, stream: bool, extra: &str| {
+        let mut body = json!({
+            "model": model, "max_tokens": 32, "stream": stream,
+            "messages": [{"role": "user", "content": "hello"}],
+            "chat_template_kwargs": {"enable_thinking": false}
+        });
+        body[extra] = json!({"edits": []});
+        client
+            .post(gateway.url("/v1/messages"))
+            .bearer_auth("public-client-key")
+            .json(&body)
+            .send()
+    };
+    for (gateway, requested, field, target) in [
+        (&center, "b/local", "context_management", "local"),
+        (&center, "c/local", "other_only", "local"),
+        (&edge, "local", "context_management", "local"),
+        (&center, "center-local", "center_only", "center-local"),
+    ] {
+        let response: Value = messages(gateway, requested, false, field)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(response["model"], requested);
+        let content: Value =
+            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            content,
+            json!({
+                "model": target, "options": {"enable_thinking": false}, "context_management": null,
+            })
+        );
+    }
+    let stream = messages(&center, "b/local", true, "context_management")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        stream.contains("event: message_start") && stream.contains("event: message_stop"),
+        "{stream}"
+    );
+
+    let requests = upstream.requests.load(Ordering::Relaxed);
+    for (model, field) in [
+        ("c/local", "context_management"),
+        ("center-local", "context_management"),
+        ("b/local", "center_only"),
+        ("b/local", "other_only"),
+    ] {
+        let response = messages(&center, model, false, field).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(upstream.requests.load(Ordering::Relaxed), requests);
+
+    let catalog = |extended: bool| {
+        let mut request = client.get(edge.url(CATALOG)).bearer_auth("peer-a-to-b");
+        if extended {
+            request = request.header("x-restai-federation-request-fields", "1");
+        }
+        request.send()
+    };
+    let legacy = catalog(false).await.unwrap().error_for_status().unwrap();
+    let current = catalog(true).await.unwrap().error_for_status().unwrap();
+    assert_ne!(legacy.headers()["etag"], current.headers()["etag"]);
+    assert!(
+        legacy.json::<Value>().await.unwrap()["models"][0]
+            .get("request_fields")
+            .is_none()
+    );
+    assert_eq!(
+        current.json::<Value>().await.unwrap()["models"][0]["request_fields"]["/v1/messages"]["policy"]
+            ["drop"],
+        json!(["/context_management"]),
+    );
+
+    edge.write(&different_config);
+    edge.reload().await;
+    timeout(WAIT, async {
+        loop {
+            let response = messages(&center, "b/local", false, "context_management")
+                .await
+                .unwrap();
+            if response.status() == StatusCode::BAD_REQUEST {
+                break;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("federation did not withdraw the rule after the upstream changed");
+    messages(&edge, "local", false, "context_management")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
 }
 
 #[tokio::test]

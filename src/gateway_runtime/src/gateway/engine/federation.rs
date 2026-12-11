@@ -3,6 +3,7 @@
 mod tunnel;
 use super::*;
 use crate::config::federation::{self as wire, PeerConfig, ShareMode, ShareModels};
+use crate::config::request_fields::RequestFieldPolicy;
 use arc_swap::ArcSwapOption;
 use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ use std::{
 pub(super) use tunnel::CenterPeer;
 
 const OPERATION: &str = "openai-chat-completions";
+const REQUEST_FIELDS_HEADER: &str = "x-restai-federation-request-fields";
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct ImportKey {
@@ -75,9 +77,14 @@ impl Drop for Import {
 
 struct Snapshot {
     epoch: Option<u64>,
-    models: Arc<BTreeMap<String, Option<Arc<ModelAlias>>>>,
+    models: Arc<BTreeMap<String, ImportedModel>>,
     etag: Option<HeaderValue>,
     expires: Instant,
+}
+
+struct ImportedModel {
+    alias: Option<Arc<ModelAlias>>,
+    request_fields: BTreeMap<String, RouteRequestFields<Arc<request_fields::Prepared>>>,
 }
 
 pub(super) struct ModelAlias {
@@ -88,6 +95,7 @@ pub(super) struct ModelAlias {
 pub(super) struct Target {
     pub(super) route: usize,
     pub(super) alias: Option<Arc<ModelAlias>>,
+    pub(super) request_fields: Option<Arc<request_fields::Prepared>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -101,6 +109,17 @@ struct Catalog {
 struct Model {
     id: String,
     operation: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    request_fields: CatalogRequestFields,
+}
+
+type CatalogRequestFields = BTreeMap<String, RouteRequestFields<RequestFieldPolicy>>;
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RouteRequestFields<P> {
+    client_protocol: String,
+    policy: P,
 }
 
 fn digest(b: &[u8]) -> [u8; 32] {
@@ -308,7 +327,8 @@ impl Import {
         let mut request = self
             .client
             .get(self.key.url.join(wire::CATALOG).expect("static peer path"))
-            .header(header::AUTHORIZATION, self.token.clone());
+            .header(header::AUTHORIZATION, self.token.clone())
+            .header(REQUEST_FIELDS_HEADER, "1");
         if let Some(etag) = previous.as_ref().and_then(|p| p.etag.as_ref()) {
             request = request.header(header::IF_NONE_MATCH, etag.clone());
         }
@@ -372,22 +392,55 @@ impl Import {
                     {
                         continue;
                     }
-                    if let Some(prefix) = &self.key.alias_prefix {
+                    let (public, alias) = if let Some(prefix) = &self.key.alias_prefix {
                         let public = format!("{prefix}{}", model.id);
-                        if wire::valid_model(&public) {
-                            let json = serde_json::to_vec(&model.id)
-                                .map_err(|_| "invalid catalog model alias")?;
-                            models.insert(
-                                public,
-                                Some(Arc::new(ModelAlias {
-                                    remote_id: Arc::from(model.id),
-                                    json: Bytes::from(json),
-                                })),
+                        if !wire::valid_model(&public) {
+                            continue;
+                        }
+                        let json = serde_json::to_vec(&model.id)
+                            .map_err(|_| "invalid catalog model alias")?;
+                        (
+                            public,
+                            Some(Arc::new(ModelAlias {
+                                remote_id: Arc::from(model.id),
+                                json: Bytes::from(json),
+                            })),
+                        )
+                    } else {
+                        (model.id, None)
+                    };
+                    let mut request_fields = BTreeMap::new();
+                    for (path, rule) in model.request_fields {
+                        if !path.starts_with('/')
+                            || path.starts_with(wire::PREFIX)
+                            || path.contains('?')
+                            || path.parse::<http::uri::PathAndQuery>().is_err()
+                            || rule.client_protocol == "openai"
+                            || !request_fields::inference_protocol(&rule.client_protocol)
+                        {
+                            return Err("invalid catalog request field route");
+                        }
+                        if let Some(policy) = rule
+                            .policy
+                            .prepare()
+                            .map_err(|_| "invalid catalog request field policy")?
+                        {
+                            request_fields.insert(
+                                path,
+                                RouteRequestFields {
+                                    client_protocol: rule.client_protocol,
+                                    policy: Arc::new(policy),
+                                },
                             );
                         }
-                    } else {
-                        models.insert(model.id, None);
                     }
+                    models.insert(
+                        public,
+                        ImportedModel {
+                            alias,
+                            request_fields,
+                        },
+                    );
                 }
                 Snapshot {
                     epoch,
@@ -427,6 +480,57 @@ struct Export {
     models: BTreeMap<String, Vec<usize>>,
     responses_models: BTreeMap<String, Vec<usize>>,
     catalog: Option<(Bytes, HeaderValue)>,
+    catalog_with_request_fields: Option<(Bytes, HeaderValue)>,
+    request_fields: BTreeMap<String, CatalogRequestFields>,
+}
+
+// Only publish policies that describe the same concrete Chat upstream as
+// every candidate for an exported model, including its fallback deployments.
+fn exported_request_fields(
+    config: &Config,
+    routes: &[PreparedRoute],
+    models: &BTreeMap<String, Vec<usize>>,
+) -> BTreeMap<String, CatalogRequestFields> {
+    let sources = config
+        .routes
+        .iter()
+        .zip(routes)
+        .filter_map(|(r, route)| {
+            (route.request_fields.is_some() && r.upstream_protocol == "openai")
+                .then(|| (route, &config.request_fields[&r.path]))
+        })
+        .collect::<Vec<_>>();
+    if sources.is_empty() {
+        return BTreeMap::new();
+    }
+    models
+        .iter()
+        .filter_map(|(id, candidates)| {
+            let rules: CatalogRequestFields = sources
+                .iter()
+                .filter(|(source, _)| {
+                    candidates.iter().all(|&index| {
+                        let target = &routes[index];
+                        target.config.upstream_protocol == "openai"
+                            && target.urls == source.urls
+                            && target.headers == source.headers
+                            && target.effective_model.as_deref().unwrap_or(id)
+                                == source.effective_model.as_deref().unwrap_or(id)
+                    })
+                })
+                .map(|(route, policy)| {
+                    (
+                        route.config.path.clone(),
+                        RouteRequestFields {
+                            client_protocol: route.config.client_protocol.clone(),
+                            policy: (*policy).clone(),
+                        },
+                    )
+                })
+                .collect();
+            (!rules.is_empty()).then(|| (id.clone(), rules))
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -617,6 +721,7 @@ impl Prepared {
                 route.metering_model = None;
                 route.model_json = None;
                 route.portal_channel = None;
+                route.request_fields = None;
                 route.upstream = route.client.clone();
                 route.headers = route.upstream.upstream_headers(Some(&token))?;
                 route
@@ -707,11 +812,19 @@ impl Prepared {
                     "federation export exceeds catalog model limit".into(),
                 ));
             }
-            let catalog = if config.access.is_none() && config.portal.is_none() {
-                Some(encode_catalog(&federation.node_id, models.keys())?)
-            } else {
-                None
-            };
+            let request_fields = exported_request_fields(config, routes, &models);
+            let (catalog, catalog_with_request_fields) =
+                if config.access.is_none() && config.portal.is_none() {
+                    let legacy = encode_catalog(&federation.node_id, models.keys(), None)?;
+                    let extended = if request_fields.is_empty() {
+                        legacy.clone()
+                    } else {
+                        encode_catalog(&federation.node_id, models.keys(), Some(&request_fields))?
+                    };
+                    (Some(legacy), Some(extended))
+                } else {
+                    (None, None)
+                };
             let mut responses_models = BTreeMap::new();
             if !peer.share_responses_models.is_empty() {
                 let index = responses_entry.ok_or_else(|| {
@@ -752,6 +865,8 @@ impl Prepared {
                 models,
                 responses_models,
                 catalog,
+                catalog_with_request_fields,
+                request_fields,
             });
         }
         if service_keys.iter().any(|key| tokens.contains(key)) {
@@ -799,6 +914,17 @@ impl Prepared {
 
     pub(super) fn imports_at(&self, index: usize) -> bool {
         self.entry == Some(index) && !self.imports.is_empty()
+    }
+
+    pub(super) fn imports_conversion_at(&self, route: &PreparedRoute) -> bool {
+        !self.imports.is_empty()
+            && route.config.client_protocol != "openai"
+            && request_fields::inference_protocol(&route.config.client_protocol)
+            && route.client.builtin_protocol().is_some()
+            && !route.client.asynchronous()
+            && route.client.operation().is_none()
+            && !route.byok
+            && !route.config.portal_models
     }
 
     fn authenticate(&self, headers: &HeaderMap) -> Result<Caller> {
@@ -882,10 +1008,17 @@ impl Prepared {
                     "federation_catalog_unavailable",
                 )
             })?;
-            if let Some(alias) = snapshot.models.get(model) {
+            if let Some(imported) = snapshot.models.get(model) {
+                let entry = &gateway.routes[index].config;
+                let request_fields = imported
+                    .request_fields
+                    .get(&entry.path)
+                    .filter(|rule| rule.client_protocol == entry.client_protocol)
+                    .map(|rule| rule.policy.clone());
                 return Ok(Some(Target {
                     route: *route,
-                    alias: alias.clone(),
+                    alias: imported.alias.clone(),
+                    request_fields,
                 }));
             }
             return Err(policy(StatusCode::NOT_FOUND, "unknown_federation_model"));
@@ -929,8 +1062,15 @@ impl PreparedGateway {
         let federation = self.federation.as_ref().ok_or_else(unauthorized)?;
         let caller = federation.authenticate(&request.headers)?;
         let export = &federation.exports[caller.0];
+        let with_request_fields =
+            request.headers.get(REQUEST_FIELDS_HEADER) == Some(&HeaderValue::from_static("1"));
         let computed;
-        let (bytes, etag) = if let Some(cached) = &export.catalog {
+        let cached = if with_request_fields {
+            &export.catalog_with_request_fields
+        } else {
+            &export.catalog
+        };
+        let (bytes, etag) = if let Some(cached) = cached {
             cached
         } else {
             request.headers = federation.owner_headers(&request.headers, caller);
@@ -950,12 +1090,17 @@ impl PreparedGateway {
                     })
                 })
                 .map(|(model, _)| model);
-            computed = encode_catalog(&federation.node_id, visible)?;
+            computed = encode_catalog(
+                &federation.node_id,
+                visible,
+                with_request_fields.then_some(&export.request_fields),
+            )?;
             &computed
         };
         let response = Response::builder()
             .header(header::ETAG, etag)
             .header(header::VARY, "Authorization")
+            .header(header::VARY, REQUEST_FIELDS_HEADER)
             .header(header::CACHE_CONTROL, "private, no-cache");
         if request_if_none_match(&request, etag) {
             return Ok(response
@@ -995,6 +1140,7 @@ impl PreparedGateway {
 fn encode_catalog<'a>(
     node_id: &str,
     ids: impl Iterator<Item = &'a String>,
+    request_fields: Option<&BTreeMap<String, CatalogRequestFields>>,
 ) -> Result<(Bytes, HeaderValue)> {
     let catalog = Catalog {
         node_id: node_id.into(),
@@ -1002,6 +1148,10 @@ fn encode_catalog<'a>(
             .map(|id| Model {
                 id: id.clone(),
                 operation: OPERATION.into(),
+                request_fields: request_fields
+                    .and_then(|rules| rules.get(id))
+                    .cloned()
+                    .unwrap_or_default(),
             })
             .collect(),
     };
