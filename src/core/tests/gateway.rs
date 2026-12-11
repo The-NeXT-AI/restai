@@ -172,6 +172,39 @@ async fn chat_model_retirement_and_tool_compatibility_are_scoped() {
     }
 }
 #[tokio::test]
+async fn chat_with_legacy_thinking_off_reaches_a_responses_upstream() {
+    let upstream = mock(|request| async move {
+        let bytes = request.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["max_output_tokens"], 280);
+        Response::new(full(json!({
+            "id":"resp_compat","model":"provider-model","status":"completed",
+            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],
+            "usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}
+        })))
+    })
+    .await;
+    let proxy = gateway(config(&upstream.url, "openai", "openai-responses"), Registry::builtins()).await;
+    let response: Value = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.url))
+        .json(&json!({
+            "model":"client-model","messages":[{"role":"user","content":"hello"}],
+            "max_tokens":280,"temperature":0.4,"thinking":{"type":"disabled"}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(response["choices"][0]["message"]["content"], "OK");
+}
+
+#[tokio::test]
 async fn anthropic_conversion_accepts_empty_openai_annotations() {
     let upstream = mock(|request| async move {
         let raw = request.into_body().collect().await.unwrap().to_bytes();
