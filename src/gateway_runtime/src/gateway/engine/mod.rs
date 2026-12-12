@@ -2801,7 +2801,7 @@ impl PreparedGateway {
             }
             let mut upstream = response.bytes_stream();
             let mut lease = self.pool.checkout();
-            timeout(Duration::from_secs(c.body_timeout_secs), async {
+            async {
                 while let Some(chunk) = upstream.next().await {
                     let chunk = chunk.map_err(Error::http)?;
                     if lease.data_mut().len().saturating_add(chunk.len()) > c.max_response_bytes {
@@ -2815,9 +2815,7 @@ impl PreparedGateway {
                     lease.data_mut().extend_from_slice(&chunk);
                 }
                 Ok(())
-            })
-            .await
-            .map_err(|_| Error::Timeout("upstream response body"))??;
+            }.await?;
             // When converting, reuse one parsed provider object for canonical decode + trusted usage.
             let mut metered_completion = None;
             let strict_metering = life.strict_metering();
@@ -3119,9 +3117,10 @@ impl PreparedGateway {
             headers.append(http::header::HeaderName::from_static("traceparent"), parent);
         }
         let request = append_correlation(client, request, correlation)?;
-        let response = timeout(header_timeout, client.execute(request))
+        // Inference waits for provider completion or transport/client cancellation.
+        let _ = header_timeout;
+        let response = client.execute(request)
             .await
-            .map_err(|_| Error::Timeout("upstream headers"))?
             .map_err(|error| {
                 let error = error.without_url();
                 tracing::debug!(error=?error, "upstream request transport failed");
@@ -3147,30 +3146,13 @@ impl PreparedGateway {
         adapter: Arc<dyn ProtocolAdapter>,
         len: usize,
     ) -> WireBody {
-        let idle = Duration::from_secs(self.config.stream_idle_timeout_secs);
-        let lifetime = Duration::from_secs(self.config.max_stream_secs);
         let max_event = self.config.max_event_bytes;
         let wait_ms = self.config.observability.otel.performance.stream_credit_wait_ms;
         frames(async_stream::try_stream! {
             let mut upstream = response.bytes_stream();
-            let total = Instant::now() + lifetime;
             let mut shared: Option<(crate::telemetry::otel::RequestObservation, crate::telemetry::otel::Attempt, bool)> = None;
             loop {
-                // Idle is charged only while polling; time in `yield` is
-                // downstream backpressure. Even a full frame must reach EOF.
-                let deadline = (Instant::now() + idle).min(total);
-                let next = tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout("upstream SSE idle or stream lifetime")),
-                    next = upstream.next() => Ok(next),
-                };
-                let next = match next {
-                    Ok(next) => next,
-                    Err(error) => {
-                        life.ctx.state.advance(Phase::Failed)?;
-                        Err::<_, Error>(error)?
-                    }
-                };
+                let next = upstream.next().await;
                 let o = life.observation.as_mut().expect("owned stream observation");
                 let chunk = match next {
                     Some(Ok(chunk)) => chunk,
@@ -3271,20 +3253,15 @@ impl PreparedGateway {
                 otel_call.is_some() && o.delegate_transparent_delivery(&upstream_protocol, c.max_event_bytes));
             let mut input_events=Vec::new();let mut pending=Vec::new();
             let mut sse=sse::Decoder::new(c.max_event_bytes);
-            let mut idle_remaining=Duration::from_secs(c.stream_idle_timeout_secs);
-            let total=Instant::now()+Duration::from_secs(c.max_stream_secs);
             let mut heartbeat=Instant::now()+Duration::from_secs(c.heartbeat_secs);
             loop {
                 // Charge idle time only while polling the upstream. Time spent
                 // suspended on a slow downstream is backpressure, not upstream idle.
-                let waiting=Instant::now();let deadline=(waiting+idle_remaining).min(total);
-                let next=tokio::select!{
+                let next: Result<_>=tokio::select!{
                     biased;
-                    _=tokio::time::sleep_until(deadline)=>{Err(Error::Timeout("upstream SSE idle or stream lifetime"))},
                     item=upstream.next()=>Ok(Some(item)),
                     _=tokio::time::sleep_until(heartbeat)=>Ok(None),
                 };
-                idle_remaining=idle_remaining.saturating_sub(waiting.elapsed());
                 let next=match next{Ok(v)=>v,Err(error)=>{life.ctx.state.advance(Phase::Failed)?;let packet=stream_error_for(&error,Some(client.as_ref()));if !transform{Err::<(),Error>(error)?;}yield Frame::data(packet.into());break;}};
                 if next.is_none(){if transform{yield Frame::data(Bytes::from_static(b": restai heartbeat\n\n").into());}heartbeat=Instant::now()+Duration::from_secs(c.heartbeat_secs);continue;}
                 let item=next.expect("checked");
@@ -3326,7 +3303,6 @@ impl PreparedGateway {
                 #[cfg(feature="otel")]
                 let terminal_arrival=(terminal_len.is_some() && !chunk.is_empty()).then(std::time::Instant::now);
                 if let Some(o)=&mut life.observation {o.chunk(chunk.len(),false);}
-                idle_remaining=Duration::from_secs(c.stream_idle_timeout_secs);
                 heartbeat=Instant::now()+Duration::from_secs(c.heartbeat_secs);
                 if !parse {
                     #[cfg(feature="otel")]

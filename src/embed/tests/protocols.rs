@@ -38,6 +38,43 @@ mod openai_tests {
             .unwrap()
     }
     #[tokio::test]
+    async fn inference_stream_waits_beyond_configured_idle_and_lifetime() {
+        let server = mock(move |_| async move {
+            Response::builder().header("content-type", "text/event-stream")
+                .body(stream(async_stream::try_stream! {
+                    tokio::time::sleep(Duration::from_millis(2200)).await;
+                    yield Frame::data(Bytes::from_static(b"data: [DONE]\n\n"));
+                })).unwrap()
+        }).await;
+        let mut c = native(&server.url);
+        c.stream_idle_timeout_secs = 2;
+        c.heartbeat_secs = 1;
+        c.max_stream_secs = 1;
+        let gateway = g(c).await;
+        let response = gateway.handle(req(true)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), b"data: [DONE]\n\n"[..]);
+    }
+    #[tokio::test]
+    async fn inference_waits_beyond_configured_header_and_body_timeouts() {
+        let server = mock(move |_| async move {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            Response::builder().header("content-type", "application/json").header("content-length", "11")
+                .body(stream(async_stream::try_stream! {
+                    yield Frame::data(Bytes::from_static(b"{\"ok\":"));
+                    tokio::time::sleep(Duration::from_millis(1100)).await;
+                    yield Frame::data(Bytes::from_static(b"true}"));
+                })).unwrap()
+        }).await;
+        let mut c = native(&server.url);
+        c.upstream_header_timeout_secs = 1;
+        c.body_timeout_secs = 1;
+        let gateway = g(c).await;
+        let response = gateway.handle(req(false)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), b"{\"ok\":true}"[..]);
+    }
+    #[tokio::test]
     async fn opaque_known_length_json_streams_first_chunk_without_waiting_for_tail() {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let wait = gate.clone();

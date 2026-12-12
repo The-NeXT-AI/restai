@@ -301,7 +301,7 @@ pub(super) fn raw_json(
     response: super::transport::UpstreamResponse,
     mut life: Lifecycle,
     length: u64,
-    read_timeout: std::time::Duration,
+    _read_timeout: std::time::Duration,
 ) -> WireBody {
     use futures_util::StreamExt;
     if length == 0 {
@@ -312,18 +312,12 @@ pub(super) fn raw_json(
         let mut upstream = response.bytes_stream();
         let mut life = Some(life);
         let mut remaining = length;
-        let mut read_remaining = read_timeout;
         loop {
-            let waiting = tokio::time::Instant::now();
-            let next = tokio::time::timeout(read_remaining, upstream.next()).await;
-            read_remaining = read_remaining.saturating_sub(waiting.elapsed());
-            let chunk = match next {
-                Ok(Some(Ok(bytes))) => bytes,
-                error => {
+            let chunk = match upstream.next().await {
+                Some(Ok(bytes)) => bytes,
+                _ => {
                     life.as_mut().unwrap().ctx.state.advance(Phase::Failed)?;
-                    let error = if error.is_err() { crate::Error::Timeout("upstream response body") }
-                        else { crate::Error::Protocol("incomplete upstream response body".into()) };
-                    Err::<(), _>(error)?;
+                    Err::<(), _>(crate::Error::Protocol("incomplete upstream response body".into()))?;
                     unreachable!();
                 }
             };
