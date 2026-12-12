@@ -534,3 +534,8 @@ microbenchmark 仅测 SSE codec，不代表代理并发吞吐、尾延迟、TLS 
 cargo run --locked --release --example json_bench -- 300000
 cargo run --locked --release --example json_allocations
 ```
+
+### 推理执行时间
+
+普通模型推理的上游响应头、JSON 响应体与 SSE 流等待不再使用固定执行截止时间。
+流式空闲和累计时长不会中断正在处理的推理。断开连接、显式取消与真实上游错误仍然结束请求；并发、内存、认证与计费约束继续生效。

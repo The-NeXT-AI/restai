@@ -131,7 +131,6 @@ impl ClientPool {
         let clients = (0..key.adaptive_max.unwrap_or(key.shards))
             .map(|_| {
                 let mut builder = reqwest::Client::builder()
-                    .connect_timeout(Duration::from_secs(key.connect_timeout_secs))
                     .redirect(reqwest::redirect::Policy::none())
                     .no_proxy()
                     .pool_idle_timeout(Duration::from_secs(90))

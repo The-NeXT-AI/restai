@@ -657,18 +657,18 @@ impl PreparedGateway {
                     response,
                     life,
                     length,
-                    Duration::from_secs(if is_sse {
+                    Some(Duration::from_secs(if is_sse {
                         c.max_stream_secs
                     } else {
                         c.body_timeout_secs
-                    }),
+                    })),
                 )
             } else {
                 body::raw_unknown_length(
                     response,
                     life,
                     c.max_response_bytes,
-                    Duration::from_secs(c.body_timeout_secs),
+                    Some(Duration::from_secs(c.body_timeout_secs)),
                     is_sse.then_some((
                         Duration::from_secs(c.stream_idle_timeout_secs),
                         Duration::from_secs(c.max_stream_secs),
