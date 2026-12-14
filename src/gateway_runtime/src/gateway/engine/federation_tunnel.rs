@@ -1,5 +1,5 @@
 //! The edge initiates WSS but serves HTTP/2; only the center can open streams.
-use super::{PreparedGateway, WireBody, bearer, full, wire};
+use super::{PreparedGateway, WireBody, bearer, full, proxy::Proxy, wire};
 use crate::{Error, Result};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -23,7 +23,8 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
+    connect_async_tls_with_config,
     tungstenite::{
         Message,
         client::IntoClientRequest,
@@ -439,6 +440,7 @@ fn occupied() -> Error {
 #[derive(Clone)]
 struct EdgeRun {
     url: reqwest::Url,
+    proxy: Option<Arc<Proxy>>,
     node: HeaderValue,
     token: HeaderValue,
     tls: Connector,
@@ -457,6 +459,7 @@ impl Edge {
         token: &str,
         ca: &[u8],
         data: usize,
+        proxy: Option<Arc<Proxy>>,
     ) -> Result<Self> {
         let mut roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -476,6 +479,7 @@ impl Edge {
         Ok(Self {
             run: EdgeRun {
                 url,
+                proxy,
                 node: HeaderValue::from_str(node).expect("validated node id"),
                 token: bearer(token)?,
                 tls: Connector::Rustls(Arc::new(tls)),
@@ -570,8 +574,30 @@ impl EdgeRun {
                 Slot::Data(i) => HeaderValue::from(i),
             },
         );
-        let attempt =
-            connect_async_tls_with_config(request, Some(ws_config()), true, Some(self.tls.clone()));
+        let attempt = async {
+            if let Some(proxy) = &self.proxy {
+                let socket = proxy.connect(&self.url).await.inspect_err(|error| {
+                    tracing::debug!(%error, "reverse federation proxy connection failed");
+                })?;
+                client_async_tls_with_config(
+                    request,
+                    socket,
+                    Some(ws_config()),
+                    Some(self.tls.clone()),
+                )
+                .await
+                .map_err(Error::http)
+            } else {
+                connect_async_tls_with_config(
+                    request,
+                    Some(ws_config()),
+                    true,
+                    Some(self.tls.clone()),
+                )
+                .await
+                .map_err(Error::http)
+            }
+        };
         let (ws, response) = match timeout(HANDSHAKE, attempt).await {
             Ok(Ok(result)) => result,
             _ => {

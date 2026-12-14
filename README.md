@@ -313,6 +313,24 @@ accept_token_env = "EDGE_B_FEDERATION_TOKEN"
 - 每个边缘一条控制连接、若干条数据连接；每条连接承载有界的 HTTP/2 流。控制断开时目录立即失效，同一会话的数据连接关闭；单条数据连接断开不影响其他数据连接。边缘退避重连，中心重新拉取目录，不重放已发出的请求。连接离线或池满时，新调用返回 `503`；已开始的 SSE 在连接中断时终止。
 - 隧道池由中心**进程内**的 workers 共享。首版不跨中心进程共享会话：一个边缘的控制连接、数据连接及对它的推理请求需落到同一中心进程。常驻隧道连接也占用中心 `max_connections`，部署时与业务连接一起预留容量。
 
+### 边缘通过 HTTP 或 SOCKS5 代理连接中心
+
+Windows 上启动本地代理后，在边缘现有的 `[federation.reverse]` 中加一行 `proxy_url`，填代理客户端实际监听的地址和端口。这个配置无需开启 TUN 或 Windows 系统代理。
+
+```toml
+proxy_url = "http://127.0.0.1:7890"  # HTTP CONNECT
+# proxy_url = "socks5://127.0.0.1:1080"  # SOCKS5，中心域名由代理解析
+```
+
+代理要求认证时，在同一节填写 `proxy_username` 和 `proxy_password_env`，并在启动 `restai.exe` 前设置密码环境变量。HTTP CONNECT 使用 Basic 认证，SOCKS5 使用用户名和密码认证。
+
+```toml
+proxy_username = "edge-user"
+proxy_password_env = "RESTAI_EDGE_PROXY_PASSWORD"
+```
+
+`proxy_url` 作用于边缘发起的全部隧道连接，包括控制连接和数据连接。中心的 WSS 地址和证书校验仍以 `center_url` 为准。代理不可用时，隧道继续通过已配置的代理重试。省略 `proxy_url` 时直连中心。
+
 ## 简化配置：多 Provider、多模型与模型列表
 
 Provider 只定义一次上游地址、协议和 Key，入口通过 `models` 引用：

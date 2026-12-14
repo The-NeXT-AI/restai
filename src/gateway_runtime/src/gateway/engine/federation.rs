@@ -1,4 +1,6 @@
 //! Private peer ingress and shared, bounded catalog polling.
+#[path = "federation_proxy.rs"]
+mod proxy;
 #[path = "federation_tunnel.rs"]
 mod tunnel;
 use super::*;
@@ -41,10 +43,17 @@ impl ImportKey {
 #[derive(Hash, PartialEq, Eq)]
 struct EdgeKey {
     url: reqwest::Url,
+    proxy: Option<ProxyKey>,
     node: String,
     token: [u8; 32],
     ca: [u8; 32],
     data: usize,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct ProxyKey {
+    url: reqwest::Url,
+    credentials: Option<([u8; 32], [u8; 32])>,
 }
 
 #[derive(Default)]
@@ -225,9 +234,33 @@ impl Bank {
         cfg: &wire::ReverseEdgeConfig,
         token: &str,
         ca: &[u8],
+        secrets: &crate::config::secrets::ResolvedSecrets,
     ) -> Result<Arc<tunnel::Edge>> {
+        let proxy_url = cfg.proxy()?;
+        let credentials = cfg
+            .proxy_username
+            .as_ref()
+            .zip(cfg.proxy_password_env.as_ref())
+            .map(|(user, reference)| -> Result<_> {
+                let password = secrets.get(reference)?;
+                if proxy_url.as_ref().is_some_and(|url| url.scheme() != "http")
+                    && password.len() > 255
+                {
+                    return Err(Error::Config(
+                        "reverse federation SOCKS5 proxy password exceeds 255 bytes".into(),
+                    ));
+                }
+                Ok((user.clone(), password))
+            })
+            .transpose()?;
         let key = EdgeKey {
             url: cfg.url()?,
+            proxy: proxy_url.as_ref().map(|url| ProxyKey {
+                url: url.clone(),
+                credentials: credentials
+                    .as_ref()
+                    .map(|(user, password)| (digest(user.as_bytes()), digest(password.as_bytes()))),
+            }),
             node: node.into(),
             token: digest(token.as_bytes()),
             ca: digest(ca),
@@ -245,6 +278,7 @@ impl Bank {
             token,
             ca,
             key.data,
+            proxy_url.map(|url| Arc::new(proxy::Proxy::new(url, credentials))),
         )?);
         slots.retain(|_, edge| edge.strong_count() != 0);
         slots.insert(key, Arc::downgrade(&edge));
@@ -681,9 +715,13 @@ impl Prepared {
             .map(|config| {
                 let token = peer_token(secrets, &config.token_env)?;
                 register(&token)?;
-                resources
-                    .federation
-                    .edge(&federation.node_id, config, &token, http.ca_pem())
+                resources.federation.edge(
+                    &federation.node_id,
+                    config,
+                    &token,
+                    http.ca_pem(),
+                    secrets,
+                )
             })
             .transpose()?;
         for peer in &federation.peers {

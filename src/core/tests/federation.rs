@@ -88,6 +88,7 @@ catalog_max_stale_secs = 3
             .env("TEST_UPSTREAM", "upstream-key")
             .env("TEST_A_TO_B", "peer-a-to-b")
             .env("TEST_TUNNEL", "test-only-tunnel-token")
+            .env("TEST_PROXY_PASSWORD", "proxy-test-password")
             .env("TEST_B_TO_A", "peer-b-to-a")
             .env("TEST_A_TO_C", "peer-a-to-c")
             .env("TEST_PEPPER", "federation-test-only-pepper-32-bytes")
@@ -830,13 +831,14 @@ api_key_env = "TEST_A_TO_B"
 }
 
 const TUNNEL: &str = "/_restai/federation/v1/tunnel";
+const PROXIED_CENTER: &str = "center.restai-test.invalid";
 
 // Model the deployment HTTPS ingress. TLS ends here; no WSS framing is
 // interpreted by this proxy, which forwards to the center's HTTP listener.
-async fn tls_ingress(center: SocketAddr) -> (SocketAddr, String, JoinHandle<()>) {
+async fn tls_ingress(center: SocketAddr, host: &str) -> (SocketAddr, String, JoinHandle<()>) {
     use tokio::net::TcpStream;
     use tokio_rustls::rustls::{self, pki_types::PrivatePkcs8KeyDer};
-    let keys = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let keys = rcgen::generate_simple_self_signed(vec![host.into()]).unwrap();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -871,6 +873,84 @@ async fn tls_ingress(center: SocketAddr) -> (SocketAddr, String, JoinHandle<()>)
         }
     });
     (address, keys.cert.pem(), proxy)
+}
+
+async fn forward_proxy(
+    ingress: SocketAddr,
+    scheme: &str,
+    auth: bool,
+) -> (SocketAddr, Arc<AtomicU64>, JoinHandle<()>) {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpStream,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicU64::new(0));
+    let accepted = connections.clone();
+    let http = scheme == "http";
+    let task = tokio::spawn(async move {
+        let mut sockets = JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(result) = sockets.join_next(), if !sockets.is_empty() => { result.unwrap(); }
+                incoming = listener.accept() => {
+                    let (mut socket, _) = incoming.unwrap();
+                    let accepted = accepted.clone();
+                    sockets.spawn(async move {
+                        if http {
+                            let target = format!("{PROXIED_CENTER}:{}", ingress.port());
+                            let mut reader = BufReader::new(&mut socket);
+                            let mut line = String::new();
+                            reader.read_line(&mut line).await.unwrap();
+                            assert_eq!(line, format!("CONNECT {target} HTTP/1.1\r\n"));
+                            let mut headers = Vec::new();
+                            loop {
+                                line.clear();
+                                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                                if line == "\r\n" {
+                                    break;
+                                }
+                                headers.push(line.trim_end().to_owned());
+                            }
+                            let mut expected = vec![format!("host: {target}")];
+                            if auth {
+                                expected.push("proxy-authorization: Basic ZWRnZTpwcm94eS10ZXN0LXBhc3N3b3Jk".into());
+                            }
+                            assert_eq!(headers, expected);
+                            socket.write_all(b"HTTP/1.").await.unwrap();
+                            tokio::task::yield_now().await;
+                            socket.write_all(b"1 200 Connection Established\r\n\r\n").await.unwrap();
+                        } else {
+                            let method = if auth { 2 } else { 0 };
+                            let mut greeting = [0; 3];
+                            socket.read_exact(&mut greeting).await.unwrap();
+                            assert_eq!(greeting, [5, 1, method]);
+                            socket.write_all(&[5, method]).await.unwrap();
+                            if auth {
+                                let expected = b"\x01\x04edge\x13proxy-test-password";
+                                let mut credentials = [0; 26];
+                                socket.read_exact(&mut credentials).await.unwrap();
+                                assert_eq!(&credentials, expected);
+                                socket.write_all(&[1, 0]).await.unwrap();
+                            }
+                            let mut expected = vec![5, 1, 0, 3, PROXIED_CENTER.len() as u8];
+                            expected.extend(PROXIED_CENTER.bytes());
+                            expected.extend(ingress.port().to_be_bytes());
+                            let mut connect = vec![0; expected.len()];
+                            socket.read_exact(&mut connect).await.unwrap();
+                            assert_eq!(connect, expected);
+                            socket.write_all(b"\x05\x00\x00\x03\x01p\x00\x00").await.unwrap();
+                        }
+                        let mut upstream = TcpStream::connect(ingress).await.unwrap();
+                        accepted.fetch_add(1, Ordering::Relaxed);
+                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut upstream).await;
+                    });
+                }
+            }
+        }
+    });
+    (address, connections, task)
 }
 
 fn reverse_center(center: &Gateway, data: usize, streams: usize) -> String {
@@ -1204,7 +1284,7 @@ async fn reverse_ws_authenticates_node_and_uses_distinct_slots() {
     let upstream = upstream().await;
     let (mut center, mut edge) = (Gateway::new(), Gateway::new());
     center.write(&reverse_center(&center, 2, 1));
-    let (ingress, ca, proxy) = tls_ingress(center.address).await;
+    let (ingress, ca, proxy) = tls_ingress(center.address, "127.0.0.1").await;
     fs::write(edge.directory.join("center-ca.pem"), ca).unwrap();
     let edge_config = reverse_edge(&edge, &center, &upstream, 2).replace(
         &format!("ws://{}", center.address),
@@ -1293,4 +1373,68 @@ async fn reverse_ws_authenticates_node_and_uses_distinct_slots() {
     assert!(second.chunk().await.is_err());
     wait_models(&client, &center, &[]).await;
     proxy.abort();
+}
+
+#[tokio::test]
+async fn reverse_wss_uses_explicit_http_and_socks5_proxies_after_reload() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    let upstream = upstream().await;
+    let (mut center, mut edge) = (Gateway::new(), Gateway::new());
+    center.write(&reverse_center(&center, 1, 2));
+    let (ingress, ca, tls_task) = tls_ingress(center.address, PROXIED_CENTER).await;
+    fs::write(edge.directory.join("center-ca.pem"), ca).unwrap();
+    let config = reverse_edge(&edge, &center, &upstream, 1).replace(
+        &format!("ws://{}", center.address),
+        &format!("wss://{PROXIED_CENTER}:{}", ingress.port()),
+    );
+    center.start(&client).await;
+    // Leave the previous proxy up during each reload. The new connection must
+    // use the new endpoint and still authenticate the original center hostname.
+    let mut proxies = Vec::new();
+    for (scheme, auth) in [
+        ("http", false),
+        ("http", true),
+        ("socks5", true),
+        ("socks5", false),
+    ] {
+        let (proxy, connections, task) = forward_proxy(ingress, scheme, auth).await;
+        let credentials = if auth {
+            "proxy_username = 'edge'\nproxy_password_env = 'TEST_PROXY_PASSWORD'\n"
+        } else {
+            ""
+        };
+        let config = config.replace(
+            "[federation.reverse]\n",
+            &format!("[federation.reverse]\nproxy_url = '{scheme}://{proxy}'\n{credentials}"),
+        );
+        edge.write(&format!("upstream_ca_file = 'center-ca.pem'\n{config}"));
+        if proxies.is_empty() {
+            edge.start(&client).await;
+        } else {
+            edge.reload().await;
+        }
+        timeout(WAIT, async {
+            while connections.load(Ordering::Relaxed) < 2 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{scheme} proxy did not receive control and data connections"));
+        wait_models(&client, &center, &["b/local"]).await;
+        let json = wait_ok(&client, &center)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(json["model"], "local");
+        proxies.push(task);
+    }
+    for proxy in proxies {
+        proxy.abort();
+    }
+    tls_task.abort();
 }

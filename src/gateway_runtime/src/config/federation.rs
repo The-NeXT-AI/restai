@@ -84,6 +84,10 @@ pub struct ReversePeerConfig {
 pub struct ReverseEdgeConfig {
     pub center_url: String,
     pub token_env: String,
+    /// Explicit outbound proxy for all reverse federation connections.
+    pub proxy_url: Option<String>,
+    pub proxy_username: Option<String>,
+    pub proxy_password_env: Option<String>,
     #[serde(default = "data_connections")]
     pub data_connections: usize,
 }
@@ -117,6 +121,56 @@ impl ReverseEdgeConfig {
             ));
         }
         Ok(url)
+    }
+
+    pub(crate) fn proxy(&self) -> Result<Option<reqwest::Url>> {
+        let credentials_valid = match (&self.proxy_username, &self.proxy_password_env) {
+            (None, None) => true,
+            (Some(username), Some(reference)) => {
+                self.proxy_url.is_some()
+                    && !username.is_empty()
+                    && username.len() <= 255
+                    && !username.chars().any(char::is_control)
+                    && !reference.is_empty()
+            }
+            _ => false,
+        };
+        if !credentials_valid {
+            return Err(invalid(
+                "reverse federation proxy_username and proxy_password_env must be set together with proxy_url",
+            ));
+        }
+        let Some(raw) = self.proxy_url.as_deref() else {
+            return Ok(None);
+        };
+        let bad_url = || {
+            invalid(
+                "reverse federation proxy_url must be an HTTP or SOCKS5 proxy address without credentials, path, query or fragment",
+            )
+        };
+        let url = reqwest::Url::parse(raw).map_err(|_| bad_url())?;
+        if !matches!(url.scheme(), "http" | "socks5" | "socks5h")
+            || url.host_str().is_none()
+            || url.port() == Some(0)
+            || !matches!(url.path(), "" | "/")
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(bad_url());
+        }
+        if url.scheme() == "http"
+            && self
+                .proxy_username
+                .as_ref()
+                .is_some_and(|u| u.contains(':'))
+        {
+            return Err(invalid(
+                "reverse federation HTTP proxy username cannot contain ':'",
+            ));
+        }
+        Ok(Some(url))
     }
 }
 
@@ -184,7 +238,11 @@ impl FederationConfig {
                 .flatten()
                 .chain(p.reverse.iter().map(|r| &r.token_env))
             })
-            .chain(self.reverse.iter().map(|r| &r.token_env))
+            .chain(
+                self.reverse
+                    .iter()
+                    .flat_map(|r| std::iter::once(&r.token_env).chain(r.proxy_password_env.iter())),
+            )
     }
 
     pub(crate) fn validate(&self, config: &super::Config) -> Result<()> {
@@ -217,6 +275,7 @@ impl FederationConfig {
         }
         if let Some(reverse) = &self.reverse {
             reverse.url()?;
+            reverse.proxy()?;
             if !(1..=8).contains(&reverse.data_connections) || !self.peers.iter().any(|p| p.share) {
                 return Err(invalid(
                     "reverse federation edge requires 1–8 data connections and a sharing peer",
