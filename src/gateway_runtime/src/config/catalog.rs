@@ -74,6 +74,15 @@ pub struct CatalogRouting {
     #[serde(default)]
     pub migrate_on: Vec<String>,
     pub upstreams: Vec<CatalogUpstream>,
+    /// Explicit model IDs, ordered from primary to last resort.
+    #[serde(default)]
+    pub tiers: Vec<CatalogTier>,
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogTier {
+    pub members: Vec<String>,
+    pub balance: String,
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,7 +196,7 @@ impl Catalog {
             };
             if !matches!(
                 route.strategy.as_str(),
-                "weighted" | "least_inflight" | "priority"
+                "weighted" | "least_inflight" | "priority" | "restai.tiered_v1"
             ) || route.upstreams.is_empty()
                 || route.upstreams.len() > 16
                 || route.migrate_on.len() > 2
@@ -200,6 +209,25 @@ impl Catalog {
                 return Err(invalid("invalid/duplicate catalog route"));
             }
             let anchor_provider = providers[anchor.provider.as_str()];
+            if route.strategy == "restai.tiered_v1" {
+                let mut members = HashSet::new();
+                if anchor_provider.byok
+                    || route.sticky
+                    || !route.migrate_on.is_empty()
+                    || !(1..=8).contains(&route.tiers.len())
+                    || route.tiers.iter().any(|tier| {
+                        tier.members.is_empty()
+                            || !matches!(tier.balance.as_str(), "weighted" | "least_inflight")
+                            || tier.members.iter().any(|id| !members.insert(id))
+                    })
+                    || members.len() != route.upstreams.len()
+                    || route.upstreams.iter().any(|u| !members.contains(&u.model))
+                {
+                    return Err(invalid("invalid tiered catalog routing"));
+                }
+            } else if !route.tiers.is_empty() {
+                return Err(invalid("catalog tiers require restai.tiered_v1"));
+            }
             let mut upstreams = HashSet::new();
             let mut byok_origin = None;
             for upstream in &route.upstreams {
@@ -488,7 +516,7 @@ impl Config {
                 }
             }
         }
-        let policies = self.apply_catalog_routes(catalog, &mut deployments, &mut rules)?;
+        let mut policies = self.apply_catalog_routes(catalog, &mut deployments, &mut rules)?;
         if let Some(control) = &catalog.control {
             rules.retain(|rule| {
                 self.routes
@@ -510,6 +538,51 @@ impl Config {
                 });
             }
             rules.retain(|r| !r.deployments.is_empty());
+        }
+        // Expand only after control filtering. Per-entry policies keep their
+        // exact partition even when two endpoints expose different channels.
+        let tiered: HashMap<_, _> = catalog
+            .models
+            .iter()
+            .filter_map(|m| {
+                m.routing
+                    .as_ref()
+                    .filter(|r| !r.tiers.is_empty())
+                    .map(|r| (m.id.as_str(), r))
+            })
+            .collect();
+        for rule in &mut rules {
+            let Some(strategy) = tiered.get(rule.model.as_str()) else {
+                continue;
+            };
+            let name = catalog_id("portal.tier.", &format!("{}\0{}", rule.path, rule.model));
+            if self.routing.policies.iter().any(|p| p.name == name) {
+                return Err(invalid(
+                    "catalog tier policy name conflicts with explicit policy",
+                ));
+            }
+            let tiers: Vec<_> = strategy
+                .tiers
+                .iter()
+                .filter_map(|tier| {
+                    let members: Vec<_> = tier
+                        .members
+                        .iter()
+                        .map(|id| catalog_id("portal.route.", &format!("{}\0{}", rule.model, id)))
+                        .filter(|id| rule.deployments.contains(id))
+                        .collect();
+                    (!members.is_empty())
+                        .then(|| serde_json::json!({"members":members,"balance":tier.balance}))
+                })
+                .collect();
+            policies.push(crate::routing::RoutingPolicyConfig {
+                name: name.clone(),
+                selector: strategy.strategy.clone(),
+                options: serde_json::json!({"tiers":tiers}),
+                binding: None,
+                migrate_on: Vec::new(),
+            });
+            rule.strategy = name;
         }
         let used: HashSet<_> = rules.iter().flat_map(|r| r.deployments.iter()).collect();
         deployments.retain(|d| used.contains(&d.id));

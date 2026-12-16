@@ -4,6 +4,7 @@
 mod admission;
 mod catalog;
 mod channel;
+mod chat_integrity;
 mod counting;
 mod federation;
 mod gemini_history;
@@ -257,6 +258,7 @@ struct Lifecycle {
     server_tool_resources: Option<Box<server_tools::RunResources>>,
     access: Option<RequestTicket>,
     observation: Option<crate::telemetry::Observation>,
+    schedule: Option<crate::routing::Schedule>,
     deployment: Option<crate::routing::Lease>,
     ctx: RequestContext,
     filters: Vec<Box<dyn Filter>>,
@@ -267,6 +269,9 @@ struct Lifecycle {
 }
 impl Drop for Lifecycle {
     fn drop(&mut self) {
+        if let Some(run) = &mut self.schedule {
+            run.finish(self.ctx.state.phase(), self.upstream_complete);
+        }
         plugin::finalize(&mut self.ctx);
         if self.ctx.state.phase() == Phase::Failed
             && let Some(state) = &self.log_state
@@ -508,6 +513,7 @@ impl PreparedGateway {
             text.push_str(&tools.shared.metrics());
         }
         use std::fmt::Write;
+        self.routing.write_routing_metrics(&mut text);
         for (id, inflight) in self.routing.quota_status() {
             let _ = writeln!(
                 text,
@@ -1695,6 +1701,7 @@ impl PreparedGateway {
             routing_identity,
             server_tool_resources: None,
             observation: observation.take(),
+            schedule: None,
             deployment: None,
             access: access.take(),
             ctx,
@@ -1764,6 +1771,7 @@ impl PreparedGateway {
             .map(|spec| operations::RequestHead::new(&req, spec))
             .transpose()?;
         let (parts, body) = req.into_parts();
+        let manual_requested = self.routing.manual_requested(&parts.headers);
         let replay_identity = self.gemini_replay.then(|| gemini_history::request_identity(&parts.headers));
         let client_head = route
             .http_policy
@@ -2205,12 +2213,24 @@ impl PreparedGateway {
                 let byok_blocked = AtomicBool::new(false);
                 let resolved = self
                     .routing
-                    .resolve(
-                        index,
-                        model,
-                        output_cap,
-                        life.routing_identity,
-                        life.manual_channel.as_deref(),
+                    .resolve_request(
+                        crate::routing::RoutingRequest {
+                            index,
+                            model,
+                            output_cap,
+                            identity: life.routing_identity,
+                            manual: life.manual_channel.as_deref(),
+                            manual_requested,
+                            stream: route.config.stream.unwrap_or_else(|| {
+                                filtered_metadata
+                                    .as_ref()
+                                    .or(route.path_metadata.as_ref())
+                                    .map(|m| m.stream)
+                                    .or_else(|| scanned.as_ref().map(|m| m.stream))
+                                    .unwrap_or(false)
+                            }),
+                            session: life.ctx.metadata.get("routing_session").and_then(Value::as_str),
+                        },
                         |target| {
                             if allowed.is_some_and(|allowed| !allowed.contains(&target)) {
                                 return false;
@@ -2261,6 +2281,7 @@ impl PreparedGateway {
                     o.report.deployment = Some(selection.lease.id());
                     o.report.client_model = Some(selection.model.clone());
                 }
+                life.schedule = selection.schedule;
                 life.deployment = Some(selection.lease);
                 let chosen = &self.routes[selection.route];
                 if chosen.config.client_protocol == chosen.config.upstream_protocol
@@ -2620,9 +2641,13 @@ impl PreparedGateway {
         let model = metadata.model;
         let stream = route.config.stream.unwrap_or(metadata.stream);
         let include_usage = metadata.include_usage;
+        let check_candidates = (stream && !convert && route.reverse_federation.is_some()
+            && route.upstream.name() == "openai" && !life.strict_metering() && !life.byok_active
+            && !life.filters.iter().any(|f| f.needs_billing() || f.needs_sse_events()))
+            .then(|| chat_integrity::candidates(&chain));
         #[cfg(feature = "otel")]
         let mut promoted_stream = if stream {
-            let allow_terminal = c.observability.otel.performance.stream_usage_terminal
+            let allow_terminal = check_candidates.is_none() && c.observability.otel.performance.stream_usage_terminal
                 && !convert && !life.strict_metering() && !life.byok_active
                 && life.filters.is_empty() && life.access.is_none();
             life.observation.as_mut().is_some_and(|o| {
@@ -2730,7 +2755,10 @@ impl PreparedGateway {
             c.inference_retry
                 .retry_limit(protocol, self.routing.retry_override(index, &model))
         };
-        let response = match self
+        let max_retries = life.schedule.as_ref().map_or(max_retries, |s| {
+            max_retries.min((s.max_attempts - 1) as u8)
+        });
+        let (response, winning_route) = match self
             .dispatch_inference(
                 inference_retry::Dispatch {
                     route,
@@ -2753,9 +2781,10 @@ impl PreparedGateway {
             )
             .await?
         {
-            inference_retry::Outcome::Accepted(response) => response,
+            inference_retry::Outcome::Accepted(response, target) => (response, target),
             inference_retry::Outcome::Rejected(response) => return Ok(response),
         };
+        let route = winning_route.map_or(route, |i| &self.routes[i]);
         let http_response = exchange
             .as_ref()
             .map(|exchange| exchange.response(response.status(), response.headers()))
@@ -2839,12 +2868,12 @@ impl PreparedGateway {
                 self.fixed_owned_sse_body(response, life, route.upstream.clone(), len)
             } else {
                 self.clone().stream_body(
-                    response, life, codecs, route.config.upstream_protocol.clone(), route.client.clone(),
+                    response, life, codecs, route.config.upstream_protocol.clone(), route.client.clone(), check_candidates,
                 )
             };
             #[cfg(not(feature = "otel"))]
             let stream_body = self.clone().stream_body(
-                response, life, codecs, route.config.upstream_protocol.clone(), route.client.clone(),
+                response, life, codecs, route.config.upstream_protocol.clone(), route.client.clone(), check_candidates,
             );
             #[cfg(feature = "otel")]
             let stream_body = if let Some(request) = downstream {
@@ -3367,8 +3396,10 @@ impl PreparedGateway {
         mut codecs: Option<(Box<dyn StreamDecoder>, Box<dyn StreamEncoder>)>,
         upstream_protocol: String,
         client: Arc<dyn ProtocolAdapter>,
+        check_candidates: Option<usize>,
     ) -> WireBody {
         frames(async_stream::try_stream! {
+            let mut integrity = check_candidates.map(|n| chat_integrity::Check::new(n, self.config.max_event_bytes));
             let version=response.version();
             let c=&self.config;
             #[cfg(feature="otel")]
@@ -3434,6 +3465,11 @@ impl PreparedGateway {
                     Some(Ok(chunk))=>chunk,
                     Some(Err(_))=>{life.ctx.state.advance(Phase::Failed)?;let error=Error::Protocol("upstream stream read failed".into());let packet=stream_error_for(&error,Some(client.as_ref()));if !transform{Err::<(),Error>(error)?;}yield Frame::data(packet.into());break;}
                     None=>{
+                        if let Some(reason) = integrity.as_mut().and_then(|check| check.failure(life.ctx.id)) {
+                            if let Some(o) = &mut life.observation { o.report.error = Some(reason); }
+                            life.ctx.state.advance(Phase::Failed)?;
+                            break;
+                        }
                         #[cfg(feature="otel")]
                         if terminal_len.is_some() {
                             if let Some(o)=life.observation.as_mut().and_then(|o|o.owned.as_mut()) { o.call_end(true,false); }
@@ -3471,6 +3507,11 @@ impl PreparedGateway {
                 idle_remaining=Duration::from_secs(c.stream_idle_timeout_secs);
                 heartbeat=Instant::now()+Duration::from_secs(c.heartbeat_secs);
                 if !parse {
+                    if let Some(check) = &mut integrity {
+                        for start in (0..chunk.len()).step_by(c.buffer_size) {
+                            check.push(chunk.slice(start..chunk.len().min(start+c.buffer_size)));
+                        }
+                    }
                     #[cfg(feature="otel")]
                     if let Some(len)=terminal_len
                         && let Some(observation)=&mut life.observation

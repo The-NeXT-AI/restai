@@ -91,6 +91,10 @@ pub(super) async fn install(
             return Err(Error::Config("JS source exceeds 1 MiB".into()));
         }
         let source: Arc<str> = std::fs::read_to_string(path)?.into();
+        if config.routing.is_some() {
+            super::routing::install(&mut staged, config, source).await?;
+            continue;
+        }
         let mut def = Definition {
             capabilities: super::standard::Capabilities::open(config, base)?,
             executor: super::executor::Executor::shared()?,

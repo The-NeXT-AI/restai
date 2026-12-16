@@ -199,8 +199,13 @@ impl RoutingConfig {
                 || p.name.len() > 128
                 || matches!(
                     p.name.as_str(),
-                    "weighted" | "least_inflight" | "priority" | "fixed"
+                    "weighted" | "least_inflight" | "priority" | "fixed" | "restai.tiered_v1"
                 )
+                || registry.traffic.contains_key(&p.name)
+                || (p.selector == "restai.tiered_v1"
+                    && (p.binding.is_some()
+                        || !p.migrate_on.is_empty()
+                        || !self.models.iter().any(|m| m.strategy == p.name)))
                 || policies.insert(p.name.as_str(), p).is_some()
                 || registry.selector(&p.name).is_ok()
                 || registry.strategy(&p.name).is_ok()
@@ -214,7 +219,7 @@ impl RoutingConfig {
             }
             if !matches!(
                 p.selector.as_str(),
-                "weighted" | "least_inflight" | "priority" | "fixed"
+                "weighted" | "least_inflight" | "priority" | "fixed" | "restai.tiered_v1"
             ) && registry.selector(&p.selector).is_err()
             {
                 registry.strategy(&p.selector)?;
@@ -374,6 +379,9 @@ impl RoutingConfig {
                 "weighted" | "least_inflight" | "priority"
             ) {
                 if let Some(policy) = policies.get(m.strategy.as_str()) {
+                    if policy.selector == "restai.tiered_v1" {
+                        super::execution::tiered::validate(c, registry, m, &policy.options)?;
+                    }
                     if policy.selector == "fixed"
                         && !m.deployments.iter().any(|d| {
                             Some(d.as_str())

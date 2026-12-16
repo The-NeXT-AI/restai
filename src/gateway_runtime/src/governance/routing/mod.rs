@@ -6,6 +6,9 @@ mod config;
 mod execution;
 mod policy;
 mod selector;
+mod traffic;
+pub(crate) use execution::tiered::{RoutingRequest, Schedule};
+pub use traffic::*;
 
 pub use config::{
     BindingConfig, DeploymentConfig, DeploymentTokenLimit, ModelRoute, QuotaConfig, RoutingConfig,

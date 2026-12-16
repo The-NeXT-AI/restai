@@ -1,0 +1,349 @@
+#![cfg(feature = "protocol-openai")]
+mod support;
+use http::Response;
+use http_body_util::BodyExt;
+use restai_embed::{routing::*, *};
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use support::*;
+
+const EXAMPLE: &str = include_str!("../../core/examples/tiered-routing.toml");
+fn config(a: &Server, b: &Server, d: &Server) -> GatewayConfig {
+    let file = EXAMPLE
+        .replace("http://127.0.0.1:8891", &a.url)
+        .replace("http://127.0.0.1:8892", &b.url)
+        .replace("http://127.0.0.1:8893", &d.url);
+    let mut c = GatewayConfig::from_toml(&file).unwrap();
+    c.javascript.clear();
+    c.routing.policies[0]
+        .options
+        .as_object_mut()
+        .unwrap()
+        .remove("plugin");
+    c
+}
+fn request_chat() -> http::Request<http_body_util::Full<bytes::Bytes>> {
+    request_at(
+        "/v1/chat/completions",
+        json!({"model":"chat","messages":[{"role":"user","content":"hello"}]}),
+    )
+}
+fn ok(name: &str) -> Response<MockBody> {
+    Response::new(json_body(
+        json!({"model":"chat","id":"r","choices":[{"index":0,"message":{"role":"assistant","content":name},"finish_reason":"stop"}]}),
+    ))
+}
+async fn upstream(name: &'static str) -> Server {
+    mock(move |_| async move { ok(name) }).await
+}
+async fn read(g: &EmbeddedGateway) -> String {
+    let r = g.handle(request_chat()).await;
+    let status = r.status();
+    let body = text(r).await;
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_str::<Value>(&body).unwrap()["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+fn builder(c: GatewayConfig, r: plugin::Registry) -> Builder {
+    EmbeddedGateway::builder(c)
+        .auth(AuthPolicy::HostManaged)
+        .registry(r)
+}
+
+#[cfg(feature = "javascript")]
+#[tokio::test]
+async fn isolated_js_example_honors_subset_and_reload() {
+    let (a, b, d) = (
+        upstream("a").await,
+        upstream("b").await,
+        upstream("d").await,
+    );
+    let mut c = config(&a, &b, &d);
+    let template = GatewayConfig::from_toml(EXAMPLE).unwrap();
+    c.javascript = template.javascript;
+    c.routing.policies = template.routing.policies;
+    c.routing.policies[0].options["plugin"]["options"]["basis_points"] = json!(10000);
+    let g = builder(c.clone(), plugin::Registry::builtins())
+        .base_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/examples"))
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(read(&g).await, "b");
+    c.routing.policies[0].options["plugin"]["options"]["basis_points"] = json!(0);
+    g.control().reload(c.clone()).await.unwrap();
+    assert_eq!(read(&g).await, "a");
+    c.javascript[0].allow_env.push("SECRET".into());
+    assert!(g.control().reload(c).await.is_err());
+    assert_eq!(read(&g).await, "a");
+    assert_eq!(d.accepted.load(Ordering::Relaxed), 0);
+    g.control().shutdown(Duration::from_secs(1)).await;
+}
+
+#[derive(Clone, Default)]
+struct Audit(Arc<Mutex<Vec<TrafficEvent>>>, Arc<AtomicUsize>);
+struct Policy(Audit, String);
+impl TrafficPolicyFactory for Audit {
+    fn name(&self) -> &str {
+        "audit"
+    }
+    fn capabilities(&self) -> &[Capability] {
+        &[
+            Capability::Order,
+            Capability::Subset,
+            Capability::RetryLimit,
+            Capability::Observe,
+            Capability::Reject,
+        ]
+    }
+    fn prepare(&self, scope: &PolicyScope<'_>, opts: &Value) -> Result<Arc<dyn TrafficPolicy>> {
+        assert_eq!(scope.tiers, [0, 0, 1]);
+        Ok(Arc::new(Policy(
+            self.clone(),
+            opts.as_str().unwrap().to_string(),
+        )))
+    }
+}
+impl TrafficPolicy for Policy {
+    fn plan(&self, input: &PlanInput<'_>, out: &mut PlanBuilder) -> Result<Decision> {
+        self.0.1.fetch_add(1, Ordering::Relaxed);
+        let index = |id| input.candidates.iter().position(|c| c.id == id).unwrap();
+        match self.1.as_str() {
+            "deny" => return Ok(Decision::Reject(RejectKind::Throttled)),
+            "skip" => out.push(index("backup"))?,
+            "broken" => out.push(63)?,
+            "panic" => panic!("policy failed"),
+            "empty" => {}
+            "duplicate" => {
+                out.push(0)?;
+                let _ = out.push(0);
+            }
+            "cap" | "route" => {
+                if self.1 == "cap" {
+                    out.max_attempts(1)?
+                }
+                for id in ["stable", "canary", "backup"] {
+                    out.push(index(id))?
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(Decision::Apply)
+    }
+    fn observe(&self, e: &TrafficEvent) {
+        self.0.0.lock().unwrap().push(e.clone())
+    }
+}
+fn install(c: &mut GatewayConfig, mode: &str) -> (plugin::Registry, Audit) {
+    let audit = Audit::default();
+    let mut r = plugin::Registry::builtins();
+    r.register_traffic_policy(Arc::new(audit.clone())).unwrap();
+    c.routing.policies[0].options["plugin"] = json!({"name":"audit","api_version":1,"on_error":"reject",
+        "capabilities":["order","subset","retry_limit","observe","reject"],"options":mode});
+    (r, audit)
+}
+#[tokio::test]
+async fn invalid_plans_and_reloads_fail_closed() {
+    let server = upstream("never").await;
+    let mut c = config(&server, &server, &server);
+    let (registry, _) = install(&mut c, "deny");
+    let g = builder(c.clone(), registry).build().await.unwrap();
+    assert_eq!(g.handle(request_chat()).await.status(), 429);
+    for mode in ["skip", "broken", "duplicate", "empty", "panic"] {
+        c.routing.policies[0].options["plugin"]["options"] = json!(mode);
+        g.control().reload(c.clone()).await.unwrap();
+        assert_eq!(g.handle(request_chat()).await.status(), 503, "{mode}");
+    }
+    for (pointer, value) in [
+        ("/tiers/1/members", json!(["stable"])),
+        ("/tiers/0/members", json!(["canary"])),
+        ("/tiers/1/balance", json!("unknown")),
+        ("/plugin/on_error", json!("builtin")),
+        ("/plugin/api_version", json!(2)),
+    ] {
+        let mut bad = c.clone();
+        *bad.routing.policies[0]
+            .options
+            .pointer_mut(pointer)
+            .unwrap() = value;
+        assert!(g.control().reload(bad).await.is_err(), "{pointer}");
+    }
+    assert_eq!(server.accepted.load(Ordering::Relaxed), 0);
+    g.control().shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn temporary_rate_limit_switches_domains_once_and_preserves_plan() {
+    for mode in ["route", "cap"] {
+        let a = mock(|r| async move {
+            assert_eq!(r.headers()["authorization"], "Bearer first");
+            Response::builder()
+                .status(429)
+                .header("retry-after", "60")
+                .body(json_body(json!({"error":{"code":"rate_limit_exceeded"}})))
+                .unwrap()
+        })
+        .await;
+        let b = upstream("same-domain").await;
+        let d = mock(|r| async move {
+            assert_eq!(r.headers()["authorization"], "Bearer last");
+            let body = r.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["messages"][0]["content"],
+                "hello"
+            );
+            ok("independent")
+        })
+        .await;
+        let mut c = config(&a, &b, &d);
+        let (registry, audit) = install(&mut c, mode);
+        c.routing.policies[0].options["on_temporary_429"] = json!("next_deployment");
+        c.routing.models[0].retry =
+            Some(serde_json::from_value(json!({"enabled":true,"max_retries":2})).unwrap());
+        for id in ["first", "last"] {
+            c.routing.quotas.push(QuotaConfig {
+                id: id.into(),
+                max_inflight: 1,
+                rate: None,
+                tokens_per_minute: None,
+            });
+        }
+        for (i, dep) in c.routing.deployments.iter_mut().enumerate() {
+            let id = if i == 2 { "last" } else { "first" };
+            dep.quota = Some(id.into());
+            dep.api_key_env = Some(id.into());
+        }
+        let g = builder(c, registry)
+            .secrets(Arc::new(MapSecrets(
+                [
+                    ("first".into(), "first".into()),
+                    ("last".into(), "last".into()),
+                ]
+                .into(),
+            )))
+            .build()
+            .await
+            .unwrap();
+        if mode == "route" {
+            assert_eq!(read(&g).await, "independent");
+        } else {
+            assert_eq!(g.handle(request_chat()).await.status(), 429);
+            assert_eq!(d.accepted.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(b.accepted.load(Ordering::Relaxed), 0);
+        assert_eq!(audit.1.load(Ordering::Relaxed), 1);
+        until(|| {
+            audit
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.stage == TrafficStage::RequestEnd)
+        })
+        .await;
+        let stages = audit
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.stage)
+            .collect::<Vec<_>>();
+        assert_eq!(stages.len(), if mode == "route" { 4 } else { 3 });
+        assert_eq!(stages[0], TrafficStage::Decision);
+        g.control().shutdown(Duration::from_secs(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn streaming_leases_spill_only_after_shared_capacity_and_return_on_cancel() {
+    let server = mock(|_| async move {
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(full(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+            ))
+            .unwrap()
+    })
+    .await;
+    let mut c = config(&server, &server, &server);
+    let (registry, audit) = install(&mut c, "route");
+    c.routing.quotas.push(QuotaConfig {
+        id: "account".into(),
+        max_inflight: 1,
+        rate: None,
+        tokens_per_minute: None,
+    });
+    for d in c.routing.deployments.iter_mut().take(2) {
+        d.quota = Some("account".into())
+    }
+    c.routing.deployments[2].max_inflight = 1;
+    let g = builder(c, registry).build().await.unwrap();
+    let stream = || {
+        request_at(
+            "/v1/chat/completions",
+            json!({"model":"chat","stream":true,"messages":[{"role":"user","content":"hello"}]}),
+        )
+    };
+    let mut manual = stream();
+    manual
+        .headers_mut()
+        .insert("x-restai-upstream", "backup".parse().unwrap());
+    assert_eq!(g.handle(manual).await.status(), 400);
+    let first = g.handle(stream()).await;
+    let second = g.handle(stream()).await;
+    assert_eq!(first.status(), 200);
+    assert_eq!(second.status(), 200);
+    assert_eq!(g.handle(stream()).await.status(), 503);
+    drop(first);
+    let recovered = g.handle(stream()).await;
+    assert_eq!(recovered.status(), 200);
+    assert!(text(recovered).await.contains("[DONE]"));
+    drop(second);
+    until(|| {
+        audit
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.stage == TrafficStage::RequestEnd)
+            .count()
+            == 4
+    })
+    .await;
+    let selected = audit
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.stage == TrafficStage::Decision)
+        .map(|e| e.deployment.as_deref().unwrap_or("-").to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(selected, ["stable", "backup", "-", "stable"]);
+    assert_eq!(audit.1.load(Ordering::Relaxed), 4);
+    g.control().shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn pure_order_policy_can_fall_back_on_execution_failure_only() {
+    let server = upstream("healthy").await;
+    let mut c = config(&server, &server, &server);
+    let (registry, _) = install(&mut c, "panic");
+    let policy = &mut c.routing.policies[0].options["plugin"];
+    policy["on_error"] = json!("builtin");
+    policy["capabilities"] = json!(["order"]);
+    let g = builder(c.clone(), registry).build().await.unwrap();
+    assert_eq!(read(&g).await, "healthy");
+    for mode in ["duplicate", "deny", "broken", "cap"] {
+        c.routing.policies[0].options["plugin"]["options"] = json!(mode);
+        g.control().reload(c.clone()).await.unwrap();
+        assert_eq!(g.handle(request_chat()).await.status(), 503, "{mode}");
+    }
+    g.control().shutdown(Duration::from_secs(1)).await;
+}

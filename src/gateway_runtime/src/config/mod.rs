@@ -696,7 +696,7 @@ mod catalog;
 pub(crate) mod catalog_protocols;
 mod simplified;
 pub use byok::{ByokConfig, ByokPrice};
-pub use catalog::{Catalog, CatalogModel, CatalogProvider, CatalogRouting, CatalogUpstream};
+pub use catalog::{Catalog, CatalogModel, CatalogProvider, CatalogRouting, CatalogTier, CatalogUpstream};
 
 pub(crate) use byok::{Credential, PreparedByok, price_origin, validate_input_only_price};
 pub(crate) mod policy;

@@ -84,6 +84,7 @@ catalog_max_stale_secs = 3
         let mut command = Command::new(env!("CARGO_BIN_EXE_restai"));
         command
             .current_dir(&self.directory)
+            .env("RUST_LOG", "restai_gateway_runtime::gateway::engine=info")
             .env("TEST_CLIENT", "public-client-key")
             .env("TEST_UPSTREAM", "upstream-key")
             .env("TEST_A_TO_B", "peer-a-to-b")
@@ -156,6 +157,9 @@ impl Drop for Gateway {
     }
 }
 
+const ERROR_STREAM: &str =
+    "data: {\"error\":{\"message\":\"test-private-detail\"}}\n\ndata: [DONE]\n\n";
+
 struct Upstream {
     address: SocketAddr,
     fail_primary: Arc<AtomicBool>,
@@ -198,6 +202,9 @@ async fn upstream() -> Upstream {
                                 let response = if model == "b-primary" && failure.load(Ordering::Relaxed) {
                                     Response::builder().status(StatusCode::SERVICE_UNAVAILABLE)
                                         .body(Full::new(Bytes::new()).boxed_unsync()).unwrap()
+                                } else if request["stream"] == true && request["user"] == "simulate-error" {
+                                    Response::builder().header("content-type", "text/event-stream")
+                                        .body(Full::new(Bytes::from_static(ERROR_STREAM.as_bytes())).boxed_unsync()).unwrap()
                                 } else if let Some(options) = request.get("chat_template_kwargs") {
                                     let content = json!({
                                         "model": model,
@@ -1437,4 +1444,46 @@ async fn reverse_wss_uses_explicit_http_and_socks5_proxies_after_reload() {
         proxy.abort();
     }
     tls_task.abort();
+}
+
+#[tokio::test]
+async fn reverse_chat_error_before_done_is_forwarded_and_logged_as_failure() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    let upstream = upstream().await;
+    let (mut center, mut edge) = (Gateway::new(), Gateway::new());
+    center.write(&reverse_center(&center, 1, 2));
+    edge.write(&reverse_edge(&edge, &center, &upstream, 1));
+    center.start(&client).await;
+    edge.start(&client).await;
+    wait_models(&client, &center, &["b/local"]).await;
+    wait_ok(&client, &center).await;
+    let response = client
+        .post(center.url(CHAT))
+        .bearer_auth("public-client-key")
+        .json(&json!({"model":"b/local","messages":[],"stream":true,"user":"simulate-error"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), ERROR_STREAM);
+    let log = fs::read_to_string(center.directory.join("server.log")).unwrap();
+    let failure = log
+        .lines()
+        .find(|line| line.contains("upstream_error_event"))
+        .expect("missing integrity warning");
+    assert!(failure.contains("done=true") && failure.contains("finished=0"));
+    let id = failure
+        .split_whitespace()
+        .find(|field| field.starts_with("request_id="))
+        .unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line.contains(&format!("{id} route={CHAT} phase=Failed"))),
+        "{log}"
+    );
+    assert!(!log.contains("test-private-detail"));
 }

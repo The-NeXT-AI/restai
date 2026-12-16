@@ -1,5 +1,7 @@
 //! Compiled model/deployment selection. No locks, allocation or I/O in selection.
 //! Fallback is BEFORE dispatch only: an ambiguous paid request is never replayed.
+#[path = "tiered.rs"]
+pub(crate) mod tiered;
 use crate::{
     Error, Result,
     access::{Gcra, RateConfig},
@@ -74,6 +76,7 @@ pub(crate) struct State {
     inflight: AtomicUsize,
     // 0 = closed, 1 = one half-open probe, >=2 = monotonic reopen deadline.
     gate: AtomicU64,
+    limited_until: AtomicU64,
     failures: AtomicU64,
     dispatched: AtomicU64,
     rejected: AtomicU64,
@@ -132,6 +135,11 @@ impl<T> BankEntry<T> {
 }
 #[derive(Default)]
 pub(crate) struct StateBank {
+    metrics: Arc<tiered::Metrics>,
+    feedback: tiered::FeedbackBank,
+    affinity: std::sync::OnceLock<Arc<tiered::Affinity>>,
+    generation: AtomicU64,
+    buckets: std::collections::hash_map::RandomState,
     binding: super::binding::BindingBank,
     states: Mutex<HashMap<String, BankEntry<State>>>,
     quotas: Mutex<HashMap<String, BankEntry<QuotaState>>>,
@@ -224,6 +232,7 @@ impl StateBank {
             epoch: Instant::now(),
             inflight: AtomicUsize::new(0),
             gate: AtomicU64::new(0),
+            limited_until: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             dispatched: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
@@ -247,6 +256,7 @@ struct Deployment {
     state: Arc<State>,
 }
 enum Strategy {
+    Tiered(Arc<tiered::Compiled>),
     Weighted,
     LeastInflight,
     Priority,
@@ -271,6 +281,8 @@ pub(super) struct Group {
     retry: Option<crate::config::inference_retry::RetryOverride>,
 }
 pub(crate) struct PreparedRouting {
+    metrics: Arc<tiered::Metrics>,
+    tiered_enabled: bool,
     deployments: Vec<Deployment>,
     pub(super) bindings: Option<Arc<super::binding::Bindings>>,
     legacy_identity: Option<(u64, u64)>,
@@ -280,6 +292,7 @@ pub(crate) struct PreparedRouting {
     token_paths: HashSet<usize>,
 }
 pub(crate) struct Selection {
+    pub schedule: Option<tiered::Schedule>,
     pub model: Arc<str>,
     pub route: usize,
     pub lease: Lease,
@@ -291,6 +304,7 @@ pub(crate) struct Lease {
     cooldown_ms: u64,
     probe: bool,
     dispatched: bool,
+    temporary_limit: bool,
     outcome: Option<bool>,
     token_hold: Option<(u32, u64)>,
     output_cap: u64,
@@ -319,9 +333,7 @@ impl Lease {
         })?;
         // Caller caps are optional elsewhere; the deployment token limit is
         // the verified bound here.
-        let cap = facts
-            .output_cap
-            .unwrap_or(config.max_output_tokens);
+        let cap = facts.output_cap.unwrap_or(config.max_output_tokens);
         if !facts.model_matches || cap > config.max_output_tokens {
             return Err(Error::Invalid(
                 "deployment token capability exceeded".into(),
@@ -397,7 +409,10 @@ impl Lease {
         // Only a classified pre-generation rejection can release this token reservation.
         self.final_tokens = Some(0);
         let remaining = std::time::Duration::from_nanos(
-            self.state.gate.load(Relaxed).saturating_sub(self.state.now()),
+            self.state
+                .gate
+                .load(Relaxed)
+                .saturating_sub(self.state.now()),
         );
         if self.byok {
             remaining
@@ -406,13 +421,23 @@ impl Lease {
             remaining.max(std::time::Duration::from_millis(self.cooldown_ms))
         }
     }
-    fn open(&self) {
-        self.state.gate.fetch_max(
+    pub(crate) fn mark_temporary(&mut self) {
+        self.temporary_limit = !self.byok;
+        if self.temporary_limit {
             self.state
-                .now()
-                .saturating_add(self.cooldown_ms * 1_000_000),
-            Relaxed,
-        );
+                .limited_until
+                .fetch_max(self.state.gate.load(Relaxed), Relaxed);
+        }
+    }
+    fn open(&self) {
+        let until = self
+            .state
+            .now()
+            .saturating_add(self.cooldown_ms * 1_000_000);
+        self.state.gate.fetch_max(until, Relaxed);
+        if self.temporary_limit {
+            self.state.limited_until.fetch_max(until, Relaxed);
+        }
     }
     pub(crate) fn finish(&mut self, phase: crate::state::Phase) {
         if self.outcome.is_none() && self.dispatched {
@@ -506,6 +531,7 @@ impl PreparedRouting {
         let mut groups: HashMap<usize, HashMap<String, Group>> = HashMap::new();
         let mut paths = HashSet::new();
         let mut token_paths = HashSet::new();
+        let mut tiered_enabled = false;
         for rule in &c.routing.models {
             let base = c
                 .routes
@@ -552,6 +578,16 @@ impl PreparedRouting {
             let policy = c.routing.policies.iter().find(|p| p.name == rule.strategy);
             let selector = policy.map_or(rule.strategy.as_str(), |p| p.selector.as_str());
             let strategy = match selector {
+                tiered::NAME => {
+                    tiered_enabled = true;
+                    Strategy::Tiered(tiered::Compiled::compile(
+                        c,
+                        registry,
+                        bank,
+                        rule,
+                        &policy.expect("tiered policy").options,
+                    )?)
+                }
                 "weighted" => Strategy::Weighted,
                 "least_inflight" => Strategy::LeastInflight,
                 "priority" => Strategy::Priority,
@@ -682,6 +718,8 @@ impl PreparedRouting {
                 groups,
                 paths,
                 token_paths,
+                tiered_enabled,
+                metrics: bank.metrics.clone(),
             },
             expanded,
         ))
@@ -790,6 +828,7 @@ impl PreparedRouting {
         let n = group.deployments.len();
         let sequence = group.sequence.fetch_add(1, Relaxed);
         let first = match &group.strategy {
+            Strategy::Tiered(_) => return Err(binding_unavailable("tiered_requires_request")),
             Strategy::Priority => 0,
             Strategy::Weighted => {
                 let mut ticket = sequence % group.total_weight;
@@ -889,11 +928,16 @@ impl PreparedRouting {
         eligible: &impl Fn(usize) -> bool,
         origin: &mut impl FnMut(usize) -> Result<Option<P>>,
     ) -> Result<(Selection, P)> {
+        let tiered = matches!(group.strategy, Strategy::Tiered(_));
+        let mut blocked = tiered::Blocked::default();
         let mut authorized = false;
         let mut token_limited = false;
         for index in order {
             let d = &self.deployments[group.deployments[*index]];
             if !eligible(d.route) {
+                if tiered {
+                    blocked.skip(&self.metrics, 8, None)
+                }
                 continue;
             }
             authorized = true;
@@ -908,6 +952,9 @@ impl PreparedRouting {
             {
                 true
             } else {
+                if tiered {
+                    blocked.gate(&self.metrics, s, gate, now)
+                }
                 continue;
             };
             let mut acquired = false;
@@ -928,6 +975,9 @@ impl PreparedRouting {
                 }
             }
             if !acquired {
+                if tiered {
+                    blocked.skip(&self.metrics, 1, None)
+                }
                 if probe {
                     let _ = s.gate.compare_exchange(1, now, Relaxed, Relaxed);
                 }
@@ -941,6 +991,7 @@ impl PreparedRouting {
                 cooldown_ms: d.config.cooldown_ms,
                 probe,
                 dispatched: false,
+                temporary_limit: false,
                 outcome: None,
                 token_hold: None,
                 output_cap: 0,
@@ -952,6 +1003,9 @@ impl PreparedRouting {
             };
             if let Some(q) = &s.quota {
                 let Some(permit) = q.acquire() else {
+                    if tiered {
+                        blocked.skip(&self.metrics, 2, None)
+                    }
                     s.rejected.fetch_add(1, Relaxed);
                     drop(lease);
                     continue;
@@ -959,10 +1013,16 @@ impl PreparedRouting {
                 lease.quota_permit = Some(permit);
             }
             let Some(permit) = origin(d.route)? else {
+                if tiered {
+                    blocked.skip(&self.metrics, 3, None)
+                }
                 drop(lease);
                 continue;
             };
-            if s.rate.as_ref().is_some_and(|r| r.admit(now).is_err()) {
+            if let Some(e) = s.rate.as_ref().and_then(|r| r.admit(now).err()) {
+                if tiered {
+                    blocked.skip(&self.metrics, 4, Some(e))
+                }
                 s.rejected.fetch_add(1, Relaxed);
                 drop(lease);
                 continue;
@@ -988,7 +1048,10 @@ impl PreparedRouting {
                         lease.token_hold = Some((epoch, reserved));
                         lease.output_cap = cap;
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        if tiered {
+                            blocked.skip(&self.metrics, 5, Some(e))
+                        }
                         s.rejected.fetch_add(1, Relaxed);
                         drop(lease);
                         token_limited = true;
@@ -1005,7 +1068,10 @@ impl PreparedRouting {
                     .1;
                 match window.reserve(q.now(), reserved) {
                     Ok(epoch) => lease.quota_hold = Some((epoch, reserved)),
-                    Err(_) => {
+                    Err(e) => {
+                        if tiered {
+                            blocked.skip(&self.metrics, 6, Some(e))
+                        }
                         s.rejected.fetch_add(1, Relaxed);
                         drop(lease);
                         token_limited = true;
@@ -1017,8 +1083,11 @@ impl PreparedRouting {
             // candidate-local/token check succeeds. Failed candidates release
             // their reversible leases and cannot spend a backup's shared slot.
             if let Some(q) = &s.quota
-                && q.rate.as_ref().is_some_and(|r| r.admit(q.now()).is_err())
+                && let Some(e) = q.rate.as_ref().and_then(|r| r.admit(q.now()).err())
             {
+                if tiered {
+                    blocked.skip(&self.metrics, 7, Some(e))
+                }
                 s.rejected.fetch_add(1, Relaxed);
                 drop(lease);
                 continue;
@@ -1026,6 +1095,7 @@ impl PreparedRouting {
             // The selected origin is acquired before irreversible RPM below.
             return Ok((
                 Selection {
+                    schedule: None,
                     model: if group.wildcard {
                         requested.into()
                     } else {
@@ -1036,6 +1106,9 @@ impl PreparedRouting {
                 },
                 permit,
             ));
+        }
+        if tiered && authorized {
+            return Err(blocked.error());
         }
         Err(Error::Policy {
             status: if authorized && token_limited {
@@ -1098,6 +1171,10 @@ impl PreparedRouting {
             .ok_or_else(|| binding_unavailable("binding_deployment_invalid"))?;
         self.admit(group, model, &[member], output, &eligible, &mut origin)
     }
+    pub(crate) fn manual_requested(&self, headers: &http::HeaderMap) -> bool {
+        self.tiered_enabled
+            && headers.contains_key(self.manual_header().unwrap_or("x-restai-upstream"))
+    }
     pub(crate) fn manual_header(&self) -> Option<&str> {
         self.bindings
             .as_ref()
@@ -1119,8 +1196,36 @@ impl PreparedRouting {
         identity: Option<(u64, u64)>,
         manual: Option<&str>,
         eligible: impl Fn(usize) -> bool,
+        origin: impl FnMut(usize) -> Result<Option<P>>,
+    ) -> Result<(Selection, P)> {
+        self.resolve_request(
+            tiered::RoutingRequest {
+                index,
+                model,
+                output_cap,
+                identity,
+                manual,
+                ..Default::default()
+            },
+            eligible,
+            origin,
+        )
+        .await
+    }
+    pub(crate) async fn resolve_request<P>(
+        &self,
+        request: tiered::RoutingRequest<'_>,
+        eligible: impl Fn(usize) -> bool,
         mut origin: impl FnMut(usize) -> Result<Option<P>>,
     ) -> Result<(Selection, P)> {
+        let tiered::RoutingRequest {
+            index,
+            model,
+            output_cap,
+            identity,
+            manual,
+            ..
+        } = request;
         let group = self
             .groups
             .get(&index)
@@ -1130,6 +1235,16 @@ impl PreparedRouting {
                 reason: "unknown_model",
                 retry_after: None,
             })?;
+        if let Strategy::Tiered(compiled) = &group.strategy {
+            if manual.is_some() || request.manual_requested {
+                return Err(Error::Invalid(
+                    "manual channel conflicts with tiered routing".into(),
+                ));
+            }
+            return self
+                .resolve_tiered(group, compiled, request, &eligible, &mut origin)
+                .await;
+        }
         let key = match (group.scope, identity) {
             (Some(scope), Some((tenant, credential))) => Some(super::binding_cache::BindingKey {
                 tenant,

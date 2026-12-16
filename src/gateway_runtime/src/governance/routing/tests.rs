@@ -356,3 +356,171 @@ fn abandoned_preparations_do_not_pin_new_deployment_or_quota_policies() {
     });
     assert!(PreparedRouting::prepare(&c, &Registry::builtins(), &bank).is_ok());
 }
+
+fn tiered_config() -> Config {
+    let mut c = config();
+    for id in ["c", "d"] {
+        let mut d = c.routing.deployments[0].clone();
+        d.id = id.into();
+        c.routing.deployments.push(d);
+        c.routing.models[0].deployments.push(id.into());
+    }
+    c.routing.deployments[0].weight = 6;
+    c.routing.models[0].strategy = "tiered".into();
+    c.routing.policies.push(RoutingPolicyConfig {
+        name: "tiered".into(),
+        selector: "restai.tiered_v1".into(),
+        binding: None,
+        migrate_on: vec![],
+        options: serde_json::json!({"tiers":[
+            {"members":["a","b","c"],"balance":"weighted"},
+            {"members":["d"],"balance":"least_inflight"}
+        ]}),
+    });
+    c
+}
+
+async fn tier_pick(r: &PreparedRouting) -> crate::Result<execution::Selection> {
+    r.resolve(0, "alias", None, None, None, |_| true, |_| Ok(Some(())))
+        .await
+        .map(|(s, _)| s)
+}
+
+#[tokio::test]
+async fn tiered_selection_preserves_capacity_distribution_and_zero_warm_allocations() {
+    use std::future::Future;
+    let c = tiered_config();
+    let r = prepare(&c, &StateBank::default());
+    let mut counts = [0u32; 4];
+    for _ in 0..100_000 {
+        let selected = tier_pick(&r).await.unwrap();
+        counts[selected.route - 1] += 1;
+    }
+    assert_eq!(counts[3], 0);
+    for (n, target) in counts.into_iter().zip([60_000, 30_000, 10_000]) {
+        assert!(n.abs_diff(target) < 1000, "{counts:?}");
+    }
+    let held = r
+        .resolve(0, "alias", None, None, None, |i| i == 1, |_| Ok(Some(())))
+        .await
+        .unwrap();
+    let mut b = 0;
+    for _ in 0..100_000 {
+        let selected = tier_pick(&r).await.unwrap();
+        assert!(matches!(selected.route, 2 | 3));
+        b += usize::from(selected.route == 2);
+    }
+    assert!(b.abs_diff(75_000) < 1000, "{b}");
+    let _second = tier_pick(&r).await.unwrap();
+    let _third = tier_pick(&r).await.unwrap();
+    let fourth = tier_pick(&r).await.unwrap();
+    assert_eq!(fourth.lease.id().as_ref(), "d");
+    assert!(matches!(
+        tier_pick(&r).await,
+        Err(crate::Error::Policy {
+            status: http::StatusCode::SERVICE_UNAVAILABLE,
+            ..
+        })
+    ));
+    drop(held);
+    let n = allocation_counter::measure(|| {
+        let mut fut = std::pin::pin!(tier_pick(&r));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            fut.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Ok(_))
+        ));
+    });
+    assert_eq!(n.count_total, 0);
+}
+
+#[tokio::test]
+async fn tiered_soft_affinity_respects_current_capacity_and_permissions() {
+    let mut c = tiered_config();
+    c.routing.policies[0].options["affinity_ttl_secs"] = serde_json::json!(30);
+    let r = prepare(&c, &StateBank::default());
+    let pick = |denied| {
+        r.resolve_request(
+            RoutingRequest {
+                session: Some("trusted"),
+                model: "alias",
+                identity: Some((1, 2)),
+                ..Default::default()
+            },
+            move |i| i != denied,
+            |_| Ok(Some(())),
+        )
+    };
+    let (mut s, _) = pick(0).await.unwrap();
+    let route = s.route;
+    let run = s.schedule.as_mut().unwrap();
+    run.dispatched();
+    run.finish(crate::state::Phase::Completed, true);
+    assert_ne!(pick(0).await.unwrap().0.route, route);
+    drop(s);
+    for _ in 0..32 {
+        assert_eq!(pick(0).await.unwrap().0.route, route)
+    }
+    assert_ne!(pick(route).await.unwrap().0.route, route);
+}
+
+#[tokio::test]
+async fn tiered_cooldown_uses_earliest_authorized_deadline() {
+    let r = prepare(&tiered_config(), &StateBank::default());
+    for i in 1..=4 {
+        let (mut s, _) = r
+            .resolve(
+                0,
+                "alias",
+                None,
+                None,
+                None,
+                |idx| idx == i,
+                |_| Ok(Some(())),
+            )
+            .await
+            .unwrap();
+        s.lease.dispatched();
+        s.lease.rejected(
+            http::StatusCode::TOO_MANY_REQUESTS,
+            Some(&(i as u64 * 10).into()),
+        );
+        s.lease.mark_temporary();
+    }
+    let err = r
+        .resolve(0, "alias", None, None, None, |i| i >= 2, |_| Ok(Some(())))
+        .await;
+    assert!(matches!(
+        err,
+        Err(crate::Error::Policy {
+            status: http::StatusCode::TOO_MANY_REQUESTS,
+            retry_after: Some(20),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn tiered_retry_requires_explicit_independent_domains_and_same_encoding() {
+    let mut c = tiered_config();
+    let r = Registry::builtins();
+    c.routing.policies[0].options["on_temporary_429"] = serde_json::json!("next_deployment");
+    assert!(c.validate(&r).is_err());
+    for id in ["one", "two"] {
+        c.routing.quotas.push(QuotaConfig {
+            id: id.into(),
+            max_inflight: 2,
+            rate: None,
+            tokens_per_minute: None,
+        });
+    }
+    for d in &mut c.routing.deployments {
+        d.quota = Some("one".into());
+        d.metering_model = Some("m".into());
+    }
+    assert!(c.validate(&r).is_err());
+    c.routing.deployments[3].quota = Some("two".into());
+    c.validate(&r).unwrap();
+    c.routing.deployments[3].model = Some("different".into());
+    assert!(c.validate(&r).is_err());
+}

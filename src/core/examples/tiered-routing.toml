@@ -1,0 +1,58 @@
+# Local mock endpoints. Run from repo root with --config src/core/examples/tiered-routing.toml.
+listen = "127.0.0.1:8080"
+
+[[javascript]]
+name = "rollout"
+path = "traffic-canary.js"
+routing = ["order", "subset", "retry_limit"]
+timeout_ms = 50
+max_instances = 16
+max_value_bytes = 65536
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:8891/v1/chat/completions"
+
+[[routing.deployments]]
+id = "stable"
+protocol = "openai"
+url = "http://127.0.0.1:8891/v1/chat/completions"
+model = "chat"
+
+[[routing.deployments]]
+id = "canary"
+protocol = "openai"
+url = "http://127.0.0.1:8892/v1/chat/completions"
+model = "chat"
+
+[[routing.deployments]]
+id = "backup"
+protocol = "openai"
+url = "http://127.0.0.1:8893/v1/chat/completions"
+model = "chat"
+
+[[routing.policies]]
+name = "chat-ha"
+selector = "restai.tiered_v1"
+
+[routing.policies.options]
+tiers = [
+  { members = ["stable", "canary"], balance = "weighted" },
+  { members = ["backup"], balance = "least_inflight" },
+]
+
+[routing.policies.options.plugin]
+name = "rollout"
+api_version = 1
+capabilities = ["order", "subset", "retry_limit"]
+on_error = "reject"
+options = { canary = "canary", basis_points = 500 }
+
+[[routing.models]]
+path = "/v1/chat/completions"
+model = "chat"
+deployments = ["stable", "canary", "backup"]
+strategy = "chat-ha"
+retry = { enabled = false }

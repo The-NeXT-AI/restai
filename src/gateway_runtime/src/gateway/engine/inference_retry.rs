@@ -70,7 +70,7 @@ pub(super) struct SelectedRoute {
 }
 
 pub(super) enum Outcome {
-    Accepted(transport::UpstreamResponse),
+    Accepted(transport::UpstreamResponse, Option<usize>),
     Rejected(Response<WireBody>),
 }
 
@@ -95,6 +95,9 @@ impl PreparedGateway {
         } = dispatch;
         let mut request_owner = request_owner;
         let mut request_budget = Some(request_budget);
+        let mut route = route;
+        let mut winner = None;
+        let mut retry_permit = None;
         let protocol = &route.config.upstream_protocol;
         let header_deadline =
             Instant::now() + Duration::from_secs(self.config.upstream_header_timeout_secs);
@@ -104,6 +107,12 @@ impl PreparedGateway {
         let mut request_changes = Some(http);
         let mut last_limit: Option<RateLimitedReply> = None;
         loop {
+            if retries > 0 && Instant::now() >= deadline {
+                life.ctx.state.advance(Phase::Failed)?;
+                return Ok(Outcome::Rejected(
+                    last_limit.take().expect("saved 429").into_response(),
+                ));
+            }
             let body = if retries < max_retries {
                 share_request(upstream_body.as_ref().expect("buffered request"))
             } else {
@@ -116,6 +125,9 @@ impl PreparedGateway {
             };
             if let Some(d) = &mut life.deployment {
                 d.dispatched();
+            }
+            if let Some(schedule) = &mut life.schedule {
+                schedule.dispatched();
             }
             let correlation = life.access.as_ref().and_then(|a| a.correlation());
             let outcome = self
@@ -133,6 +145,7 @@ impl PreparedGateway {
                     life.access.as_mut(),
                 )
                 .await;
+            drop(retry_permit.take());
             let response = match outcome {
                 Ok(response) => response,
                 Err(Error::Timeout(_)) if last_limit.is_some() => {
@@ -165,7 +178,7 @@ impl PreparedGateway {
                 );
             }
             if response.status().is_success() {
-                return Ok(Outcome::Accepted(response));
+                return Ok(Outcome::Accepted(response, winner));
             }
 
             let received = Instant::now();
@@ -199,6 +212,16 @@ impl PreparedGateway {
                     client_headers,
                 )
                 .await;
+            if let Some(run) = &mut life.schedule {
+                run.end_attempt(if temporary {
+                    "temporary_429"
+                } else {
+                    "rejected"
+                });
+            }
+            if temporary && let Some(d) = &mut life.deployment {
+                d.mark_temporary();
+            }
             if !temporary || max_retries == 0 {
                 life.ctx.state.advance(Phase::Failed)?;
                 return Ok(Outcome::Rejected(reply));
@@ -219,7 +242,12 @@ impl PreparedGateway {
                 .max(cooldown);
             let limited = RateLimitedReply::new(reply, hint);
             deadline = deadline.min(received + RETRY_WINDOW);
-            let wait = retry_delay(retries, hint);
+            let cross = life.schedule.as_ref().is_some_and(|s| s.cross());
+            let wait = if cross {
+                Duration::ZERO
+            } else {
+                retry_delay(retries, hint)
+            };
             if retries >= max_retries || wait >= deadline.saturating_duration_since(Instant::now())
             {
                 life.ctx.state.advance(Phase::Failed)?;
@@ -229,51 +257,113 @@ impl PreparedGateway {
                 life.ctx.state.advance(Phase::Failed)?;
                 return Ok(Outcome::Rejected(limited.into_response()));
             };
-            tokio::time::sleep(wait).await;
-            // Limit the retry to the same deployment and go through ordinary admission.
-            let acquire_origin = || route.upstream_admission.acquire(self.upstream_limit);
-            let available = || {
-                route
-                    .portal_channel
-                    .as_ref()
-                    .is_none_or(|channel| channel.available())
-                    && life.access.as_ref().is_none_or(|access| {
-                        access.allows_channel(route.authorization_model(model), route.byok)
-                    })
-            };
-            let admission = if Instant::now() >= deadline || !available() {
-                None
-            } else if let Some(selection) = routing {
-                tokio::time::timeout_at(
-                    deadline,
-                    self.routing.resolve(
-                        selection.entry,
-                        model,
-                        selection.output_cap,
-                        life.routing_identity,
-                        life.manual_channel.as_deref(),
-                        |candidate| candidate == selection.target && available(),
-                        |_| match acquire_origin() {
-                            Ok(origin) => Ok(Some(origin)),
-                            Err(Error::Busy) => Ok(None),
-                            Err(error) => Err(error),
-                        },
-                    ),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .map(|(selection, origin)| (Some(selection.lease), origin))
+            if !cross {
+                tokio::time::sleep(wait).await;
+            }
+            // Tiered retries consume the original validated plan, never re-run the plugin.
+            if let (Some(selected), Some(run)) = (routing, life.schedule.as_mut()) {
+                let eligible = |index: usize| {
+                    let candidate = &self.routes[index];
+                    candidate
+                        .portal_channel
+                        .as_ref()
+                        .is_none_or(|channel| channel.available())
+                        && life.access.as_ref().is_none_or(|a| {
+                            a.allows_channel(candidate.authorization_model(model), candidate.byok)
+                        })
+                };
+                let origin = |index: usize| match self.routes[index]
+                    .upstream_admission
+                    .acquire(self.upstream_limit)
+                {
+                    Ok(p) => Ok(Some(p)),
+                    Err(Error::Busy) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                let admission = if Instant::now() >= deadline {
+                    None
+                } else if cross {
+                    self.routing
+                        .next_domain(
+                            selected.entry,
+                            model,
+                            run,
+                            selected.output_cap,
+                            eligible,
+                            origin,
+                        )
+                        .ok()
+                } else {
+                    self.routing
+                        .admit_pinned(
+                            selected.entry,
+                            model,
+                            selected.target,
+                            selected.output_cap,
+                            eligible,
+                            origin,
+                        )
+                        .ok()
+                };
+                let Some((selection, permit)) = admission else {
+                    life.ctx.state.advance(Phase::Failed)?;
+                    return Ok(Outcome::Rejected(limited.into_response()));
+                };
+                route = &self.routes[selection.route];
+                winner = Some(selection.route);
+                if let Some(o) = &mut life.observation {
+                    o.report.deployment = Some(selection.lease.id());
+                    o.report.upstream_request_id = None;
+                }
+                life._scopes.push(permit);
+                life.deployment = Some(selection.lease);
+                retry_permit = Some(waiter);
             } else {
-                acquire_origin().ok().map(|origin| (None, origin))
-            };
-            drop(waiter);
-            let Some((deployment, origin)) = admission else {
-                life.ctx.state.advance(Phase::Failed)?;
-                return Ok(Outcome::Rejected(limited.into_response()));
-            };
-            life._scopes.push(origin);
-            life.deployment = deployment;
+                // Legacy routing retains its existing binding and selection semantics.
+                let acquire_origin = || route.upstream_admission.acquire(self.upstream_limit);
+                let available = || {
+                    route
+                        .portal_channel
+                        .as_ref()
+                        .is_none_or(|channel| channel.available())
+                        && life.access.as_ref().is_none_or(|access| {
+                            access.allows_channel(route.authorization_model(model), route.byok)
+                        })
+                };
+                let admission = if Instant::now() >= deadline || !available() {
+                    None
+                } else if let Some(selection) = routing {
+                    tokio::time::timeout_at(
+                        deadline,
+                        self.routing.resolve(
+                            selection.entry,
+                            model,
+                            selection.output_cap,
+                            life.routing_identity,
+                            life.manual_channel.as_deref(),
+                            |candidate| candidate == selection.target && available(),
+                            |_| match acquire_origin() {
+                                Ok(origin) => Ok(Some(origin)),
+                                Err(Error::Busy) => Ok(None),
+                                Err(error) => Err(error),
+                            },
+                        ),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|(selection, origin)| (Some(selection.lease), origin))
+                } else {
+                    acquire_origin().ok().map(|origin| (None, origin))
+                };
+                drop(waiter);
+                let Some((deployment, origin)) = admission else {
+                    life.ctx.state.advance(Phase::Failed)?;
+                    return Ok(Outcome::Rejected(limited.into_response()));
+                };
+                life._scopes.push(origin);
+                life.deployment = deployment;
+            }
             if let Some(d) = &mut life.deployment {
                 d.reserve_tokens(
                     upstream_body.as_ref().expect("buffered request"),

@@ -263,7 +263,7 @@ retry = { enabled = true, max_retries = 2 }
 
 目录发布也可在同一条模型记录传入 `retry`。使用 provider/model 简写时，模型条目支持 `{ model = "provider/model", retry = { enabled = true } }` 形式。
 
-只有响应头为 HTTP 429 且错误码可确认为临时限流的普通 HTTP 推理请求才会重发。退避遵守上游 `Retry-After` 和熔断冷却，在同一部署重新通过准入。重试窗口从首次临时限流响应起最多 8 秒，同时受原响应头超时约束。超预算时把限流结果返回给调用方。响应已经开始发送时、持久额度错误和联邦转发请求走原有处理。跨网关调用请在直连模型上游的网关配置，调用方的尝试次数也应计入端到端预算。
+只有响应头为 HTTP 429 且错误码可确认为临时限流的普通 HTTP 推理请求才会重发。默认退避遵守上游 `Retry-After` 和熔断冷却，在同一部署重新通过准入。分层策略可显式启用 [独立额度域切换](docs/routing-scheduler.md)，仅适用于已确认生成前拒绝、相同上游模型和独立账户的静态凭据路由。重试窗口从首次临时限流响应起最多 8 秒，同时受原响应头超时约束。超预算时把限流结果返回给调用方。响应已经开始发送时、持久额度错误和联邦转发请求走原有处理。跨网关调用请在直连模型上游的网关配置，调用方的尝试次数也应计入端到端预算。
 
 两种可选的凭据配置都以精确的 `完整上游 URL#上游模型` 为键，值为凭据引用（CLI 中为环境变量名）。`[upstream_api_key_env]` 替换匹配路由或部署的 `api_key_env`；`[upstream_key_env]` 不替换主密钥，仅为使用静态凭据的 HTTPS OpenAI 上游添加 `X-RestAI-Upstream-Key` 请求头，不适用于 BYOK。
 
@@ -443,11 +443,18 @@ cargo build --locked --release
 
 ## 模型路由、观测与统一计量
 
+**分层调度与流量插件**。显式模型路由可引用 `selector = "restai.tiered_v1"` 的命名策略。按配置顺序尝试各层，同层支持加权无放回排序或加权最少在途。Rust 和隔离的 QuickJS 插件可按授权调整顺序、排除部署、停流或限制重试。旧配置默认不启用。详见[配置和运行边界](docs/routing-scheduler.md)、[插件接口](docs/routing-plugins.md)、[本地灰度配置](src/core/examples/tiered-routing.toml)和[示例脚本](src/core/examples/traffic-canary.js)。
+
+```sh
+cargo run --locked -- --config src/core/examples/tiered-routing.toml --check
+cargo test --locked -p restai-embed --features protocol-openai,javascript --test tiered
+```
+
 新增可选的 API Key + model 渠道绑定：实例级严格 LRU、每请求更新时间、SQLite 持久化、手动渠道及可插拔选择策略。示例为 `src/core/examples/routing-bindings.toml`。
 
 新增编译式 model/deployment 路由、供应商账户共享并发/RPM/TPM、熔断/半开与发送前 fallback；固定维度指标、W3C trace、独立鉴权 metrics、readiness、有界异步报告；三协议文本/函数工具可信计量及无预付费独立 TPM。默认固定上游与关闭观测的路径保留。
 
-可运行示例为 `src/core/examples/gateway.toml`。未知模型不落到隐藏默认上游；已发送的推理请求不自动重放。
+可运行示例为 `src/core/examples/gateway.toml`。未知模型不落到隐藏默认上游；已发送的推理请求默认不重放，显式限流重试规则见上文。
 
 ## 协议覆盖审计
 

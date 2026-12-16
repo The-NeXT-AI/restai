@@ -430,6 +430,7 @@ mod tests {
             server_tool_resources: None,
             access: None,
             observation: None,
+            schedule: None,
             deployment: None,
             ctx,
             filters: vec![Box::new(Finish(finished.clone()))],

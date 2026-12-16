@@ -229,6 +229,7 @@ pub struct Registry {
     modules: HashMap<String, Arc<dyn Module>>,
     http_policies: HashMap<String, Arc<dyn HttpPolicy>>,
     selectors: HashMap<String, Arc<dyn crate::routing::DeploymentSelector>>,
+    pub(crate) traffic: HashMap<String, Arc<dyn crate::routing::TrafficPolicyFactory>>,
     strategies: HashMap<String, Arc<dyn crate::routing::RoutingStrategyFactory>>,
     server_tools: Option<Arc<crate::server_tools::ServerToolsConfig>>,
 }
@@ -313,6 +314,29 @@ impl Registry {
         self.adapters.insert(a.name().to_owned(), a);
         Ok(())
     }
+    pub fn register_traffic_policy(
+        &mut self,
+        factory: Arc<dyn crate::routing::TrafficPolicyFactory>,
+    ) -> Result<()> {
+        let name = factory.name();
+        if name.is_empty()
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            || matches!(
+                name,
+                "weighted" | "least_inflight" | "priority" | "fixed" | "restai.tiered_v1"
+            )
+            || self.traffic.contains_key(name)
+            || self.selectors.contains_key(name)
+            || self.strategies.contains_key(name)
+        {
+            return Err(Error::Config("duplicate or invalid traffic policy".into()));
+        }
+        self.traffic.insert(name.to_owned(), factory);
+        Ok(())
+    }
     pub fn register_selector(
         &mut self,
         selector: Arc<dyn crate::routing::DeploymentSelector>,
@@ -320,6 +344,8 @@ impl Registry {
         let name = selector.name();
         if name.is_empty()
             || matches!(name, "weighted" | "least_inflight" | "priority" | "fixed")
+            || self.traffic.contains_key(name)
+            || name == "restai.tiered_v1"
             || self.selectors.contains_key(name)
             || self.strategies.contains_key(name)
         {
@@ -346,6 +372,8 @@ impl Registry {
         let name = factory.name();
         if name.is_empty()
             || name.len() > 128
+            || self.traffic.contains_key(name)
+            || name == "restai.tiered_v1"
             || matches!(name, "weighted" | "least_inflight" | "priority" | "fixed")
             || self.selectors.contains_key(name)
             || self.strategies.contains_key(name)

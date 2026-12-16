@@ -274,3 +274,41 @@ fn control_metadata_and_secrets_survive_gateway_policy_conversion_and_stay_node_
     assert!(mismatch.apply_portal_catalog(&source).is_err());
     assert!(!mismatch.portal_catalog_applied);
 }
+
+#[test]
+fn tiered_catalog_translates_model_ids_to_stable_channels() {
+    let mut catalog = source();
+    let route = routing(&mut catalog);
+    route.strategy = "restai.tiered_v1".into();
+    route.tiers = vec![
+        CatalogTier {
+            members: vec!["lab/a".into()],
+            balance: "weighted".into(),
+        },
+        CatalogTier {
+            members: vec!["lab/b".into()],
+            balance: "least_inflight".into(),
+        },
+    ];
+    let mut c = config();
+    c.apply_portal_catalog(&catalog).unwrap();
+    c.validate(&crate::plugin::Registry::builtins()).unwrap();
+    let policy = &c.routing.policies[0];
+    let rule = c
+        .routing
+        .models
+        .iter()
+        .find(|m| m.model == "lab/a")
+        .unwrap();
+    assert_eq!(rule.strategy, policy.name);
+    assert_eq!(
+        policy.options["tiers"][0]["members"][0],
+        rule.deployments[1]
+    );
+    assert_eq!(
+        policy.options["tiers"][1]["members"][0],
+        rule.deployments[0]
+    );
+    routing(&mut catalog).tiers[0].members = vec!["lab/b".into()];
+    assert!(catalog.validate().is_err());
+}

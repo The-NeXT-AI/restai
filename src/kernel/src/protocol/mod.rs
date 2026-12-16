@@ -17,11 +17,7 @@ pub use reasoning::ReasoningConfig;
 pub mod openai;
 pub mod operations;
 pub mod realtime;
-#[cfg(any(
-    feature = "protocol-openai",
-    feature = "protocol-anthropic",
-    feature = "protocol-gemini"
-))]
+// Metering uses the format and tool validators even in plugin-only builds.
 mod request_support;
 #[cfg(any(
     feature = "protocol-openai",

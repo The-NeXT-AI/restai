@@ -12,6 +12,8 @@ pub struct ScriptConfig {
     pub protocol: Option<String>,
     /// Register the exported `hooks` object under `name` in route.filters.
     pub filter: bool,
+    /// Register a dedicated, capability-limited routing script instead of hooks.
+    pub routing: Option<Vec<crate::routing::Capability>>,
     /// Active VMs across all workers for this script, fail-fast when full.
     pub max_instances: usize,
     pub memory_limit: usize,
@@ -40,6 +42,7 @@ impl Default for ScriptConfig {
             path: String::new(),
             protocol: None,
             filter: false,
+            routing: None,
             max_instances: 64,
             memory_limit: 16 * 1024 * 1024,
             stack_limit: 256 * 1024,
@@ -106,7 +109,19 @@ impl ScriptConfig {
         if self.name.is_empty()
             || self.name.len() > 128
             || self.path.is_empty()
-            || (!self.filter && self.protocol.is_none())
+            || (!self.filter && self.protocol.is_none() && self.routing.is_none())
+            || self.routing.as_ref().is_some_and(|caps| {
+                self.filter
+                    || self.protocol.is_some()
+                    || self.execution != "isolated"
+                    || !self.network.allow_origins.is_empty()
+                    || !self.allow_env.is_empty()
+                    || !self.filesystem.read_files.is_empty()
+                    || !self.filesystem.write_files.is_empty()
+                    || !caps.contains(&crate::routing::Capability::Order)
+                    || caps.contains(&crate::routing::Capability::Observe)
+                    || caps.iter().enumerate().any(|(i, c)| caps[..i].contains(c))
+            })
             || self
                 .protocol
                 .as_ref()
@@ -170,6 +185,10 @@ impl ScriptConfig {
                 "invalid JavaScript filesystem/environment grants or limits".into(),
             ));
         }
+        // Dedicated routing VMs have no host functions or network request budget.
+        if self.routing.is_some() {
+            return Ok(());
+        }
         let n = &self.network;
         if !(1..=60_000).contains(&n.timeout_ms)
             || !(1..=1024).contains(&n.max_requests)
@@ -221,6 +240,8 @@ mod lazy;
 mod lazy_probe;
 #[cfg(feature = "javascript-profile")]
 mod profile;
+#[cfg(feature = "javascript")]
+mod routing;
 #[cfg(feature = "javascript")]
 mod session;
 #[cfg(feature = "javascript")]
