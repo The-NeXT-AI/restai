@@ -203,7 +203,7 @@ mod native {
         let canonical = GenerateRequest {
             openai_options: None,
             generation_options: Default::default(),
-        reasoning: None,
+            reasoning: None,
             model: "test".into(),
             messages: vec![Message {
                 role: "user".into(),

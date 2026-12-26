@@ -2,7 +2,10 @@
 use crate::{
     Error, Result,
     billing::BillingRecord,
-    protocol::{ProtocolAdapter, RequestMetadata, StreamDecoder, StreamEncoder, compatibility::{self, Conversion}},
+    protocol::{
+        ProtocolAdapter, RequestMetadata, StreamDecoder, StreamEncoder,
+        compatibility::{self, Conversion},
+    },
     sse,
 };
 use bytes::Bytes;
@@ -286,15 +289,22 @@ impl Session {
             let mut conversion = Conversion::default();
             let (metadata, mut request) = if self.compatible() {
                 let mut value: serde_json::Value = crate::json::from_mut_slice(&mut buffer)?;
-                let metadata = self.client.request_metadata(&value, &self.config.client_path)?;
+                let metadata = self
+                    .client
+                    .request_metadata(&value, &self.config.client_path)?;
                 if path.is_some() {
                     value["model"] = serde_json::json!(metadata.model);
                     value["stream"] = serde_json::json!(metadata.stream);
                 }
-                conversion = Conversion::prepare(self.client.name(), Some(self.upstream.name()), &mut value)?;
+                conversion = Conversion::prepare(
+                    self.client.name(),
+                    Some(self.upstream.name()),
+                    &mut value,
+                )?;
                 (metadata, self.client.decode_request(value)?)
             } else {
-                self.client.decode_request_buffer(&mut buffer, &self.config.client_path)?
+                self.client
+                    .decode_request_buffer(&mut buffer, &self.config.client_path)?
             };
             request.stream = self.config.stream.unwrap_or(metadata.stream);
             if let Some(model) = &self.config.upstream_model {
@@ -304,7 +314,8 @@ impl Session {
                 Conversion::adapt_request(self.upstream.name(), &mut request, false);
             }
             self.context = crate::protocol::ResponseContext::new(self.client.name(), &request);
-            let output = crate::json::to_vec(&conversion.finish(self.upstream.encode_request(&request)?)?)?;
+            let output =
+                crate::json::to_vec(&conversion.finish(self.upstream.encode_request(&request)?)?)?;
             (metadata, output)
         };
         if metadata.model.is_empty() || metadata.model.len() > 256 {
@@ -335,7 +346,9 @@ impl Session {
         if stream {
             self.framing = Some(sse::Decoder::new(self.config.limits.max_event_bytes));
             if !self.same_protocol {
-                let decoder = self.upstream.stream_decoder(self.config.limits.max_event_bytes);
+                let decoder = self
+                    .upstream
+                    .stream_decoder(self.config.limits.max_event_bytes);
                 self.decoder = Some(if self.compatible() {
                     compatibility::decoder(decoder, self.upstream.name())
                 } else {

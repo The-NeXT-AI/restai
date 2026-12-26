@@ -9,21 +9,32 @@ pub(crate) fn token_counts(usage: Ref<'_>) -> Result<(Option<u64>, Option<u64>)>
         let base = crate::billing::count(usage, base)?;
         let inferred = base.is_none() && extra > 0;
         if inferred && total.is_none() {
-            return Err(crate::Error::Protocol("incomplete Gemini billable counter".into()));
+            return Err(crate::Error::Protocol(
+                "incomplete Gemini billable counter".into(),
+            ));
         }
-        let amount = base.or(inferred.then_some(0)).map(|n| {
-            n.checked_add(extra)
-                .ok_or(crate::Error::Limit("provider usage overflow"))
-        }).transpose()?;
+        let amount = base
+            .or(inferred.then_some(0))
+            .map(|n| {
+                n.checked_add(extra)
+                    .ok_or(crate::Error::Limit("provider usage overflow"))
+            })
+            .transpose()?;
         Ok((amount, inferred))
     };
     let (input, implicit_input) = add("promptTokenCount", "toolUsePromptTokenCount")?;
     let (output, implicit_output) = add("candidatesTokenCount", "thoughtsTokenCount")?;
     match (input, output, total) {
-        (Some(i), Some(o), Some(total)) if i.checked_add(o) != Some(total) =>
-            return Err(crate::Error::Protocol("inconsistent Gemini total usage".into())),
-        (None, _, _) | (_, None, _) if implicit_input || implicit_output =>
-            return Err(crate::Error::Protocol("incomplete Gemini billable counter".into())),
+        (Some(i), Some(o), Some(total)) if i.checked_add(o) != Some(total) => {
+            return Err(crate::Error::Protocol(
+                "inconsistent Gemini total usage".into(),
+            ));
+        }
+        (None, _, _) | (_, None, _) if implicit_input || implicit_output => {
+            return Err(crate::Error::Protocol(
+                "incomplete Gemini billable counter".into(),
+            ));
+        }
         _ => {}
     }
     Ok((input, output))

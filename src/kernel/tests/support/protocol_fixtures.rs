@@ -96,7 +96,9 @@ pub fn snapshot(deltas: Vec<Delta>) -> Snapshot {
                 out.usage = usage;
             }
             Delta::Text(t) => out.text.push_str(&t),
-            Delta::ToolStart { index, id, name, .. } => {
+            Delta::ToolStart {
+                index, id, name, ..
+            } => {
                 assert!(calls.insert(index, (id, name, String::new())).is_none());
             }
             Delta::ToolArguments { index, json } => calls

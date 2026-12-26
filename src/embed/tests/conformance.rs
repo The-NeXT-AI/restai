@@ -208,9 +208,24 @@ async fn unsupported_semantics_never_dispatch_upstream() {
             json!({"type":"enabled","budget_tokens":0}),
         ),
         ("anthropic", "openai", "safeguards", json!({"enabled":true})),
-        ("gemini", "openai", "cached_content", json!("cachedContents/private")),
-        ("openai", "openai-responses", "max_completion_tokens", json!(8)),
-        ("gemini-interactions", "openai", "previous_interaction_id", json!("private")),
+        (
+            "gemini",
+            "openai",
+            "cached_content",
+            json!("cachedContents/private"),
+        ),
+        (
+            "openai",
+            "openai-responses",
+            "max_completion_tokens",
+            json!(8),
+        ),
+        (
+            "gemini-interactions",
+            "openai",
+            "previous_interaction_id",
+            json!("private"),
+        ),
         (
             "gemini-interactions",
             "anthropic",
@@ -594,15 +609,24 @@ async fn default_sonnet_routes_support_text_streaming_and_parallel_tools() {
 #[tokio::test]
 async fn conversion_delivers_controls_to_the_actual_upstream() {
     for (client, target, input, expected) in [
-        ("openai-responses", "openai",
+        (
+            "openai-responses",
+            "openai",
             json!({"model":"m","input":"test","store":true,"stream_options":{"include_obfuscation":true}}),
-            json!({"store":false,"messages":[{"role":"user","content":"test"}]})),
-        ("openai", "openai-responses",
+            json!({"store":false,"messages":[{"role":"user","content":"test"}]}),
+        ),
+        (
+            "openai",
+            "openai-responses",
             json!({"model":"m","messages":[{"role":"user","content":"test"}],"store":false,"logprobs":true,"top_logprobs":2,"prompt_cache_key":"prefix","prompt_cache_options":{"mode":"explicit","ttl":"30m"},"service_tier":"flex"}),
-            json!({"include":["message.output_text.logprobs"],"store":false,"top_logprobs":2,"prompt_cache_key":"prefix","prompt_cache_options":{"mode":"explicit","ttl":"30m"},"service_tier":"flex"})),
-        ("gemini", "gemini-interactions",
+            json!({"include":["message.output_text.logprobs"],"store":false,"top_logprobs":2,"prompt_cache_key":"prefix","prompt_cache_options":{"mode":"explicit","ttl":"30m"},"service_tier":"flex"}),
+        ),
+        (
+            "gemini",
+            "gemini-interactions",
             json!({"contents":[{"role":"user","parts":[{"text":"test"}]}],"serviceTier":"standard","safetySettings":[{"category":"HARM_CATEGORY_HARASSMENT","threshold":"BLOCK_ONLY_HIGH"}],"generationConfig":{"seed":-1,"thinkingConfig":{"thinkingLevel":"HIGH","includeThoughts":true}}}),
-            json!({"service_tier":"standard","safety_settings":[{"type":"harassment","threshold":"block_only_high"}],"generation_config":{"seed":-1,"thinking_level":"high","thinking_summaries":"auto"}})),
+            json!({"service_tier":"standard","safety_settings":[{"type":"harassment","threshold":"block_only_high"}],"generation_config":{"seed":-1,"thinking_level":"high","thinking_summaries":"auto"}}),
+        ),
     ] {
         let server = mock(move |r| {
             let expected = expected.clone();
@@ -612,12 +636,17 @@ async fn conversion_delivers_controls_to_the_actual_upstream() {
                 for (key, value) in expected.as_object().unwrap() {
                     assert_eq!(&wire[key], value, "{target} {key}");
                 }
-                Response::builder().header("content-type", "application/json")
-                    .body(json_body(fixture(target)["response"].clone())).unwrap()
+                Response::builder()
+                    .header("content-type", "application/json")
+                    .body(json_body(fixture(target)["response"].clone()))
+                    .unwrap()
             }
-        }).await;
+        })
+        .await;
         let gateway = build_for(client, target, &server.url, false).await;
-        let response = gateway.handle(request_at(&path(client, false), input)).await;
+        let response = gateway
+            .handle(request_at(&path(client, false), input))
+            .await;
         let status = response.status();
         assert_eq!(status, StatusCode::OK, "{client}: {}", text(response).await);
     }
@@ -642,7 +671,9 @@ async fn gpt6_local_stop_cuts_text_without_sending_unsupported_stop() {
         let g = EmbeddedGateway::builder(cfg)
             .registry(plugin::Registry::builtins())
             .auth(AuthPolicy::HostManaged)
-            .build().await.unwrap();
+            .build()
+            .await
+            .unwrap();
         let req = json!({"model":"alias","messages":[{"role":"user","content":"hi"}],
             "stop_sequences":["<end>"],"max_tokens":32});
         let response = g.handle(request_at("/custom", req)).await;
@@ -657,7 +688,7 @@ async fn gpt6_local_stop_cuts_text_without_sending_unsupported_stop() {
 #[tokio::test]
 async fn gateway_local_stop_preserves_visible_logprobs_and_full_usage_in_json_and_sse() {
     use protocol::{Delta, StopReason, Usage};
-    for stream in [false,true] {
+    for stream in [false, true] {
         let server = mock(move |r| async move {
             let raw = r.into_body().collect().await.unwrap().to_bytes();
             let input: Value = serde_json::from_slice(&raw).unwrap();
@@ -682,24 +713,55 @@ async fn gateway_local_stop_preserves_visible_logprobs_and_full_usage_in_json_an
                     "logprobs":[token("好"),token("结束"),token("private")]}]}],"usage":{"input_tokens":4,"output_tokens":4,"total_tokens":8}})))
             }
         }).await;
-        let g=build_for("openai","openai-responses",&server.url,stream).await;
-        let req=json!({"model":"alias","messages":[{"role":"user","content":"hi"}],"stream":stream,
+        let g = build_for("openai", "openai-responses", &server.url, stream).await;
+        let req = json!({"model":"alias","messages":[{"role":"user","content":"hi"}],"stream":stream,
             "stop":"结束","logprobs":true,"top_logprobs":2,"max_tokens":80});
-        let mut req=req;
-        if stream { req["stream_options"]=json!({"include_usage":true}); }
-        let response=g.handle(request_at(&path("openai",stream),req)).await;
-        let status=response.status();
-        let raw=text(response).await;
-        assert_eq!(status,StatusCode::OK,"{raw}");
-        assert!(!raw.contains("private") && !raw.contains('结') && !raw.contains('束'),"{raw}");
+        let mut req = req;
+        if stream {
+            req["stream_options"] = json!({"include_usage":true});
+        }
+        let response = g.handle(request_at(&path("openai", stream), req)).await;
+        let status = response.status();
+        let raw = text(response).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert!(
+            !raw.contains("private") && !raw.contains('结') && !raw.contains('束'),
+            "{raw}"
+        );
         let items: Vec<Value> = if stream {
-            parse_chunks([raw.as_bytes()]).unwrap().into_iter().filter(|e|e.data.as_ref()!=b"[DONE]")
-                .map(|e|serde_json::from_slice(&e.data).unwrap()).collect()
-        } else { vec![serde_json::from_str(&raw).unwrap()] };
-        let visible=items.iter().find(|v|v["choices"][0]["logprobs"]["content"].is_array()).unwrap();
-        assert_eq!(visible["choices"][0]["logprobs"]["content"][0]["token"],"好");
-        assert_eq!(visible["choices"][0]["logprobs"]["content"].as_array().unwrap().len(),1);
-        assert!(items.iter().any(|v|v["usage"]["completion_tokens"]==4),"{raw}");
-        assert!(items.iter().any(|v|v["choices"][0]["finish_reason"]=="stop"),"{raw}");
+            parse_chunks([raw.as_bytes()])
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.data.as_ref() != b"[DONE]")
+                .map(|e| serde_json::from_slice(&e.data).unwrap())
+                .collect()
+        } else {
+            vec![serde_json::from_str(&raw).unwrap()]
+        };
+        let visible = items
+            .iter()
+            .find(|v| v["choices"][0]["logprobs"]["content"].is_array())
+            .unwrap();
+        assert_eq!(
+            visible["choices"][0]["logprobs"]["content"][0]["token"],
+            "好"
+        );
+        assert_eq!(
+            visible["choices"][0]["logprobs"]["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            items.iter().any(|v| v["usage"]["completion_tokens"] == 4),
+            "{raw}"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|v| v["choices"][0]["finish_reason"] == "stop"),
+            "{raw}"
+        );
     }
 }

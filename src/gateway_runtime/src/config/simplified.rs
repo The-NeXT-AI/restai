@@ -36,7 +36,9 @@ fn invalid(message: impl Into<String>) -> Error {
 
 /// Normalize endpoint/model API-key overrides into ordinary channel references.
 pub(super) fn apply_upstream_key_overrides(value: &mut Value) -> Result<()> {
-    let root = value.as_object_mut().expect("validated configuration table");
+    let root = value
+        .as_object_mut()
+        .expect("validated configuration table");
     let Some(overrides) = root.remove("upstream_api_key_env") else {
         return Ok(());
     };
@@ -46,16 +48,27 @@ pub(super) fn apply_upstream_key_overrides(value: &mut Value) -> Result<()> {
     }
     let apply = |entries: Option<&mut Value>, url_field: &str, model_field: &str| {
         for channel in entries.and_then(Value::as_array_mut).into_iter().flatten() {
-            let Some(channel) = channel.as_object_mut() else { continue };
-            let Some(url) = channel.get(url_field).and_then(Value::as_str) else { continue };
-            let Some(model) = channel.get(model_field).and_then(Value::as_str) else { continue };
+            let Some(channel) = channel.as_object_mut() else {
+                continue;
+            };
+            let Some(url) = channel.get(url_field).and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(model) = channel.get(model_field).and_then(Value::as_str) else {
+                continue;
+            };
             if let Some(reference) = overrides.get(&format!("{url}#{model}")) {
                 channel.insert("api_key_env".into(), json!(reference));
             }
         }
     };
     apply(root.get_mut("routes"), "upstream_url", "upstream_model");
-    apply(root.get_mut("routing").and_then(|routing| routing.get_mut("deployments")), "url", "model");
+    apply(
+        root.get_mut("routing")
+            .and_then(|routing| routing.get_mut("deployments")),
+        "url",
+        "model",
+    );
     Ok(())
 }
 
@@ -267,7 +280,9 @@ pub(super) fn expand(value: &mut Value) -> Result<()> {
             .as_object_mut()
             .ok_or_else(|| invalid("federation deployment_providers must be a table"))?;
         for (reference, deployment) in generated {
-            let (provider, _) = reference.split_once('/').expect("validated model reference");
+            let (provider, _) = reference
+                .split_once('/')
+                .expect("validated model reference");
             providers.insert(deployment.id, json!(provider));
         }
     }

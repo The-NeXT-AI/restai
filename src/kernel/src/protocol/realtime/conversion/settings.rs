@@ -77,24 +77,39 @@ fn schema(mut value: Value, depth: usize) -> Result<Value> {
 }
 impl RealtimeBridge {
     pub(super) fn openai_setup(&mut self, mut session: Value) -> Result<Value> {
-        if !self.strict_conversion && let Some(obj) = session.as_object_mut() {
+        if !self.strict_conversion
+            && let Some(obj) = session.as_object_mut()
+        {
             for key in ["temperature", "top_p", "metadata", "include", "tracing"] {
                 obj.remove(key);
             }
             if let Some(modes) = obj.get_mut("output_modalities")
-                && (*modes == json!(["audio","text"]) || *modes == json!(["text","audio"]))
+                && (*modes == json!(["audio", "text"]) || *modes == json!(["text", "audio"]))
             {
                 *modes = json!(["audio"]);
             }
-            if let Some(input) = session.pointer_mut("/audio/input").and_then(Value::as_object_mut) {
+            if let Some(input) = session
+                .pointer_mut("/audio/input")
+                .and_then(Value::as_object_mut)
+            {
                 input.remove("noise_reduction");
                 input.remove("transcription");
             }
-            if let Some(output) = session.pointer_mut("/audio/output").and_then(Value::as_object_mut) {
-                if output.get("speed").and_then(Value::as_f64).is_some_and(|v| v > 0.0) {
+            if let Some(output) = session
+                .pointer_mut("/audio/output")
+                .and_then(Value::as_object_mut)
+            {
+                if output
+                    .get("speed")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|v| v > 0.0)
+                {
                     output.remove("speed");
                 }
-                if output.get("voice").is_some_and(|v| v.is_string() || v.is_null()) {
+                if output
+                    .get("voice")
+                    .is_some_and(|v| v.is_string() || v.is_null())
+                {
                     output.remove("voice");
                 }
             }
@@ -120,10 +135,16 @@ impl RealtimeBridge {
             return reject("realtime model/type is fixed");
         }
         if session["max_output_tokens"] == "inf" {
-            if self.setup && self.output_limit.is_none() && self.source_session.get("max_output_tokens").is_some() {
+            if self.setup
+                && self.output_limit.is_none()
+                && self.source_session.get("max_output_tokens").is_some()
+            {
                 return reject("Gemini Live configuration is immutable after setup");
             }
-            session.as_object_mut().expect("validated session").remove("max_output_tokens");
+            session
+                .as_object_mut()
+                .expect("validated session")
+                .remove("max_output_tokens");
         }
         if let Some(limit) = self.output_limit {
             let requested = session
@@ -150,7 +171,15 @@ impl RealtimeBridge {
             fields(audio, &["input", "output"])?;
         }
         if let Some(input) = audio.get("input") {
-            fields(input, &["format", "turn_detection", "noise_reduction", "transcription"])?;
+            fields(
+                input,
+                &[
+                    "format",
+                    "turn_detection",
+                    "noise_reduction",
+                    "transcription",
+                ],
+            )?;
             if !input["noise_reduction"].is_null() || !input["transcription"].is_null() {
                 return reject("input noise reduction and transcription require native Realtime");
             }
@@ -241,8 +270,14 @@ impl RealtimeBridge {
         if self.setup {
             return reject("Gemini setup is allowed once");
         }
-        if !self.strict_conversion && let Some(obj) = setup.as_object_mut() {
-            for key in ["inputAudioTranscription", "outputAudioTranscription", "proactivity"] {
+        if !self.strict_conversion
+            && let Some(obj) = setup.as_object_mut()
+        {
+            for key in [
+                "inputAudioTranscription",
+                "outputAudioTranscription",
+                "proactivity",
+            ] {
                 obj.remove(key);
             }
         }
@@ -265,17 +300,32 @@ impl RealtimeBridge {
             .get("generationConfig")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        if !self.strict_conversion && let Some(obj) = config.as_object_mut() {
-            for key in ["temperature", "topK", "topP", "seed", "presencePenalty", "frequencyPenalty",
-                "thinkingConfig", "speechConfig", "enableAffectiveDialog"] {
+        if !self.strict_conversion
+            && let Some(obj) = config.as_object_mut()
+        {
+            for key in [
+                "temperature",
+                "topK",
+                "topP",
+                "seed",
+                "presencePenalty",
+                "frequencyPenalty",
+                "thinkingConfig",
+                "speechConfig",
+                "enableAffectiveDialog",
+            ] {
                 obj.remove(key);
             }
             if let Some(modes) = obj.get_mut("responseModalities")
-                && (*modes == json!(["AUDIO","TEXT"]) || *modes == json!(["TEXT","AUDIO"]))
+                && (*modes == json!(["AUDIO", "TEXT"]) || *modes == json!(["TEXT", "AUDIO"]))
             {
                 *modes = json!(["AUDIO"]);
             }
-            if obj.get("candidateCount").and_then(Value::as_u64).is_some_and(|n| n > 1) {
+            if obj
+                .get("candidateCount")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 1)
+            {
                 obj.remove("candidateCount");
             }
         }
@@ -340,8 +390,11 @@ impl RealtimeBridge {
                 .as_array()
                 .ok_or_else(|| Error::Invalid("tools must be an array".into()))?
             {
-                if !self.strict_conversion && group.get("functionDeclarations").is_none()
-                    && ["googleSearch", "codeExecution", "urlContext"].iter().any(|k| group.get(*k).is_some())
+                if !self.strict_conversion
+                    && group.get("functionDeclarations").is_none()
+                    && ["googleSearch", "codeExecution", "urlContext"]
+                        .iter()
+                        .any(|k| group.get(*k).is_some())
                 {
                     continue;
                 }

@@ -136,28 +136,52 @@ impl RealtimeBridge {
                     return reject("one translated response may run at a time");
                 }
                 let mut response = v.get("response").cloned().unwrap_or_else(|| json!({}));
-                if !self.strict_conversion && let Some(obj) = response.as_object_mut() {
+                if !self.strict_conversion
+                    && let Some(obj) = response.as_object_mut()
+                {
                     for key in ["temperature", "top_p", "metadata", "include"] {
                         obj.remove(key);
                     }
                 }
-                fields(&response, &["max_output_tokens", "output_modalities", "conversation", "instructions", "tool_choice"])?;
+                fields(
+                    &response,
+                    &[
+                        "max_output_tokens",
+                        "output_modalities",
+                        "conversation",
+                        "instructions",
+                        "tool_choice",
+                    ],
+                )?;
                 if response.get("conversation").is_some_and(|v| v != "auto") {
                     return reject("out-of-band responses require native Realtime");
                 }
-                for (key, default) in [("output_modalities", json!(["audio"])), ("instructions", Value::Null), ("tool_choice", json!("auto"))] {
-                    if response.get(key).is_some_and(|v| v != self.source_session.get(key).unwrap_or(&default)) {
+                for (key, default) in [
+                    ("output_modalities", json!(["audio"])),
+                    ("instructions", Value::Null),
+                    ("tool_choice", json!("auto")),
+                ] {
+                    if response
+                        .get(key)
+                        .is_some_and(|v| v != self.source_session.get(key).unwrap_or(&default))
+                    {
                         return reject("response parameters differ from immutable Gemini setup");
                     }
                 }
                 if let Some(cap) = response.get("max_output_tokens") {
-                    let effective = if cap == "inf" { self.output_limit } else {
-                        let value = cap.as_u64().filter(|v| *v > 0)
+                    let effective = if cap == "inf" {
+                        self.output_limit
+                    } else {
+                        let value = cap
+                            .as_u64()
+                            .filter(|v| *v > 0)
                             .ok_or_else(|| Error::Invalid("invalid max_output_tokens".into()))?;
                         Some(value.min(self.output_limit.unwrap_or(u64::MAX)))
                     };
                     if self.source_session["max_output_tokens"].as_u64() != effective {
-                        return reject("per-response cap differs from immutable Gemini setup; set session max_output_tokens first");
+                        return reject(
+                            "per-response cap differs from immutable Gemini setup; set session max_output_tokens first",
+                        );
                     }
                 }
                 if !self.tools.is_empty() {

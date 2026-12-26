@@ -87,12 +87,14 @@ impl CountEndpoint {
             return Err(Error::Invalid("count request must be a JSON object".into()));
         }
         if let Some(model) = &self.model {
-            if body
-                .as_object()
-                .expect("validated object")
-                .keys()
-                .any(|k| !["contents", "generateContentRequest", "generate_content_request"].contains(&k.as_str()))
-            {
+            if body.as_object().expect("validated object").keys().any(|k| {
+                ![
+                    "contents",
+                    "generateContentRequest",
+                    "generate_content_request",
+                ]
+                .contains(&k.as_str())
+            }) {
                 return Err(Error::Unsupported(
                     "Gemini count body accepts contents or generateContentRequest only".into(),
                 ));
@@ -147,7 +149,10 @@ fn decode_model(model: &str) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| Error::Invalid("invalid model UTF-8".into()))
 }
 fn google_request(body: &Value) -> Result<Option<&Value>> {
-    match (body.get("generateContentRequest"), body.get("generate_content_request")) {
+    match (
+        body.get("generateContentRequest"),
+        body.get("generate_content_request"),
+    ) {
         (Some(_), Some(_)) => Err(Error::Invalid("duplicate generateContentRequest".into())),
         (camel, snake) => Ok(camel.or(snake)),
     }
@@ -210,7 +215,9 @@ pub fn upstream_request_with_policy(
     let mut body = if source == wire {
         if source == CountProtocol::Gemini {
             google_request(value)?.unwrap_or(value).clone()
-        } else { value.clone() }
+        } else {
+            value.clone()
+        }
     } else {
         let mut input;
         let mut conversion = super::compatibility::Conversion::default();
@@ -222,7 +229,11 @@ pub fn upstream_request_with_policy(
             } else {
                 value.clone()
             };
-            conversion = super::compatibility::Conversion::prepare(source.name(), Some(wire.name()), &mut input)?;
+            conversion = super::compatibility::Conversion::prepare(
+                source.name(),
+                Some(wire.name()),
+                &mut input,
+            )?;
             &input
         };
         let mut request = canonical(source, value, model)?;
@@ -235,7 +246,9 @@ pub fn upstream_request_with_policy(
         request.openai_options = None;
         request.stop.clear();
         for message in &mut request.messages {
-            message.content.retain(|c| !matches!(c, super::Content::CacheBreakpoint { .. }));
+            message
+                .content
+                .retain(|c| !matches!(c, super::Content::CacheBreakpoint { .. }));
         }
         request.max_tokens = (wire == CountProtocol::Anthropic).then_some(1);
         conversion.finish(super::builtin_adapter(wire.name())?.encode_request(&request)?)?

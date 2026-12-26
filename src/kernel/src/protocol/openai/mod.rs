@@ -7,7 +7,9 @@ mod stream;
 
 fn google_tool_signature(call: crate::json::Ref<'_>) -> crate::Result<Option<String>> {
     super::model::request::thought_signature(
-        call.at("extra_content").at("google").at("thought_signature"),
+        call.at("extra_content")
+            .at("google")
+            .at("thought_signature"),
     )
 }
 fn attach_google_tool_signature(call: &mut serde_json::Value, signature: Option<&str>) {

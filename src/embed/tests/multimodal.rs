@@ -363,9 +363,14 @@ async fn gemini_speech_converts_inline_pcm_to_wav() {
     let out = bytes(response).await;
     assert_eq!(&out[..4], b"RIFF");
     assert_eq!(&out[44..], b"\x01\0\x02\0");
-    let response = g.handle(request_at("/custom", json!({
-        "input":"speak","voice":"target-voice","sample_rate":48000
-    }))).await;
+    let response = g
+        .handle(request_at(
+            "/custom",
+            json!({
+                "input":"speak","voice":"target-voice","sample_rate":48000
+            }),
+        ))
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "audio/wav");
     let out = bytes(response).await;

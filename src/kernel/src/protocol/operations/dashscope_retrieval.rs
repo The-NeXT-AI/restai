@@ -66,10 +66,15 @@ pub(super) fn embed_request(input: &Value, model: &str) -> Result<Value> {
 }
 
 pub(super) fn embed_response(value: &Value, model: &str, request: &Value) -> Result<Value> {
-    let vectors = value["output"]["embeddings"].as_array().ok_or_else(bad_response)?;
+    let vectors = value["output"]["embeddings"]
+        .as_array()
+        .ok_or_else(bad_response)?;
     let mut batch = super::embeddings::Batch::new(request, vectors.len())?;
     for vector in vectors {
-        let index = vector["index"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(bad_response)?;
+        let index = vector["index"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(bad_response)?;
         if vector.get("type").is_some_and(|kind| kind != "text") {
             return Err(bad_response());
         }
@@ -91,16 +96,31 @@ pub(super) fn embed_response(value: &Value, model: &str, request: &Value) -> Res
 pub(super) fn rerank_request(input: &Value, model: &str) -> Result<Value> {
     fields(
         input,
-        &["model", "query", "documents", "top_n", "return_documents", "priority", "relevant_spans", "max_tokens_per_doc"],
+        &[
+            "model",
+            "query",
+            "documents",
+            "top_n",
+            "return_documents",
+            "priority",
+            "relevant_spans",
+            "max_tokens_per_doc",
+        ],
     )?;
     if !input["priority"].is_null() && input["priority"] != 0 {
-        return Err(Error::Unsupported("Cohere priority requires native scheduling".into()));
+        return Err(Error::Unsupported(
+            "Cohere priority requires native scheduling".into(),
+        ));
     }
     if !input["max_tokens_per_doc"].is_null() {
-        return Err(Error::Unsupported("max_tokens_per_doc requires the Cohere tokenizer".into()));
+        return Err(Error::Unsupported(
+            "max_tokens_per_doc requires the Cohere tokenizer".into(),
+        ));
     }
     if !input["relevant_spans"].is_null() && input["relevant_spans"] != json!({"enabled":false}) {
-        return Err(Error::Unsupported("relevant_spans requires model attribution".into()));
+        return Err(Error::Unsupported(
+            "relevant_spans requires model attribution".into(),
+        ));
     }
     let query = input["query"]
         .as_str()
@@ -163,13 +183,20 @@ pub(super) fn rerank_response(value: &Value, request: &Value) -> Result<Value> {
     }
     let mut response = json!({"results":results});
     if let Some(top) = request["top_n"].as_u64() {
-        response["results"].as_array_mut().unwrap().truncate(usize::try_from(top).unwrap_or(usize::MAX));
+        response["results"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(usize::try_from(top).unwrap_or(usize::MAX));
     }
     for result in response["results"].as_array_mut().unwrap() {
         if request["return_documents"] == true {
             let index = result["index"].as_u64().unwrap() as usize;
             let doc = request["documents"].get(index).ok_or_else(bad_response)?;
-            result["document"] = if doc.is_string() { json!({"text":doc}) } else { doc.clone() };
+            result["document"] = if doc.is_string() {
+                json!({"text":doc})
+            } else {
+                doc.clone()
+            };
         } else {
             result.as_object_mut().unwrap().remove("document");
         }

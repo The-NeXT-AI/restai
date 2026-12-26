@@ -76,12 +76,18 @@ fn edit_request(v: &Value, source: Format, model: &str) -> Result<Value> {
                 "size",
                 "response_format",
                 "stream",
-                "background", "output_format", "partial_images", "store",
-                "quality", "moderation",
+                "background",
+                "output_format",
+                "partial_images",
+                "store",
+                "quality",
+                "moderation",
             ],
         )?;
         image_options::check_defaults(v, true)?;
-        if v.get("response_format").is_some_and(|f| !f.is_null() && f != "b64_json") {
+        if v.get("response_format")
+            .is_some_and(|f| !f.is_null() && f != "b64_json")
+        {
             return Err(unsupported("image edits require inline results"));
         }
         let config = image_options::to_google(v, model, true)?;
@@ -102,9 +108,7 @@ fn edit_request(v: &Value, source: Format, model: &str) -> Result<Value> {
             parts.push(crate::protocol::media::encode_gemini(&media)?);
         }
         parts.push(json!({"text":text(v,"prompt")?}));
-        return Ok(
-            json!({"contents":[{"role":"user","parts":parts}],"generationConfig":config}),
-        );
+        return Ok(json!({"contents":[{"role":"user","parts":parts}],"generationConfig":config}));
     }
     fields(v, &["contents", "generationConfig", "model"])?;
     let mut body = image_options::from_google(v, model, Format::Openai, true)?;
@@ -179,7 +183,9 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
     }
     let normalized = if source.format == Format::Gemini {
         super::super::google_fields::normalized(crate::json::Ref::Compat(v))?
-    } else { None };
+    } else {
+        None
+    };
     let v = normalized.as_ref().unwrap_or(v);
     if source.operation == Operation::ImageEdit || target.operation == Operation::ImageEdit {
         return edit_request(v, source.format, model);
@@ -194,19 +200,40 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
         Operation::ImageGenerate => {
             let mut google_options = None;
             if source.format == Format::Openai {
-                fields(v, &["model", "prompt", "n", "size", "response_format", "output_format",
-                    "quality", "moderation", "partial_images", "stream", "background", "store"])?;
+                fields(
+                    v,
+                    &[
+                        "model",
+                        "prompt",
+                        "n",
+                        "size",
+                        "response_format",
+                        "output_format",
+                        "quality",
+                        "moderation",
+                        "partial_images",
+                        "stream",
+                        "background",
+                        "store",
+                    ],
+                )?;
                 image_options::check_defaults(v, false)?;
                 if v.get("response_format")
                     .is_some_and(|f| !f.is_null() && f != "url" && f != "b64_json")
                 {
                     return Err(unsupported("invalid image response_format"));
                 }
-                if v.get("n").is_some_and(|n| !n.is_null() && n.as_u64().is_none()) {
+                if v.get("n")
+                    .is_some_and(|n| !n.is_null() && n.as_u64().is_none())
+                {
                     return Err(Error::Invalid("image n must be integer".into()));
                 }
-                if target.format != Format::Gemini && (v.get("size").is_some_and(|v| !v.is_null() && v != "auto")
-                    || !v["output_format"].is_null() || v.get("background").is_some_and(|b| !b.is_null() && b != "auto")) {
+                if target.format != Format::Gemini
+                    && (v.get("size").is_some_and(|v| !v.is_null() && v != "auto")
+                        || !v["output_format"].is_null()
+                        || v.get("background")
+                            .is_some_and(|b| !b.is_null() && b != "auto"))
+                {
                     return Err(unsupported("image size has no exact cross-model mapping"));
                 }
             } else if source.format == Format::Imagen {
@@ -277,7 +304,16 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
         }
         Operation::Embeddings => {
             if source.format == Format::Openai {
-                fields(v, &["model", "input", "encoding_format", "input_type", "dimensions"])?;
+                fields(
+                    v,
+                    &[
+                        "model",
+                        "input",
+                        "encoding_format",
+                        "input_type",
+                        "dimensions",
+                    ],
+                )?;
                 super::embeddings::encoding(v)?;
                 let input = &v["input"];
                 let texts = if input.is_string() {
@@ -294,11 +330,18 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
                     ));
                 }
                 let input_type = text(v, "input_type")?;
-                if !matches!(input_type.as_str(), "search_document" | "search_query" | "classification" | "clustering") {
-                    return Err(Error::Invalid("explicit Cohere text input_type required".into()));
+                if !matches!(
+                    input_type.as_str(),
+                    "search_document" | "search_query" | "classification" | "clustering"
+                ) {
+                    return Err(Error::Invalid(
+                        "explicit Cohere text input_type required".into(),
+                    ));
                 }
                 if texts.is_empty() || texts.len() > 96 || texts.iter().any(|s| s == "") {
-                    return Err(Error::Invalid("Cohere expects 1 to 96 nonempty texts".into()));
+                    return Err(Error::Invalid(
+                        "Cohere expects 1 to 96 nonempty texts".into(),
+                    ));
                 }
                 let mut request = json!({"model":model,"texts":texts,"input_type":input_type,"embedding_types":["float"]});
                 if let Some(dimensions) = v.get("dimensions").filter(|v| !v.is_null()) {
@@ -356,7 +399,8 @@ pub fn convert_json_response(
                                     Some("webp") => "image/webp",
                                     None | Some("png") => "image/png",
                                     _ => return Err(unsupported("non-raster image output")),
-                                }.into(),
+                                }
+                                .into(),
                                 source: MediaSource::Base64 { data: data.into() },
                                 filename: None,
                                 detail: None,
@@ -438,7 +482,9 @@ pub fn convert_json_response(
                         if let Some(format) = request["output_format"].as_str()
                             && m.mime_type.strip_prefix("image/") != Some(format)
                         {
-                            return Err(Error::Protocol("image MIME type differs from output_format".into()));
+                            return Err(Error::Protocol(
+                                "image MIME type differs from output_format".into(),
+                            ));
                         }
                         data.push(match &m.source{MediaSource::Base64{data} if !urls=>json!({"b64_json":data}),MediaSource::Url{url} if urls=>json!({"url":url}),_=>return Err(unsupported("asset storage/fetch is required to change URL/base64 response format"))});
                     }
@@ -537,7 +583,9 @@ pub fn speech_bytes(v: &Value, max: usize, wav: bool) -> Result<Vec<u8>> {
             let media = Media {
                 kind: MediaKind::Audio,
                 mime_type: mime,
-                source: MediaSource::Base64 { data: text(a, "data")? },
+                source: MediaSource::Base64 {
+                    data: text(a, "data")?,
+                },
                 filename: None,
                 detail: None,
             };

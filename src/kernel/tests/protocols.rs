@@ -382,8 +382,12 @@ fn anthropic_target_resolves_tool_constraints_and_missing_token_limit() {
     v.as_object_mut().unwrap().remove("max_tokens");
     v["tools"][0]["function"]["strict"] = json!(true);
     v["parallel_tool_calls"] = json!(false);
-    let r = BuiltinAdapter(WireProtocol::Openai).decode_request(v).unwrap();
-    let wire = BuiltinAdapter(WireProtocol::Anthropic).encode_request(&r).unwrap();
+    let r = BuiltinAdapter(WireProtocol::Openai)
+        .decode_request(v)
+        .unwrap();
+    let wire = BuiltinAdapter(WireProtocol::Anthropic)
+        .encode_request(&r)
+        .unwrap();
     assert_eq!(wire["max_tokens"], 4096);
     assert_eq!(wire["tools"][0]["strict"], true);
     assert_eq!(wire["tool_choice"]["disable_parallel_tool_use"], true);
@@ -640,7 +644,10 @@ fn malformed_tool_schema_and_usage_flags_are_rejected() {
     let mut v = request();
     v["tools"][0]["function"]["parameters"] = json!(null);
     let chat = BuiltinAdapter(WireProtocol::Openai);
-    assert_eq!(chat.decode_request(v.clone()).unwrap().tools[0].parameters, json!({"type":"object","properties":{}}));
+    assert_eq!(
+        chat.decode_request(v.clone()).unwrap().tools[0].parameters,
+        json!({"type":"object","properties":{}})
+    );
     v["tools"][0]["function"]["parameters"] = json!([]);
     assert!(chat.decode_request(v).is_err());
     let mut v = request();
@@ -712,7 +719,11 @@ fn fused_streaming_conversion_matrix_preserves_text_tools_usage() {
             );
             assert!(result.iter().any(|d| matches!(
                 d,
-                Delta::Usage(Usage { input: 12, output: 9, .. })
+                Delta::Usage(Usage {
+                    input: 12,
+                    output: 9,
+                    ..
+                })
             )));
             assert!(matches!(result.last(), Some(Delta::End)));
         }
@@ -854,10 +865,12 @@ fn structured_output_keeps_schema_separate_from_anthropic_effort() {
     let source = BuiltinAdapter(WireProtocol::Anthropic);
     let target = restai_kernel::protocol::responses::Adapter;
     let schema = json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false});
-    let canonical = source.decode_request(json!({
-        "model":"test","max_tokens":128,"messages":[{"role":"user","content":"Weather?"}],
-        "output_config":{"format":{"type":"json_schema","schema":schema}}
-    })).unwrap();
+    let canonical = source
+        .decode_request(json!({
+            "model":"test","max_tokens":128,"messages":[{"role":"user","content":"Weather?"}],
+            "output_config":{"format":{"type":"json_schema","schema":schema}}
+        }))
+        .unwrap();
     let wire = target.encode_request(&canonical).unwrap();
     assert_eq!(wire["text"]["format"]["schema"], schema);
     assert_eq!(wire["store"], false);
@@ -877,13 +890,22 @@ fn gemini_signature_survives_a_chat_tool_round_trip() {
     })).unwrap();
     let message = chat.encode_response(&completion).unwrap()["choices"][0]["message"].clone();
     let id = &message["tool_calls"][0]["id"];
-    assert_eq!(message["tool_calls"][0]["extra_content"]["google"]["thought_signature"], signature);
+    assert_eq!(
+        message["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+        signature
+    );
     let history = chat.decode_request(json!({"model":"test","messages":[
         {"role":"user","content":"Weather?"},message,{"role":"tool","tool_call_id":id,"content":"Sunny"}
     ]})).unwrap();
     let wire = gemini.encode_request(&history).unwrap();
-    assert_eq!(wire["contents"][1]["parts"][0]["thoughtSignature"], signature);
-    assert_eq!(wire["contents"][2]["parts"][0]["functionResponse"]["id"], *id);
+    assert_eq!(
+        wire["contents"][1]["parts"][0]["thoughtSignature"],
+        signature
+    );
+    assert_eq!(
+        wire["contents"][2]["parts"][0]["functionResponse"]["id"],
+        *id
+    );
 }
 
 #[test]
@@ -897,11 +919,19 @@ fn responses_preserves_usage_and_citations_in_chat_json() {
         "usage":{"input_tokens":12,"output_tokens":5,"total_tokens":17,
             "input_tokens_details":{"cached_tokens":8},"output_tokens_details":{"reasoning_tokens":2}}
     })).unwrap();
-    let wire = BuiltinAdapter(WireProtocol::Openai).encode_response(&completion).unwrap();
+    let wire = BuiltinAdapter(WireProtocol::Openai)
+        .encode_response(&completion)
+        .unwrap();
     assert_eq!(wire["choices"][0]["message"]["content"], "Answer");
-    assert_eq!(wire["choices"][0]["message"]["annotations"][0]["url_citation"]["url"], "https://example.org/reference");
+    assert_eq!(
+        wire["choices"][0]["message"]["annotations"][0]["url_citation"]["url"],
+        "https://example.org/reference"
+    );
     assert_eq!(wire["usage"]["prompt_tokens_details"]["cached_tokens"], 8);
-    assert_eq!(wire["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);
+    assert_eq!(
+        wire["usage"]["completion_tokens_details"]["reasoning_tokens"],
+        2
+    );
 }
 
 #[test]
@@ -915,7 +945,9 @@ fn admits_the_same_bounded_json_and_function_fields_after_translation() {
     for protocol in ["openai", "openai-responses", "gemini"] {
         let adapter = restai_kernel::protocol::builtin_adapter(protocol).unwrap();
         let wire = adapter.encode_request(&canonical).unwrap();
-        let result = adapter.inspect_metered_request(restai_kernel::json::Ref::Compat(&wire), false, "test").unwrap();
+        let result = adapter
+            .inspect_metered_request(restai_kernel::json::Ref::Compat(&wire), false, "test")
+            .unwrap();
         assert_eq!(result.output_cap, Some(128), "{protocol}");
     }
 }
@@ -931,12 +963,30 @@ fn citations_are_outside_structured_json_in_a_converted_chat_stream() {
     let item = json!({"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[part]});
     let terminal = json!({"id":"r","object":"response","model":"test","status":"completed","output":[item],"usage":{"input_tokens":12,"output_tokens":2,"total_tokens":14}});
     let events = [
-        ("response.created", json!({"response":{"id":"r","object":"response","model":"test","status":"in_progress","output":[]}})),
-        ("response.output_item.added", json!({"output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","content":[]}})),
-        ("response.content_part.added", json!({"output_index":0,"item_id":"msg_1","content_index":0,"part":{"type":"output_text","text":"","annotations":[]}})),
-        ("response.output_text.done", json!({"output_index":0,"item_id":"msg_1","content_index":0,"text":text})),
-        ("response.content_part.done", json!({"output_index":0,"item_id":"msg_1","content_index":0,"part":part})),
-        ("response.output_item.done", json!({"output_index":0,"item":item})),
+        (
+            "response.created",
+            json!({"response":{"id":"r","object":"response","model":"test","status":"in_progress","output":[]}}),
+        ),
+        (
+            "response.output_item.added",
+            json!({"output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","content":[]}}),
+        ),
+        (
+            "response.content_part.added",
+            json!({"output_index":0,"item_id":"msg_1","content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
+        ),
+        (
+            "response.output_text.done",
+            json!({"output_index":0,"item_id":"msg_1","content_index":0,"text":text}),
+        ),
+        (
+            "response.content_part.done",
+            json!({"output_index":0,"item_id":"msg_1","content_index":0,"part":part}),
+        ),
+        (
+            "response.output_item.done",
+            json!({"output_index":0,"item":item}),
+        ),
         ("response.completed", json!({"response":terminal})),
     ];
     let mut delivered = String::new();
@@ -944,7 +994,10 @@ fn citations_are_outside_structured_json_in_a_converted_chat_stream() {
     for (i, (kind, mut event)) in events.into_iter().enumerate() {
         event["type"] = json!(kind);
         event["sequence_number"] = json!(i);
-        for event in decoder.transcode(Event::json(Some(kind), &event).unwrap(), encoder.as_mut()).unwrap() {
+        for event in decoder
+            .transcode(Event::json(Some(kind), &event).unwrap(), encoder.as_mut())
+            .unwrap()
+        {
             if let Ok(reply) = serde_json::from_slice::<Value>(&event.data) {
                 let delta = &reply["choices"][0]["delta"];
                 delivered.push_str(delta["content"].as_str().unwrap_or(""));
@@ -952,6 +1005,9 @@ fn citations_are_outside_structured_json_in_a_converted_chat_stream() {
             }
         }
     }
-    assert_eq!(serde_json::from_str::<Value>(&delivered).unwrap(), json!({"city":"杭州"}));
+    assert_eq!(
+        serde_json::from_str::<Value>(&delivered).unwrap(),
+        json!({"city":"杭州"})
+    );
     assert!(citation_seen);
 }

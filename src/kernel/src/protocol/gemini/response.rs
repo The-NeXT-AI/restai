@@ -55,8 +55,13 @@ fn array<'a>(v: Ref<'a>, field: &str) -> Result<Array<'a>> {
 }
 
 pub(super) fn encode(c: &Completion) -> Result<Value> {
-    if c.openai_metadata.as_ref().is_some_and(|m| m.moderation.is_some()) {
-        return Err(Error::Unsupported("moderation results require an OpenAI client".into()));
+    if c.openai_metadata
+        .as_ref()
+        .is_some_and(|m| m.moderation.is_some())
+    {
+        return Err(Error::Unsupported(
+            "moderation results require an OpenAI client".into(),
+        ));
     }
     if c.content
         .iter()
@@ -82,7 +87,12 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
                         name,
                         arguments,
                         thought_signature,
-                    } => super::request::function_call(id, name, arguments, thought_signature.as_deref()),
+                    } => super::request::function_call(
+                        id,
+                        name,
+                        arguments,
+                        thought_signature.as_deref(),
+                    ),
                     Content::Media(m) => super::super::media::encode_gemini(m)?,
                     _ => return Err(Error::Unsupported("Gemini completion content".into())),
                 })
@@ -137,7 +147,9 @@ pub(super) fn usage(v: Ref<'_>) -> Result<Usage> {
     })
 }
 pub(super) fn wire_usage(usage: Usage) -> Value {
-    let candidates = usage.output.saturating_sub(usage.reasoning_output.unwrap_or(0));
+    let candidates = usage
+        .output
+        .saturating_sub(usage.reasoning_output.unwrap_or(0));
     let mut value = json!({"promptTokenCount":usage.input,"candidatesTokenCount":candidates,"totalTokenCount":usage.total()});
     if let Some(n) = usage.cached_input {
         value["cachedContentTokenCount"] = json!(n);

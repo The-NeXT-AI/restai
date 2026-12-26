@@ -775,16 +775,19 @@ async fn settled_delete_removes_only_owned_metadata_and_does_not_refund() {
     stop(&g).await;
 }
 fn chat_tariff() -> FundedTariff {
-    let lane = |meter: &str| json!({
-        "id":meter, "meter":meter, "unit":"token", "scope":"request", "maxAssets":1,
-        "minimum":"0","maximum":"1","quantum":"1",
-        "rates":[{"when":{},"amount":"5000","per":"1000000"}]
-    });
+    let lane = |meter: &str| {
+        json!({
+            "id":meter, "meter":meter, "unit":"token", "scope":"request", "maxAssets":1,
+            "minimum":"0","maximum":"1","quantum":"1",
+            "rates":[{"when":{},"amount":"5000","per":"1000000"}]
+        })
+    };
     serde_json::from_value(json!({
         "model":"chat-model","protocol":"openai","max_input_tokens":1,"max_output_tokens":1,
         "price":{"version":2,"profile":"text-totals","currency":"USD",
             "components":[lane("usage.input.tokens"),lane("usage.output.tokens")]}
-    })).unwrap()
+    }))
+    .unwrap()
 }
 
 #[tokio::test]
@@ -1006,5 +1009,5 @@ async fn reference_upload_is_binary_but_shared_reference_fields_are_not_authoriz
     stop(&g).await;
 }
 
-#[path="video_billing/itemized.rs"]
+#[path = "video_billing/itemized.rs"]
 mod itemized;

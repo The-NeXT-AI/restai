@@ -174,7 +174,11 @@ pub(super) fn decode(v: Ref<'_>) -> Result<Completion> {
         output: b.output_tokens.unwrap_or(0),
         cached_input: b.cached_input_tokens,
         cache_write_input: b.cache_creation_input_tokens,
-        reasoning_output: v.at("usage").at("output_tokens_details").at("reasoning_tokens").as_u64(),
+        reasoning_output: v
+            .at("usage")
+            .at("output_tokens_details")
+            .at("reasoning_tokens")
+            .as_u64(),
     };
     super::super::response_support::validate(c)
 }
@@ -191,7 +195,8 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
         match p {
             Content::Text(t) => parts.push(json!({"type":"output_text","text":t,"annotations":[]})),
             Content::TextWithLogprobs { text, logprobs } => parts.push(
-                json!({"type":"output_text","text":text,"annotations":[],"logprobs":logprobs})),
+                json!({"type":"output_text","text":text,"annotations":[],"logprobs":logprobs}),
+            ),
             Content::Annotations(annotations) => {
                 if annotations
                     .iter()
@@ -201,7 +206,10 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
                         "document citation requires native Messages offsets".into(),
                     ));
                 }
-                if let Some(last) = parts.last_mut().filter(|part| part["type"] == "output_text") {
+                if let Some(last) = parts
+                    .last_mut()
+                    .filter(|part| part["type"] == "output_text")
+                {
                     last["annotations"] = json!(annotations);
                 }
             }

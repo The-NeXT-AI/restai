@@ -578,7 +578,7 @@ mod tests {
         let mut limits = json!({"max_output_tokens":64,"max_tokens":8});
         Conversion::prepare(RESPONSES, Some(CHAT), &mut limits).unwrap();
         assert_eq!(limits, json!({"max_output_tokens":8}));
-        for invalid in [json!(0),json!(-1),json!("8")] {
+        for invalid in [json!(0), json!(-1), json!("8")] {
             let mut limits = json!({"max_output_tokens":64,"max_tokens":invalid});
             assert!(Conversion::prepare(RESPONSES, Some(CHAT), &mut limits).is_err());
         }

@@ -53,7 +53,10 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
     }
     let probs = super::super::response_support::chat_probs(choice)?;
     if let Some(t) = m.at("content").as_str() {
-        c.content.push(super::super::response_support::with_probs(Content::Text(t.into()), probs)?);
+        c.content.push(super::super::response_support::with_probs(
+            Content::Text(t.into()),
+            probs,
+        )?);
         super::super::media::push_annotations(&mut c.content, m.at("annotations"))?;
         super::super::media::push_annotations(&mut c.content, m.at("file_annotations"))?;
     } else if !m.at("content").is_null() || !probs.is_empty() {
@@ -76,7 +79,10 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
         }
     }
     if let Some(call) = m.get("function_call").filter(|call| !call.is_null()) {
-        if c.content.iter().any(|part| matches!(part, Content::ToolCall { .. })) {
+        if c.content
+            .iter()
+            .any(|part| matches!(part, Content::ToolCall { .. }))
+        {
             return Err(Error::Protocol("mixed Chat tool response dialects".into()));
         }
         c.content.push(Content::ToolCall {
@@ -101,8 +107,14 @@ pub(super) fn usage(v: Ref<'_>) -> Usage {
             .at("cached_tokens")
             .as_u64()
             .or_else(|| v.at("prompt_cache_hit_tokens").as_u64()),
-        cache_write_input: v.at("prompt_tokens_details").at("cache_write_tokens").as_u64(),
-        reasoning_output: v.at("completion_tokens_details").at("reasoning_tokens").as_u64(),
+        cache_write_input: v
+            .at("prompt_tokens_details")
+            .at("cache_write_tokens")
+            .as_u64(),
+        reasoning_output: v
+            .at("completion_tokens_details")
+            .at("reasoning_tokens")
+            .as_u64(),
     }
 }
 pub(super) fn wire_usage(usage: Usage) -> Value {
@@ -146,20 +158,33 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
         let mut tokens = Vec::new();
         for part in &c.content {
             match part {
-                Content::Reasoning{..}|Content::RedactedThinking(_)|Content::ReasoningDetails(_)=>{},
-                Content::Text(t)=>text.push_str(t),
-                Content::TextWithLogprobs {text: t, logprobs} => {
+                Content::Reasoning { .. }
+                | Content::RedactedThinking(_)
+                | Content::ReasoningDetails(_) => {}
+                Content::Text(t) => text.push_str(t),
+                Content::TextWithLogprobs { text: t, logprobs } => {
                     text.push_str(t);
                     tokens.extend_from_slice(logprobs);
                 }
                 Content::Annotations(citations) => annotations.extend_from_slice(citations),
-                Content::Refusal(t)=>{if refusal.replace(t).is_some(){return Err(Error::Unsupported("multiple refusal blocks cannot become one Chat refusal".into()));}},
-                Content::ToolCall { id, name, arguments, thought_signature } => {
+                Content::Refusal(t) => {
+                    if refusal.replace(t).is_some() {
+                        return Err(Error::Unsupported(
+                            "multiple refusal blocks cannot become one Chat refusal".into(),
+                        ));
+                    }
+                }
+                Content::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    thought_signature,
+                } => {
                     let mut call = json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::json::to_string(arguments)?}});
                     super::attach_google_tool_signature(&mut call, thought_signature.as_deref());
                     tools.push(call);
                 }
-                _=>return Err(Error::Protocol("tool result in completion".into())),
+                _ => return Err(Error::Protocol("tool result in completion".into())),
             }
         }
         let mut m = json!({"role":"assistant","content":if text.is_empty()&&(!tools.is_empty()||refusal.is_some()){Value::Null}else{json!(text)}});
@@ -186,12 +211,21 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
 }
 
 pub(super) fn attach_annotations(message: &mut Value, citations: Vec<Value>) {
-    let (urls, files): (Vec<_>, Vec<_>) = citations.into_iter().partition(|c| c["type"] == "url_citation");
+    let (urls, files): (Vec<_>, Vec<_>) = citations
+        .into_iter()
+        .partition(|c| c["type"] == "url_citation");
     if !urls.is_empty() {
-        message["annotations"] = json!(urls.into_iter().map(|mut citation| {
-            citation.as_object_mut().expect("validated citation").remove("type");
-            json!({"type":"url_citation","url_citation":citation})
-        }).collect::<Vec<_>>());
+        message["annotations"] = json!(
+            urls.into_iter()
+                .map(|mut citation| {
+                    citation
+                        .as_object_mut()
+                        .expect("validated citation")
+                        .remove("type");
+                    json!({"type":"url_citation","url_citation":citation})
+                })
+                .collect::<Vec<_>>()
+        );
     }
     if !files.is_empty() {
         message["file_annotations"] = Value::Array(files);

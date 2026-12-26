@@ -23,8 +23,14 @@ fn upstream_key_overrides_are_scoped_to_the_exact_wire_model_and_endpoint() {
         "{SIMPLE}\n[upstream_api_key_env]\n'http://other.example/v1/chat/completions#modela' = 'OTHER'\n'https://provider.example/v1/chat/completions#modela' = 'OVERRIDE'"
     ));
     assert_eq!(config.routes[0].api_key_env.as_deref(), Some("OVERRIDE"));
-    assert_eq!(config.routing.deployments[0].api_key_env.as_deref(), Some("OVERRIDE"));
-    assert_eq!(config.routing.deployments[1].api_key_env.as_deref(), Some("PROVIDER_KEY"));
+    assert_eq!(
+        config.routing.deployments[0].api_key_env.as_deref(),
+        Some("OVERRIDE")
+    );
+    assert_eq!(
+        config.routing.deployments[1].api_key_env.as_deref(),
+        Some("PROVIDER_KEY")
+    );
 }
 
 #[test]
@@ -230,4 +236,3 @@ fn provider_urls_and_ambiguous_url_selected_client_models_fail_before_startup() 
         .is_err()
     );
 }
-

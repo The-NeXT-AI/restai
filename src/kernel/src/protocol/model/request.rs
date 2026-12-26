@@ -7,7 +7,9 @@ use serde_json::Value;
 pub enum Content {
     Text(String),
     /// Input-only boundary attached to the immediately preceding OpenAI part.
-    CacheBreakpoint { ttl: Option<String> },
+    CacheBreakpoint {
+        ttl: Option<String>,
+    },
     /// Alternative tokens belong to this exact text segment, never to a later chunk.
     TextWithLogprobs {
         text: String,
@@ -72,7 +74,10 @@ pub enum OutputFormat {
 #[serde(deny_unknown_fields)]
 pub struct GenerateRequest {
     /// Additional sampling and provider controls checked on both sides of conversion.
-    #[serde(default, skip_serializing_if = "super::super::GenerationOptions::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "super::super::GenerationOptions::is_empty"
+    )]
     pub generation_options: super::super::GenerationOptions,
     /// Validated shared Chat/Responses controls. Never forward arbitrary extra keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,9 +113,13 @@ pub(crate) fn thought_signature(value: crate::json::Ref<'_>) -> crate::Result<Op
     if value.is_null() {
         return Ok(None);
     }
-    let signature = value.as_str()
+    let signature = value
+        .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 65_536)
-        .filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')))
+        .filter(|s| {
+            s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+        })
         .ok_or_else(|| crate::Error::Invalid("invalid Google thought signature".into()))?;
     Ok(Some(signature.into()))
 }

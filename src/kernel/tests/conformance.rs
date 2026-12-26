@@ -30,10 +30,7 @@ fn fixture_response(name: &str, tools: bool) {
     );
     assert_eq!(c.id, "fixture_1");
     assert_eq!(c.model, "fixture-model");
-    assert_eq!(
-        c.usage,
-        sdk::protocol::Usage::new(11, 7)
-    );
+    assert_eq!(c.usage, sdk::protocol::Usage::new(11, 7));
     assert_eq!(
         c.reason,
         if tools {
@@ -138,7 +135,11 @@ fn malformed_request(name: &str) {
     if name == "anthropic" {
         assert!(result.is_err(), "Messages requires a token limit");
     } else {
-        assert_eq!(result.unwrap().max_tokens, None, "{name}: optional token limit");
+        assert_eq!(
+            result.unwrap().max_tokens,
+            None,
+            "{name}: optional token limit"
+        );
     }
 }
 macro_rules! provider {

@@ -80,7 +80,10 @@ impl GenerationOptions {
         }
         if !google
             && (!self.safety_settings.is_empty()
-                || self.google_tier.as_deref().is_some_and(|tier| tier != "standard")
+                || self
+                    .google_tier
+                    .as_deref()
+                    .is_some_and(|tier| tier != "standard")
                 || !self.labels.is_empty()
                 || self.disable_cache_writes)
         {
@@ -88,7 +91,12 @@ impl GenerationOptions {
                 "Google safety settings, labels, cache or tier require a Google target",
             ));
         }
-        if self.stream_function_call_arguments && !matches!(target, "gemini-interactions" | "openai" | "openai-responses" | "anthropic") {
+        if self.stream_function_call_arguments
+            && !matches!(
+                target,
+                "gemini-interactions" | "openai" | "openai-responses" | "anthropic"
+            )
+        {
             return Err(unsupported(
                 "stream_function_call_arguments requires Interactions",
             ));
@@ -326,7 +334,11 @@ pub(super) fn write(r: &GenerateRequest, target: &str, v: &mut Value) -> Result<
                 (Some("default"), "anthropic") => v["service_tier"] = json!("standard_only"),
                 (Some("default"), "gemini") => v["serviceTier"] = json!("standard"),
                 (Some("default"), "gemini-interactions") => v["service_tier"] = json!("standard"),
-                _ => return Err(unsupported("nonstandard service tier requires an OpenAI target")),
+                _ => {
+                    return Err(unsupported(
+                        "nonstandard service tier requires an OpenAI target",
+                    ));
+                }
             }
         }
         if let Some(metadata) = options.get("metadata") {
@@ -366,7 +378,10 @@ pub(super) fn write(r: &GenerateRequest, target: &str, v: &mut Value) -> Result<
         v["labels"] = json!(opts.labels);
     }
     if let Some(tier) = &opts.google_tier {
-        if r.openai_options.as_ref().is_some_and(|o| !o["service_tier"].is_null()) {
+        if r.openai_options
+            .as_ref()
+            .is_some_and(|o| !o["service_tier"].is_null())
+        {
             return Err(Error::Invalid("conflicting provider service tiers".into()));
         }
         v[names("serviceTier", "service_tier")] = match target {

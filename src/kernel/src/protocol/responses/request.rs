@@ -4,15 +4,26 @@ use serde_json::{Value, json};
 pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
     // Stateful IDs, provider tools and unknown options cannot silently become stateless messages.
     allowed(v, super::super::request_fields::RESPONSES)?;
-    for field in ["previous_response_id", "conversation", "prompt", "storage_routing", "context_management"] {
+    for field in [
+        "previous_response_id",
+        "conversation",
+        "prompt",
+        "storage_routing",
+        "context_management",
+    ] {
         if !v.at(field).is_null() {
             return Err(unsupported(format!("{field} requires native Responses")));
         }
     }
     if let Some(image) = v.get("image").filter(|v| !v.is_null()) {
         allowed(image, &["context_compression"])?;
-        if image.get("context_compression").is_some_and(|m| m != "auto") {
-            return Err(unsupported("image.context_compression requires native Responses"));
+        if image
+            .get("context_compression")
+            .is_some_and(|m| m != "auto")
+        {
+            return Err(unsupported(
+                "image.context_compression requires native Responses",
+            ));
         }
     }
     // Only built-in tools consume this quota. The conversion path below
@@ -20,16 +31,17 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
     if opt_u64(v, "max_tool_calls")? == Some(0) {
         return Err(Error::Invalid("max_tool_calls must be positive".into()));
     }
-    if v.at("store").as_bool() == Some(true)
-        || v.at("background").as_bool() == Some(true)
-    {
+    if v.at("store").as_bool() == Some(true) || v.at("background").as_bool() == Some(true) {
         return Err(unsupported(
             "Responses storage/background requires native Responses endpoint",
         ));
     }
-    if v.get("truncation").is_some_and(|t| !t.is_null() && t != "disabled")
+    if v.get("truncation")
+        .is_some_and(|t| !t.is_null() && t != "disabled")
     {
-        return Err(unsupported("automatic truncation requires native Responses"));
+        return Err(unsupported(
+            "automatic truncation requires native Responses",
+        ));
     }
     let options = openai_options(v)?;
     if let Some(opts) = v.get("stream_options").filter(|v| !v.is_null()) {
@@ -111,7 +123,9 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
                             media::decode_openai(part)?;
                         }
                     } else if !output.is_string() {
-                        return Err(Error::Invalid("tool output must be text or content parts".into()));
+                        return Err(Error::Invalid(
+                            "tool output must be text or content parts".into(),
+                        ));
                     }
                     r.messages.push(Message {
                         role: "tool".into(),
@@ -128,9 +142,18 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
                     // summaries become assistant reasoning and ride chat
                     // upstreams as reasoning_content. Encrypted provider state
                     // stays native-only (rejected by the field allowlist).
-                    allowed(item, &["type", "id", "summary", "status", "encrypted_content"])?;
-                    if !item.at("encrypted_content").is_null() || item.get("status").is_some_and(|s| !s.is_null() && s != "completed") {
-                        return Err(unsupported("encrypted or unfinished reasoning requires native Responses"));
+                    allowed(
+                        item,
+                        &["type", "id", "summary", "status", "encrypted_content"],
+                    )?;
+                    if !item.at("encrypted_content").is_null()
+                        || item
+                            .get("status")
+                            .is_some_and(|s| !s.is_null() && s != "completed")
+                    {
+                        return Err(unsupported(
+                            "encrypted or unfinished reasoning requires native Responses",
+                        ));
                     }
                     let summary = array(item, "summary")?;
                     if summary.is_empty() {
@@ -190,10 +213,23 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
 // best-effort behavior when translated to a protocol with no automatic detection.
 fn strict_tool_schema(schema: &Value) -> bool {
     fn compatible(schema: &Value) -> bool {
-        let Some(fields) = schema.as_object() else { return false };
-        if fields.keys().any(|key| !matches!(key.as_str(),
-            "type" | "title" | "description" | "properties" | "required" | "additionalProperties" | "items" | "enum" | "anyOf"))
-        {
+        let Some(fields) = schema.as_object() else {
+            return false;
+        };
+        if fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "type"
+                    | "title"
+                    | "description"
+                    | "properties"
+                    | "required"
+                    | "additionalProperties"
+                    | "items"
+                    | "enum"
+                    | "anyOf"
+            )
+        }) {
             return false;
         }
         if let Some(variants) = schema["anyOf"].as_array() {
@@ -201,10 +237,17 @@ fn strict_tool_schema(schema: &Value) -> bool {
         }
         match schema["type"].as_str() {
             Some("object") => {
-                let Some(properties) = schema["properties"].as_object() else { return false };
-                let Some(required) = schema["required"].as_array() else { return properties.is_empty() && schema["additionalProperties"] == false };
-                schema["additionalProperties"] == false && properties.len() == required.len()
-                    && properties.iter().all(|(key, value)| required.iter().any(|name| name == key) && compatible(value))
+                let Some(properties) = schema["properties"].as_object() else {
+                    return false;
+                };
+                let Some(required) = schema["required"].as_array() else {
+                    return properties.is_empty() && schema["additionalProperties"] == false;
+                };
+                schema["additionalProperties"] == false
+                    && properties.len() == required.len()
+                    && properties.iter().all(|(key, value)| {
+                        required.iter().any(|name| name == key) && compatible(value)
+                    })
             }
             Some("array") => compatible(&schema["items"]),
             Some("string" | "integer" | "number" | "boolean" | "null") => true,

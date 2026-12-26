@@ -1,4 +1,8 @@
-use super::super::{Content, GenerateRequest, Message, OutputFormat, media::{Media, MediaKind, MediaSource}, request_support::*};
+use super::super::{
+    Content, GenerateRequest, Message, OutputFormat,
+    media::{Media, MediaKind, MediaSource},
+    request_support::*,
+};
 use crate::{Error, Result, json::Ref};
 use serde_json::{Value, json};
 pub(super) fn metadata(v: Ref<'_>) -> Result<super::RequestMetadata> {
@@ -31,7 +35,10 @@ fn part(v: Ref<'_>) -> Result<Content> {
     let kind = match v.at("type").as_str() {
         Some("text") => {
             allowed(v, &["type", "text", "annotations"])?;
-            return Ok(Content::Text(super::super::media::cited_text(&string(v, "text")?, v.at("annotations"))?));
+            return Ok(Content::Text(super::super::media::cited_text(
+                &string(v, "text")?,
+                v.at("annotations"),
+            )?));
         }
         Some("image") => MediaKind::Image,
         Some("audio") => MediaKind::Audio,
@@ -45,12 +52,18 @@ fn part(v: Ref<'_>) -> Result<Content> {
         (Some(_), None) => Media {
             kind,
             mime_type: mime,
-            source: MediaSource::Base64 { data: string(v, "data")? },
+            source: MediaSource::Base64 {
+                data: string(v, "data")?,
+            },
             filename: None,
             detail: None,
         },
         (None, Some(_)) => Media::url(kind, &string(v, "uri")?, &mime)?,
-        _ => return Err(Error::Invalid("Interactions media requires one source".into())),
+        _ => {
+            return Err(Error::Invalid(
+                "Interactions media requires one source".into(),
+            ));
+        }
     };
     medium.validate()?;
     Ok(Content::Media(medium))
@@ -65,7 +78,9 @@ fn parts(v: Ref<'_>) -> Result<Vec<Content>> {
 pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
     allowed(v, super::super::request_fields::INTERACTIONS)?;
     if !v.at("previous_interaction_id").is_null() {
-        return Err(unsupported("previous_interaction_id requires native Interactions"));
+        return Err(unsupported(
+            "previous_interaction_id requires native Interactions",
+        ));
     }
     for key in ["store", "background"] {
         if let Some(flag) = v.get(key) {
@@ -110,7 +125,10 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
         for item in input.as_array().ok_or_else(|| {
             Error::Invalid("Interactions input must be string/object/array".into())
         })? {
-            let is_content = matches!(item.at("type").as_str(), Some("text" | "image" | "audio" | "video" | "document"));
+            let is_content = matches!(
+                item.at("type").as_str(),
+                Some("text" | "image" | "audio" | "video" | "document")
+            );
             if content_only.is_some_and(|c| c != is_content) {
                 return Err(unsupported("mixed Interactions content and steps"));
             }
@@ -209,9 +227,13 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
                 return Err(unsupported("expected a single text response format"));
             }
             list.iter().next().unwrap()
-        } else { format };
+        } else {
+            format
+        };
         if !v.at("response_mime_type").is_null() || !v.at("response_modalities").is_null() {
-            return Err(Error::Invalid("cannot mix response_format with legacy output fields".into()));
+            return Err(Error::Invalid(
+                "cannot mix response_format with legacy output fields".into(),
+            ));
         }
         allowed(format, &["type", "mime_type", "schema"])?;
         if format.at("type") != "text" {
@@ -264,7 +286,9 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     for m in &r.messages {
         if matches!(m.role.as_str(), "system" | "developer") {
             if !input.is_empty() {
-                return Err(unsupported("Gemini Interactions cannot preserve an inline system message"));
+                return Err(unsupported(
+                    "Gemini Interactions cannot preserve an inline system message",
+                ));
             }
             for c in &m.content {
                 if let Content::Text(t) = c {
@@ -286,10 +310,16 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         };
         for c in &m.content {
             match c {
-                Content::CacheBreakpoint { .. } => return Err(unsupported("prompt_cache_breakpoint requires an OpenAI target")),
-            Content::Annotations(_) => continue,
+                Content::CacheBreakpoint { .. } => {
+                    return Err(unsupported(
+                        "prompt_cache_breakpoint requires an OpenAI target",
+                    ));
+                }
+                Content::Annotations(_) => continue,
                 Content::Text(t) => parts.push(json!({"type":"text","text":t})),
-                Content::Media(m) if m.detail.is_none() && m.filename.is_none() && !m.mime_type.is_empty() => {
+                Content::Media(m)
+                    if m.detail.is_none() && m.filename.is_none() && !m.mime_type.is_empty() =>
+                {
                     let kind = match m.kind {
                         MediaKind::Image => "image",
                         MediaKind::Audio => "audio",
@@ -318,7 +348,12 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
                         json!({"type":"function_call","id":id,"name":name,"arguments":arguments}),
                     );
                 }
-                Content::ToolResult { id, name, result, is_error } => {
+                Content::ToolResult {
+                    id,
+                    name,
+                    result,
+                    is_error,
+                } => {
                     if !["tool", "user"].contains(&m.role.as_str())
                         || (!result.is_object() && !result.is_string())
                     {
@@ -378,7 +413,9 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
             json!({"allowed_tools":{"mode":"any","tools":[c["function"]["name"]]}})
         };
     }
-    if strict && g.get("tool_choice").is_none() { g["tool_choice"] = json!("validated"); }
+    if strict && g.get("tool_choice").is_none() {
+        g["tool_choice"] = json!("validated");
+    }
     if !g.as_object().expect("object").is_empty() {
         v["generation_config"] = g;
     }
@@ -389,8 +426,12 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         }
     }
     if !r.tools.is_empty() {
-        if r.parallel_tool_calls == Some(false) && !r.tool_choice.as_ref().is_some_and(|c| c == "none") {
-            return Err(unsupported("Interactions route cannot enforce the requested tool constraints"));
+        if r.parallel_tool_calls == Some(false)
+            && !r.tool_choice.as_ref().is_some_and(|c| c == "none")
+        {
+            return Err(unsupported(
+                "Interactions route cannot enforce the requested tool constraints",
+            ));
         }
         v["tools"] = json!(r.tools.iter().map(|t| json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters})).collect::<Vec<_>>());
     }

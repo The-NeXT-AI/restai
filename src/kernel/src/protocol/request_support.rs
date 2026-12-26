@@ -30,7 +30,11 @@ pub(super) fn validate(r: GenerateRequest, v: Ref<'_>) -> Result<GenerateRequest
     if r.max_tokens == Some(0) {
         return Err(Error::Invalid("token limit must be positive".into()));
     }
-    if r.stop.len() > 64 || r.stop.iter().any(|stop| stop.is_empty() || stop.len() > 4096) {
+    if r.stop.len() > 64
+        || r.stop
+            .iter()
+            .any(|stop| stop.is_empty() || stop.len() > 4096)
+    {
         return Err(Error::Invalid("invalid stop sequences".into()));
     }
     for m in &r.messages {
@@ -204,12 +208,17 @@ pub(super) fn allowed_owned(v: &Value, keys: &[&str]) -> Result<()> {
 pub(super) fn opt_bool(v: Ref<'_>, key: &str) -> Result<Option<bool>> {
     v.get(key)
         .filter(|flag| !flag.is_null())
-        .map(|flag| flag.as_bool().ok_or_else(|| Error::Invalid(format!("{key} must be boolean"))))
+        .map(|flag| {
+            flag.as_bool()
+                .ok_or_else(|| Error::Invalid(format!("{key} must be boolean")))
+        })
         .transpose()
 }
 
 pub(super) fn check_metadata(v: Ref<'_>) -> Result<()> {
-    if v.get("metadata").is_some_and(|m| !m.is_null() && !m.is_object()) {
+    if v.get("metadata")
+        .is_some_and(|m| !m.is_null() && !m.is_object())
+    {
         return Err(Error::Invalid("metadata must be an object".into()));
     }
     Ok(())
@@ -221,7 +230,9 @@ pub(super) fn check_cache_control(v: Ref<'_>) -> Result<()> {
     };
     allowed(cache, &["type", "ttl"])?;
     if cache.at("type") != "ephemeral"
-        || cache.get("ttl").is_some_and(|ttl| !matches!(ttl.as_str(), Some("5m" | "1h")))
+        || cache
+            .get("ttl")
+            .is_some_and(|ttl| !matches!(ttl.as_str(), Some("5m" | "1h")))
     {
         return Err(Error::Invalid("invalid cache_control".into()));
     }
@@ -232,17 +243,24 @@ pub(super) fn verbosity(v: Ref<'_>) -> Result<Option<String>> {
     if v.is_null() {
         return Ok(None);
     }
-    v.as_str().filter(|s| matches!(*s, "low" | "medium" | "high"))
+    v.as_str()
+        .filter(|s| matches!(*s, "low" | "medium" | "high"))
         .map(|s| Some(s.to_owned()))
         .ok_or_else(|| Error::Invalid("verbosity must be low, medium or high".into()))
 }
 
 pub(super) fn schema_format(schema: Ref<'_>, descriptor: Ref<'_>) -> Result<OutputFormat> {
     if !schema.is_object() {
-        return Err(Error::Invalid("output JSON schema must be an object".into()));
+        return Err(Error::Invalid(
+            "output JSON schema must be an object".into(),
+        ));
     }
     let optional_string = |key| {
-        descriptor.get(key).filter(|v| !v.is_null()).map(|_| string(descriptor, key)).transpose()
+        descriptor
+            .get(key)
+            .filter(|v| !v.is_null())
+            .map(|_| string(descriptor, key))
+            .transpose()
     };
     Ok(OutputFormat::JsonSchema {
         name: optional_string("name")?,
@@ -264,7 +282,10 @@ pub(super) fn decode_format(v: Ref<'_>, chat: bool) -> Result<Option<OutputForma
         Some("json_schema") => {
             let descriptor = if chat {
                 allowed(v, &["type", "json_schema"])?;
-                allowed(v.at("json_schema"), &["name", "description", "schema", "strict"])?;
+                allowed(
+                    v.at("json_schema"),
+                    &["name", "description", "schema", "strict"],
+                )?;
                 v.at("json_schema")
             } else {
                 allowed(v, &["type", "name", "description", "schema", "strict"])?;
@@ -279,7 +300,12 @@ pub(super) fn decode_format(v: Ref<'_>, chat: bool) -> Result<Option<OutputForma
 pub(super) fn encode_openai_format(format: &OutputFormat, chat: bool) -> Value {
     match format {
         OutputFormat::JsonObject => json!({"type":"json_object"}),
-        OutputFormat::JsonSchema { name, description, schema, strict } => {
+        OutputFormat::JsonSchema {
+            name,
+            description,
+            schema,
+            strict,
+        } => {
             let mut descriptor = json!({
                 "name": name.as_deref().unwrap_or("response"),
                 "schema": schema,
@@ -301,8 +327,11 @@ pub(super) fn encode_openai_format(format: &OutputFormat, chat: bool) -> Value {
 }
 
 pub(super) fn restrict_tools(r: &mut GenerateRequest, mode: &str, names: &[String]) -> Result<()> {
-    if names.is_empty() || !matches!(mode, "auto" | "required" | "any")
-        || names.iter().any(|name| !r.tools.iter().any(|tool| tool.name == *name))
+    if names.is_empty()
+        || !matches!(mode, "auto" | "required" | "any")
+        || names
+            .iter()
+            .any(|name| !r.tools.iter().any(|tool| tool.name == *name))
     {
         return Err(Error::Invalid("invalid allowed tools".into()));
     }
@@ -316,7 +345,9 @@ pub(super) fn restrict_tools(r: &mut GenerateRequest, mode: &str, names: &[Strin
 }
 
 pub(super) fn set_openai_tool_choice(
-    r: &mut GenerateRequest, choice: Ref<'_>, chat: bool,
+    r: &mut GenerateRequest,
+    choice: Ref<'_>,
+    chat: bool,
 ) -> Result<()> {
     if choice.is_null() {
         return Ok(());
@@ -330,13 +361,16 @@ pub(super) fn set_openai_tool_choice(
             allowed(choice, &["type", "mode", "tools"])?;
             choice
         };
-        let names = array(subset, "tools")?.iter().map(|tool| {
-            allowed(tool, &["type", "name"])?;
-            if tool.at("type") != "function" {
-                return Err(unsupported("allowed provider tool"));
-            }
-            string(tool, "name")
-        }).collect::<Result<Vec<_>>>()?;
+        let names = array(subset, "tools")?
+            .iter()
+            .map(|tool| {
+                allowed(tool, &["type", "name"])?;
+                if tool.at("type") != "function" {
+                    return Err(unsupported("allowed provider tool"));
+                }
+                string(tool, "name")
+            })
+            .collect::<Result<Vec<_>>>()?;
         return restrict_tools(r, &string(subset, "mode")?, &names);
     }
     let canonical = if !chat && choice.is_object() {
@@ -364,12 +398,19 @@ pub(super) fn render_tool_result(value: &Value, is_error: bool) -> Value {
 pub(super) fn tool_result_text(value: &Value, is_error: bool) -> Result<String> {
     let plain = value.as_str().map(str::to_owned).or_else(|| {
         let parts = value.as_array()?;
-        parts.iter().map(|part| {
-            if !matches!(part.get("type").and_then(Value::as_str), Some("text" | "input_text" | "output_text")) {
-                return None;
-            }
-            part.get("text").and_then(Value::as_str)
-        }).collect::<Option<Vec<_>>>().map(|parts| parts.join("\n"))
+        parts
+            .iter()
+            .map(|part| {
+                if !matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("text" | "input_text" | "output_text")
+                ) {
+                    return None;
+                }
+                part.get("text").and_then(Value::as_str)
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|parts| parts.join("\n"))
     });
     if let Some(text) = plain {
         if is_error {
@@ -381,8 +422,15 @@ pub(super) fn tool_result_text(value: &Value, is_error: bool) -> Result<String> 
 }
 
 const OPENAI_OPTIONS: &[&str] = &[
-    "metadata", "safety_identifier", "user", "prompt_cache_key",
-    "prompt_cache_retention", "prompt_cache_options", "service_tier", "store", "stream_options",
+    "metadata",
+    "safety_identifier",
+    "user",
+    "prompt_cache_key",
+    "prompt_cache_retention",
+    "prompt_cache_options",
+    "service_tier",
+    "store",
+    "stream_options",
     "moderation",
 ];
 
@@ -390,12 +438,17 @@ pub(super) fn openai_options(v: Ref<'_>) -> Result<Option<Value>> {
     check_metadata(v)?;
     let mut options = serde_json::Map::new();
     for &key in OPENAI_OPTIONS {
-        let Some(value) = v.get(key).filter(|v| !v.is_null()) else { continue };
+        let Some(value) = v.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
         let valid = match key {
             "metadata" => {
                 let map = value.as_object().expect("checked metadata");
-                map.iter().take(17).count() <= 16 && map.iter().all(|(key, val)|
-                    key.chars().count() <= 64 && val.as_str().is_some_and(|s| s.chars().count() <= 512))
+                map.iter().take(17).count() <= 16
+                    && map.iter().all(|(key, val)| {
+                        key.chars().count() <= 64
+                            && val.as_str().is_some_and(|s| s.chars().count() <= 512)
+                    })
             }
             "moderation" => {
                 allowed(value, &["model", "policy"])?;
@@ -406,7 +459,9 @@ pub(super) fn openai_options(v: Ref<'_>) -> Result<Option<Value>> {
                         if let Some(side) = policy.get(key).filter(|s| !s.is_null()) {
                             allowed(side, &["mode"])?;
                             if !matches!(side.at("mode").as_str(), Some("score" | "block")) {
-                                return Err(Error::Invalid("invalid moderation policy mode".into()));
+                                return Err(Error::Invalid(
+                                    "invalid moderation policy mode".into(),
+                                ));
                             }
                         }
                     }
@@ -416,8 +471,12 @@ pub(super) fn openai_options(v: Ref<'_>) -> Result<Option<Value>> {
             "prompt_cache_retention" => matches!(value.as_str(), Some("in_memory" | "24h")),
             "prompt_cache_options" => {
                 allowed(value, &["mode", "ttl", "prewarm", "comparison_response_id"])?;
-                if opt_bool(value, "prewarm")? == Some(true) || !value.at("comparison_response_id").is_null() {
-                    return Err(unsupported("cache prewarming and comparisons require native Responses"));
+                if opt_bool(value, "prewarm")? == Some(true)
+                    || !value.at("comparison_response_id").is_null()
+                {
+                    return Err(unsupported(
+                        "cache prewarming and comparisons require native Responses",
+                    ));
                 }
                 let mut cache = json!({});
                 if let Some(mode) = value.get("mode") {
@@ -435,7 +494,10 @@ pub(super) fn openai_options(v: Ref<'_>) -> Result<Option<Value>> {
                 options.insert(key.into(), cache);
                 continue;
             }
-            "service_tier" => matches!(value.as_str(), Some("auto" | "default" | "flex" | "scale" | "priority" | "fast")),
+            "service_tier" => matches!(
+                value.as_str(),
+                Some("auto" | "default" | "flex" | "scale" | "priority" | "fast")
+            ),
             "store" => {
                 if opt_bool(v, key)? == Some(true) {
                     return Err(unsupported("storage requires a native OpenAI endpoint"));
@@ -450,7 +512,9 @@ pub(super) fn openai_options(v: Ref<'_>) -> Result<Option<Value>> {
             }
             _ => value.as_str().is_some_and(|s| !s.is_empty()),
         };
-        if !valid { return Err(Error::Invalid(format!("invalid OpenAI {key}"))); }
+        if !valid {
+            return Err(Error::Invalid(format!("invalid OpenAI {key}")));
+        }
         options.insert(key.into(), value.to_owned());
     }
     Ok((!options.is_empty()).then_some(Value::Object(options)))
@@ -458,7 +522,9 @@ pub(super) fn openai_options(v: Ref<'_>) -> Result<Option<Value>> {
 
 #[cfg(feature = "protocol-openai")]
 pub(super) fn write_openai_options(r: &GenerateRequest, output: &mut Value) -> Result<()> {
-    let Some(options) = &r.openai_options else { return Ok(()) };
+    let Some(options) = &r.openai_options else {
+        return Ok(());
+    };
     let options = Ref::Compat(options);
     allowed(options, OPENAI_OPTIONS)?;
     if let Some(stream) = options.get("stream_options") {
@@ -468,10 +534,14 @@ pub(super) fn write_openai_options(r: &GenerateRequest, output: &mut Value) -> R
         for (key, value) in options {
             if key == "stream_options" {
                 if r.stream {
-                    output["stream_options"]["include_obfuscation"] = value["include_obfuscation"].clone();
+                    output["stream_options"]["include_obfuscation"] =
+                        value["include_obfuscation"].clone();
                 }
             } else {
-                if key == "prompt_cache_options" && value["ttl"] == "12h" && output.get("messages").is_some() {
+                if key == "prompt_cache_options"
+                    && value["ttl"] == "12h"
+                    && output.get("messages").is_some()
+                {
                     return Err(unsupported("12h cache TTL requires Responses"));
                 }
                 output[key] = value;
@@ -487,7 +557,8 @@ pub(super) fn openai_parts(parts: crate::json::Array<'_>, role: &str) -> Result<
     for part in parts.iter() {
         let mut copy;
         let breakpoint = part.get("prompt_cache_breakpoint");
-        let history = role == "assistant" && part.at("type") == "output_text"
+        let history = role == "assistant"
+            && part.at("type") == "output_text"
             && !part.at("logprobs").is_null();
         let value = if breakpoint.is_some() || history {
             copy = part.to_owned();
@@ -499,18 +570,29 @@ pub(super) fn openai_parts(parts: crate::json::Array<'_>, role: &str) -> Result<
                 obj.remove("logprobs");
             }
             Ref::Compat(&copy)
-        } else { part };
+        } else {
+            part
+        };
         let content = super::media::decode_openai(value)?;
         result.push(content);
         if let Some(cache) = breakpoint.filter(|c| !c.is_null()) {
             if !matches!(role, "user" | "system" | "developer")
-                || !matches!(part.at("type").as_str(), Some("text" | "input_text" | "image_url" | "input_image" | "file" | "input_file"))
+                || !matches!(
+                    part.at("type").as_str(),
+                    Some(
+                        "text" | "input_text" | "image_url" | "input_image" | "file" | "input_file"
+                    )
+                )
             {
-                return Err(unsupported("prompt_cache_breakpoint requires a shared input part"));
+                return Err(unsupported(
+                    "prompt_cache_breakpoint requires a shared input part",
+                ));
             }
             allowed(cache, &["mode", "ttl"])?;
             if cache.get("mode").is_some_and(|m| m != "explicit") {
-                return Err(Error::Invalid("invalid prompt_cache_breakpoint.mode".into()));
+                return Err(Error::Invalid(
+                    "invalid prompt_cache_breakpoint.mode".into(),
+                ));
             }
             let ttl = cache.get("ttl").map(|_| string(cache, "ttl")).transpose()?;
             if ttl.as_deref().is_some_and(|s| !matches!(s, "30m" | "12h")) {
@@ -524,8 +606,17 @@ pub(super) fn openai_parts(parts: crate::json::Array<'_>, role: &str) -> Result<
 
 #[cfg(feature = "protocol-openai")]
 pub(super) fn mark_prefix(parts: &mut [Value], ttl: Option<&str>) -> Result<()> {
-    let part = parts.last_mut().filter(|p| p.get("prompt_cache_breakpoint").is_none()
-        && matches!(p["type"].as_str(), Some("text" | "input_text" | "image_url" | "input_image" | "file" | "input_file")))
+    let part = parts
+        .last_mut()
+        .filter(|p| {
+            p.get("prompt_cache_breakpoint").is_none()
+                && matches!(
+                    p["type"].as_str(),
+                    Some(
+                        "text" | "input_text" | "image_url" | "input_image" | "file" | "input_file"
+                    )
+                )
+        })
         .ok_or_else(|| Error::Invalid("cache breakpoint needs one preceding input part".into()))?;
     let mut cache = json!({"mode":"explicit"});
     if let Some(ttl) = ttl {

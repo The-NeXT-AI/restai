@@ -26,10 +26,16 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
         }
     }
     if let Some(bias) = v.get("logit_bias").filter(|b| !b.is_null()) {
-        let map = bias.as_object().ok_or_else(|| Error::Invalid("logit_bias must be an object".into()))?;
+        let map = bias
+            .as_object()
+            .ok_or_else(|| Error::Invalid("logit_bias must be an object".into()))?;
         for (id, value) in map.iter() {
-            if !id.bytes().all(|b| b.is_ascii_digit()) || id.parse::<u32>().is_err()
-                || value.as_f64().is_none_or(|v| !(-100.0..=100.0).contains(&v)) {
+            if !id.bytes().all(|b| b.is_ascii_digit())
+                || id.parse::<u32>().is_err()
+                || value
+                    .as_f64()
+                    .is_none_or(|v| !(-100.0..=100.0).contains(&v))
+            {
                 return Err(Error::Invalid("invalid logit_bias token or value".into()));
             }
             if value.as_f64() != Some(0.0) {
@@ -71,7 +77,8 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             crate::json::string_vec(stop)?
         };
     }
-    let mut legacy_calls = std::collections::HashMap::<String, std::collections::VecDeque<String>>::new();
+    let mut legacy_calls =
+        std::collections::HashMap::<String, std::collections::VecDeque<String>>::new();
     for (index, m) in array(v, "messages")?.iter().enumerate() {
         allowed(
             m,
@@ -90,7 +97,16 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             ],
         )?;
         let mut role = string(m, "role")?;
-        if !["system", "developer", "user", "assistant", "tool", "function"].contains(&role.as_str()) {
+        if ![
+            "system",
+            "developer",
+            "user",
+            "assistant",
+            "tool",
+            "function",
+        ]
+        .contains(&role.as_str())
+        {
             return Err(unsupported(format!("role {role}")));
         }
         if !m.at("audio").is_null() {
@@ -115,21 +131,30 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
         };
         if !m.at("refusal").is_null() {
             if role != "assistant" || content.iter().any(|c| matches!(c, Content::Refusal(_))) {
-                return Err(Error::Invalid("refusal needs an assistant message and a single representation".into()));
+                return Err(Error::Invalid(
+                    "refusal needs an assistant message and a single representation".into(),
+                ));
             }
             content.push(Content::Refusal(string(m, "refusal")?));
         }
         if role == "tool" || role == "function" {
             let id = if role == "function" {
                 role = "tool".into();
-                tool_name.as_ref().and_then(|name| legacy_calls.get_mut(name))
+                tool_name
+                    .as_ref()
+                    .and_then(|name| legacy_calls.get_mut(name))
                     .and_then(|calls| calls.pop_front())
-                    .ok_or_else(|| Error::Invalid("legacy function result has no matching call".into()))?
+                    .ok_or_else(|| {
+                        Error::Invalid("legacy function result has no matching call".into())
+                    })?
             } else {
                 string(m, "tool_call_id")?
             };
             content = vec![Content::ToolResult {
-                id, name: tool_name, result: m.at("content").to_owned(), is_error: false,
+                id,
+                name: tool_name,
+                result: m.at("content").to_owned(),
+                is_error: false,
             }];
         }
         if let Some(call) = m.get("function_call").filter(|call| !call.is_null()) {
@@ -139,10 +164,15 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             allowed(call, &["name", "arguments"])?;
             let name = string(call, "name")?;
             let id = format!("restai_legacy_call_{index}");
-            legacy_calls.entry(name.clone()).or_default().push_back(id.clone());
+            legacy_calls
+                .entry(name.clone())
+                .or_default()
+                .push_back(id.clone());
             content.push(Content::ToolCall {
                 thought_signature: None,
-                id, name, arguments: crate::json::from_str(&string(call, "arguments")?)?,
+                id,
+                name,
+                arguments: crate::json::from_str(&string(call, "arguments")?)?,
             });
         }
         if let Some(calls) = m.get("tool_calls").filter(|calls| !calls.is_null()) {
@@ -192,9 +222,14 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
     }
     if let Some(functions) = v.get("functions").filter(|functions| !functions.is_null()) {
         if !v.at("tools").is_null() {
-            return Err(Error::Invalid("mixed legacy and modern tool definitions".into()));
+            return Err(Error::Invalid(
+                "mixed legacy and modern tool definitions".into(),
+            ));
         }
-        for f in functions.as_array().ok_or_else(|| Error::Invalid("functions must be an array".into()))? {
+        for f in functions
+            .as_array()
+            .ok_or_else(|| Error::Invalid("functions must be an array".into()))?
+        {
             allowed(f, &["name", "description", "parameters"])?;
             r.tools.push(tool(f, "parameters")?);
         }
@@ -229,13 +264,22 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
             ));
         }
         let message_start = messages.len();
-        let structured = m.content.iter().any(|c| matches!(c,
-            Content::Media(_) | Content::Refusal(_) | Content::CacheBreakpoint { .. }));
+        let structured = m.content.iter().any(|c| {
+            matches!(
+                c,
+                Content::Media(_) | Content::Refusal(_) | Content::CacheBreakpoint { .. }
+            )
+        });
         let mut text = String::new();
         let mut parts = Vec::new();
         let mut calls = Vec::new();
-        let flush = |messages: &mut Vec<Value>, text: &mut String, parts: &mut Vec<Value>, calls: &mut Vec<Value>| {
-            if text.is_empty() && parts.is_empty() && calls.is_empty() { return; }
+        let flush = |messages: &mut Vec<Value>,
+                     text: &mut String,
+                     parts: &mut Vec<Value>,
+                     calls: &mut Vec<Value>| {
+            if text.is_empty() && parts.is_empty() && calls.is_empty() {
+                return;
+            }
             let content = if structured && !parts.is_empty() {
                 Value::Array(std::mem::take(parts))
             } else {
@@ -251,21 +295,40 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         let before = messages.len();
         for c in &m.content {
             match c {
-            Content::TextWithLogprobs { .. } => return Err(unsupported("token probabilities require an OpenAI output")),
-            Content::Annotations(_) => continue,
-            Content::Reasoning{..}|Content::RedactedThinking(_)|Content::ReasoningDetails(_)=>{},
-            Content::Text(t) if !structured => text.push_str(t),
-            Content::Text(t) => parts.push(json!({"type":"text","text":t})),
-            Content::Media(media) => parts.push(super::super::media::encode_openai(media, false)?),
-            Content::Refusal(t) => parts.push(json!({"type":"refusal","refusal":t})),
-            Content::CacheBreakpoint { ttl } => mark_prefix(&mut parts, ttl.as_deref())?,
-            Content::ToolCall { id, name, arguments, thought_signature } => {
-                let mut call = json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::json::to_string(arguments)?}});
-                super::attach_google_tool_signature(&mut call, thought_signature.as_deref());
-                calls.push(call);
+                Content::TextWithLogprobs { .. } => {
+                    return Err(unsupported("token probabilities require an OpenAI output"));
+                }
+                Content::Annotations(_) => continue,
+                Content::Reasoning { .. }
+                | Content::RedactedThinking(_)
+                | Content::ReasoningDetails(_) => {}
+                Content::Text(t) if !structured => text.push_str(t),
+                Content::Text(t) => parts.push(json!({"type":"text","text":t})),
+                Content::Media(media) => {
+                    parts.push(super::super::media::encode_openai(media, false)?)
+                }
+                Content::Refusal(t) => parts.push(json!({"type":"refusal","refusal":t})),
+                Content::CacheBreakpoint { ttl } => mark_prefix(&mut parts, ttl.as_deref())?,
+                Content::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    thought_signature,
+                } => {
+                    let mut call = json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::json::to_string(arguments)?}});
+                    super::attach_google_tool_signature(&mut call, thought_signature.as_deref());
+                    calls.push(call);
+                }
+                Content::ToolResult {
+                    id,
+                    result,
+                    is_error,
+                    ..
+                } => {
+                    flush(&mut messages, &mut text, &mut parts, &mut calls);
+                    messages.push(json!({"role":"tool","tool_call_id":id,"content":tool_result_text(result, *is_error)?}));
+                }
             }
-            Content::ToolResult{id,result,is_error,..}=>{flush(&mut messages,&mut text,&mut parts,&mut calls);messages.push(json!({"role":"tool","tool_call_id":id,"content":tool_result_text(result, *is_error)?}));}
-        }
         }
         flush(&mut messages, &mut text, &mut parts, &mut calls);
         if messages.len() == before {

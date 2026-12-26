@@ -96,7 +96,7 @@ impl ProtocolAdapter for Private {
         Ok(GenerateRequest {
             openai_options: None,
             generation_options: Default::default(),
-        reasoning: None,
+            reasoning: None,
             model: v["model"].as_str().unwrap_or("test").into(),
             messages: vec![],
             stream: v["stream"].as_bool().unwrap_or(false),

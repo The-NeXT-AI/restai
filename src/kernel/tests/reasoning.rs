@@ -188,9 +188,7 @@ fn bridged_reasoning_surfaces_as_summary_items_on_a_responses_client() {
     let c = adapter("openai")
         .decode_response(completion(json!("thought")))
         .unwrap();
-    let wire = adapter("openai-responses")
-        .encode_response(&c)
-        .unwrap();
+    let wire = adapter("openai-responses").encode_response(&c).unwrap();
     assert_eq!(wire["status"], "completed");
     let output = wire["output"].as_array().unwrap();
     assert_eq!(output[0]["type"], "reasoning");
@@ -223,9 +221,7 @@ fn bridged_reasoning_surfaces_as_summary_items_on_a_responses_client() {
             {"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]},
         ],
     });
-    let r = adapter("openai-responses")
-        .decode_request(history)
-        .unwrap();
+    let r = adapter("openai-responses").decode_request(history).unwrap();
     let encoded = adapter("openai-responses").encode_request(&r).unwrap();
     let items = encoded["input"].as_array().unwrap();
     assert_eq!(items[0]["type"], "reasoning");
@@ -515,14 +511,23 @@ fn portable_controls_convert_and_retention_stays_native() {
 fn chat_and_messages_reasoning_preferences_convert_to_responses() {
     for (controls, expected) in [
         (json!({"thinking":{"type":"disabled"}}), None),
-        (json!({"thinking":{"type":"disabled"},"reasoning_effort":"high"}), None),
+        (
+            json!({"thinking":{"type":"disabled"},"reasoning_effort":"high"}),
+            None,
+        ),
         (json!({"reasoning":{"enabled":false,"effort":"high"}}), None),
         (json!({"enable_thinking":false}), None),
         (json!({"reasoning_split":true}), None),
         (json!({"thinking":{"type":"adaptive"}}), None),
         (json!({"reasoning_effort":"none"}), Some("none")),
-        (json!({"thinking":{"type":"enabled","budget_tokens":4096}}), Some("medium")),
-        (json!({"reasoning":{"enabled":true,"effort":"low","max_tokens":32768}}), Some("low")),
+        (
+            json!({"thinking":{"type":"enabled","budget_tokens":4096}}),
+            Some("medium"),
+        ),
+        (
+            json!({"reasoning":{"enabled":true,"effort":"low","max_tokens":32768}}),
+            Some("low"),
+        ),
     ] {
         let mut v = request();
         v.as_object_mut()
@@ -532,7 +537,10 @@ fn chat_and_messages_reasoning_preferences_convert_to_responses() {
         let wire = adapter("openai-responses").encode_request(&r).unwrap();
         assert_eq!(wire["reasoning"]["effort"].as_str(), expected, "{controls}");
         if expected.is_none() {
-            assert!(!wire.as_object().unwrap().contains_key("reasoning"), "{controls}");
+            assert!(
+                !wire.as_object().unwrap().contains_key("reasoning"),
+                "{controls}"
+            );
         }
         assert_eq!(wire["max_output_tokens"], 128);
     }
@@ -600,7 +608,13 @@ fn native_reasoning_settings_round_trip_and_context_scope_stays_native() {
         adapter("gemini").encode_request(&r).unwrap()["generationConfig"],
         v["generationConfig"]
     );
-    assert!(adapter("openai").encode_request(&r).unwrap().get("reasoning_effort").is_none());
+    assert!(
+        adapter("openai")
+            .encode_request(&r)
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none()
+    );
     let v = json!({"model":"m","input":"hi","reasoning":{"effort":"high","summary":"auto","context":"all_turns"}});
     let r = adapter("openai-responses")
         .decode_request(v.clone())

@@ -591,10 +591,9 @@ async fn shared_interactions_conversion_does_not_require_explicit_store_false() 
         let server = mock(move |r| {
             let call_index = count.fetch_add(1, Ordering::SeqCst);
             async move {
-                let input: Value = serde_json::from_slice(
-                    &r.into_body().collect().await.unwrap().to_bytes(),
-                )
-                .unwrap();
+                let input: Value =
+                    serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
                 assert_eq!(input["model"], "fixed");
                 if target == "openai" {
                     assert_eq!(input["messages"][0]["content"], "hi");

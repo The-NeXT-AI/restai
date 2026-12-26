@@ -631,7 +631,8 @@ fn openai_live_does_not_shrink_existing_default_admission_limits() {
     let mut c = config("ws://127.0.0.1:9/vendor", Protocol::OpenaiRealtime)
         .legacy(&AuthPolicy::HostManaged);
     c.routes[0].api_key_env = None;
-    let before = native::prepare(c.clone(), Registry::builtins(), native::resources(&c), None).unwrap();
+    let before =
+        native::prepare(c.clone(), Registry::builtins(), native::resources(&c), None).unwrap();
     c.routes.push(crate::Route {
         path: "/v1/live/sessions".into(),
         client_protocol: "openai-live".into(),
@@ -644,7 +645,8 @@ fn openai_live_does_not_shrink_existing_default_admission_limits() {
         filters: vec![],
         portal_models: false,
     });
-    let after = native::prepare(c.clone(), Registry::builtins(), native::resources(&c), None).unwrap();
+    let after =
+        native::prepare(c.clone(), Registry::builtins(), native::resources(&c), None).unwrap();
     assert_eq!(before.reading_limit, after.reading_limit);
     assert_eq!(before.route_limit, after.route_limit);
     assert_eq!(before.upstream_limit, after.upstream_limit);

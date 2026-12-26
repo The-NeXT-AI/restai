@@ -228,8 +228,13 @@ pub(super) fn decode(v: Ref<'_>) -> Result<Completion> {
     })
 }
 pub(super) fn encode(c: &Completion) -> Result<Value> {
-    if c.openai_metadata.as_ref().is_some_and(|m| m.moderation.is_some()) {
-        return Err(Error::Unsupported("moderation results require an OpenAI client".into()));
+    if c.openai_metadata
+        .as_ref()
+        .is_some_and(|m| m.moderation.is_some())
+    {
+        return Err(Error::Unsupported(
+            "moderation results require an OpenAI client".into(),
+        ));
     }
     let tools = c
         .content

@@ -141,7 +141,9 @@ impl StreamingSession {
                 let rate = if self.backend == Backend::Cosyvoice && p.get("sample_rate").is_none() {
                     22050
                 } else {
-                    p["sample_rate"].as_u64().and_then(|n| u32::try_from(n).ok())
+                    p["sample_rate"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
                         .ok_or_else(|| invalid("speech requires explicit sample_rate"))?
                 };
                 let rates: &[u32] = match self.backend {
@@ -264,9 +266,11 @@ impl StreamingSession {
             .audio_bytes
             .checked_add(bytes.len() as u64)
             .filter(|n| {
-                (self.frames.is_some() || *n <= duration
-                    .saturating_mul(u64::from(self.rate))
-                    .saturating_mul(2))
+                (self.frames.is_some()
+                    || *n
+                        <= duration
+                            .saturating_mul(u64::from(self.rate))
+                            .saturating_mul(2))
                     && (self.backend == Backend::Paraformer || *n <= self.max_output_bytes as u64)
             })
             .ok_or(crate::Error::Limit("live speech audio"))?;
@@ -284,7 +288,9 @@ impl StreamingSession {
         {
             return Err(protocol("unexpected speech output audio"));
         }
-        if let Some(frames) = &mut self.frames { frames.push(bytes)?; }
+        if let Some(frames) = &mut self.frames {
+            frames.push(bytes)?;
+        }
         self.audio(bytes)
             .map_err(|_| protocol("speech output audio exceeds bounds"))
     }

@@ -46,8 +46,13 @@ fn string(v: Ref<'_>, field: &str) -> Result<String> {
 }
 
 pub(super) fn encode(c: &Completion) -> Result<Value> {
-    if c.openai_metadata.as_ref().is_some_and(|m| m.moderation.is_some()) {
-        return Err(Error::Unsupported("moderation results require an OpenAI client".into()));
+    if c.openai_metadata
+        .as_ref()
+        .is_some_and(|m| m.moderation.is_some())
+    {
+        return Err(Error::Unsupported(
+            "moderation results require an OpenAI client".into(),
+        ));
     }
     if c.content
         .iter()
@@ -55,7 +60,11 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
     {
         return Err(Error::Protocol("tool result in completion".into()));
     }
-    let reason = if c.content.iter().any(|part| matches!(part, Content::Refusal(_))) {
+    let reason = if c
+        .content
+        .iter()
+        .any(|part| matches!(part, Content::Refusal(_)))
+    {
         "refusal"
     } else {
         wire_reason(c.reason)?
@@ -113,7 +122,8 @@ pub(super) fn update_usage(v: Ref<'_>, uncached_input: &mut u64, usage: &mut Usa
 }
 
 pub(super) fn wire_usage(usage: Usage) -> Value {
-    let input = usage.input
+    let input = usage
+        .input
         .saturating_sub(usage.cached_input.unwrap_or(0))
         .saturating_sub(usage.cache_write_input.unwrap_or(0));
     let mut value = json!({"input_tokens":input,"output_tokens":usage.output});

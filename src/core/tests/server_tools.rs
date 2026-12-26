@@ -290,7 +290,14 @@ async fn server_tools_json_protocol_matrix_and_per_round_usage() {
                 "{client}->{upstream}: {}",
                 String::from_utf8_lossy(&bytes)
             );
-            assert!(model.seen.lock().unwrap().iter().all(|v| v.get("private_hint").is_none()));
+            assert!(
+                model
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|v| v.get("private_hint").is_none())
+            );
             let result = model.seen.lock().unwrap()[1].to_string();
             for marker in ["iVBORw0KGgo=", "audio/wav", "repo://example/reference"] {
                 assert!(
@@ -541,7 +548,13 @@ async fn server_tools_client_cannot_expand_allowlist_or_mix_tools() {
     let mut v = input("openai", false);
     v["tools"] = json!([{"type":"function","function":{"name":"client_tool","description":"client tool","parameters":{"type":"object"}}}]);
     assert_eq!(request(&g, v).await.0, 400);
-    let g = gateway(&model.server.url, "anthropic", "openai", settings(&m.server.url)).await;
+    let g = gateway(
+        &model.server.url,
+        "anthropic",
+        "openai",
+        settings(&m.server.url),
+    )
+    .await;
     let mut missing_cap = input("anthropic", false);
     missing_cap.as_object_mut().unwrap().remove("max_tokens");
     assert_eq!(request(&g, missing_cap).await.0, 400);

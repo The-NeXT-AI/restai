@@ -103,7 +103,15 @@ impl SpeechRequest {
         max_audio_seconds: u64,
         max_text_bytes: usize,
     ) -> Result<Self> {
-        Self::parse_client_with_policy(source, backend, body, content_type, max_audio_seconds, max_text_bytes, true)
+        Self::parse_client_with_policy(
+            source,
+            backend,
+            body,
+            content_type,
+            max_audio_seconds,
+            max_text_bytes,
+            true,
+        )
     }
 
     pub fn parse_client_with_policy(
@@ -185,7 +193,14 @@ impl SpeechRequest {
         max_audio_seconds: u64,
         max_text_bytes: usize,
     ) -> Result<Self> {
-        Self::parse_with_policy(backend, body, content_type, max_audio_seconds, max_text_bytes, true)
+        Self::parse_with_policy(
+            backend,
+            body,
+            content_type,
+            max_audio_seconds,
+            max_text_bytes,
+            true,
+        )
     }
 
     fn parse_with_policy(
@@ -835,8 +850,11 @@ impl Session {
                 (mime, subtitles(self.sentences, vtt, self.max_output)?)
             }
             OutputFormat::VerboseJson => {
-                let mut sentences = self.sentences.into_values()
-                    .filter(|s| s.final_).collect::<Vec<_>>();
+                let mut sentences = self
+                    .sentences
+                    .into_values()
+                    .filter(|s| s.final_)
+                    .collect::<Vec<_>>();
                 sentences.sort_by_key(|s| s.begin_ms);
                 let mut text = String::new();
                 let mut segments = Vec::new();

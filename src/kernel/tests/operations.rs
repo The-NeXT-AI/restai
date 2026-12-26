@@ -265,9 +265,14 @@ fn dashscope_retrieval_preserves_legacy_wire_and_response_shapes() {
         json!({"results":results,"meta":{"billed_units":{"input_tokens":4}}})
     );
     assert_eq!(
-        convert_json_request(cohere, rerank,
-            &json!({"query":"q","documents":["a"],"top_n":2}), "qwen3-vl-rerank")
-            .unwrap()["parameters"]["top_n"], 1
+        convert_json_request(
+            cohere,
+            rerank,
+            &json!({"query":"q","documents":["a"],"top_n":2}),
+            "qwen3-vl-rerank"
+        )
+        .unwrap()["parameters"]["top_n"],
+        1
     );
 }
 
@@ -276,10 +281,19 @@ fn input_items_include_accepts_both_array_spellings_and_keeps_repeated_values() 
     let base = url::Url::parse("https://example.invalid/items").unwrap();
     let args = "include=message.output_text.logprobs&include%5B%5D=reasoning.encrypted_content";
     let url = bind_query(base.clone(), Operation::ResponseInputItems, args).unwrap();
-    assert_eq!(url.query_pairs().into_owned().collect::<Vec<_>>(), vec![
-        ("include[]".to_owned(), "message.output_text.logprobs".to_owned()),
-        ("include[]".to_owned(), "reasoning.encrypted_content".to_owned()),
-    ]);
+    assert_eq!(
+        url.query_pairs().into_owned().collect::<Vec<_>>(),
+        vec![
+            (
+                "include[]".to_owned(),
+                "message.output_text.logprobs".to_owned()
+            ),
+            (
+                "include[]".to_owned(),
+                "reasoning.encrypted_content".to_owned()
+            ),
+        ]
+    );
     assert!(bind_query(base, Operation::ResponseInputItems, "include=ok&api_key=x").is_err());
 }
 

@@ -64,10 +64,12 @@ impl<'a> Exchange<'a> {
             let mut extra = HeaderMap::new();
             plugin.websocket_headers(&self.context, self.client_headers, &mut extra)?;
             for (name, value) in &extra {
-                if matches!(name.as_str(), "authorization" | "x-api-key" | "x-goog-api-key")
-                    || (!reserved(name, self.client_headers)
-                        && !name.as_str().starts_with("sec-websocket-")
-                        && name != header::ORIGIN)
+                if matches!(
+                    name.as_str(),
+                    "authorization" | "x-api-key" | "x-goog-api-key"
+                ) || (!reserved(name, self.client_headers)
+                    && !name.as_str().starts_with("sec-websocket-")
+                    && name != header::ORIGIN)
                 {
                     output.insert(name.clone(), value.clone());
                 }

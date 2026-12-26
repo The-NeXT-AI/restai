@@ -363,7 +363,10 @@ pub(super) fn install(ctx: &Ctx<'_>, limit: usize) -> rquickjs::Result<()> {
                 use crate::protocol::{builtin_adapter, compatibility::Conversion};
                 if !Conversion::supports(&from, &to) {
                     let request = request(&protocol(&from)?, input, &path, limit)?;
-                    return Ok(Output(protocol(&to)?.encode_request(&request).map_err(err)?, limit));
+                    return Ok(Output(
+                        protocol(&to)?.encode_request(&request).map_err(err)?,
+                        limit,
+                    ));
                 }
                 let client = builtin_adapter(&from).map_err(err)?;
                 let upstream = builtin_adapter(&to).map_err(err)?;
@@ -375,8 +378,12 @@ pub(super) fn install(ctx: &Ctx<'_>, limit: usize) -> rquickjs::Result<()> {
                 } else {
                     owned(input, limit)?
                 };
-                if !path.is_empty() && let Some(metadata) = client.path_metadata(&path).map_err(err)? {
-                    let body = input.as_object_mut().ok_or_else(|| err("expected request object"))?;
+                if !path.is_empty()
+                    && let Some(metadata) = client.path_metadata(&path).map_err(err)?
+                {
+                    let body = input
+                        .as_object_mut()
+                        .ok_or_else(|| err("expected request object"))?;
                     body.insert("model".into(), Value::String(metadata.model));
                     body.insert("stream".into(), Value::Bool(metadata.stream));
                 }

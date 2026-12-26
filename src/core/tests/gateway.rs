@@ -186,7 +186,11 @@ async fn chat_with_legacy_thinking_off_reaches_a_responses_upstream() {
         })))
     })
     .await;
-    let proxy = gateway(config(&upstream.url, "openai", "openai-responses"), Registry::builtins()).await;
+    let proxy = gateway(
+        config(&upstream.url, "openai", "openai-responses"),
+        Registry::builtins(),
+    )
+    .await;
     let response: Value = reqwest::Client::new()
         .post(format!("{}/v1/chat/completions", proxy.url))
         .json(&json!({
@@ -220,12 +224,20 @@ async fn anthropic_conversion_delivers_openai_url_citations() {
                        "refusal":null,"annotations":annotations},"finish_reason":"stop"}],
             "usage":{"prompt_tokens":20,"completion_tokens":5}
         })))
-    }).await;
-    let proxy = gateway(config(&upstream.url, "anthropic", "openai"), Registry::builtins()).await;
+    })
+    .await;
+    let proxy = gateway(
+        config(&upstream.url, "anthropic", "openai"),
+        Registry::builtins(),
+    )
+    .await;
     let client = reqwest::Client::new();
     for (text, expected) in [
         ("plain answer", "LUNA_OK"),
-        ("with citation", "LUNA_OK\n\n[Source](<https://example.test/>)"),
+        (
+            "with citation",
+            "LUNA_OK\n\n[Source](<https://example.test/>)",
+        ),
     ] {
         let response = client.post(format!("{}/v1/chat/completions", proxy.url))
             .json(&json!({"model":"gpt-6-luna","max_tokens":100,"messages":[{"role":"user","content":text}]}))
@@ -325,7 +337,13 @@ async fn request_fields_forward_and_drop_only_configured_fields() {
         let response = http.post(&url).json(&unknown).send().await.unwrap();
         if strict {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            assert!(response.text().await.unwrap().contains("field not_configured"));
+            assert!(
+                response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("field not_configured")
+            );
         } else {
             assert_eq!(response.status(), StatusCode::OK);
             let out = observed.lock().unwrap().pop().unwrap();
@@ -430,10 +448,16 @@ async fn token_count_never_reenters_its_inference_bridge() {
     c.retired_model_prefixes = vec!["glm".into()];
     let proxy = gateway(c, Registry::builtins()).await;
     let client = reqwest::Client::new();
-    for (model, expected) in [("gpt-6-luna", StatusCode::NOT_IMPLEMENTED), ("glm-5.3", StatusCode::NOT_FOUND)] {
-        let response = client.post(format!("{}/v1/messages/count_tokens", proxy.url))
+    for (model, expected) in [
+        ("gpt-6-luna", StatusCode::NOT_IMPLEMENTED),
+        ("glm-5.3", StatusCode::NOT_FOUND),
+    ] {
+        let response = client
+            .post(format!("{}/v1/messages/count_tokens", proxy.url))
             .json(&json!({"model":model,"messages":[{"role":"user","content":"Count this."}]}))
-            .send().await.unwrap();
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), expected);
     }
 }
@@ -3396,7 +3420,9 @@ async fn gemini_url_routes_resolve_provider_prefixed_public_ids() {
             server.url
         ))
         .header("Content-Type", "application/json")
-        .body(r#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":64}}"#)
+        .body(
+            r#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":64}}"#,
+        )
         .send()
         .await
         .unwrap();
@@ -3426,19 +3452,19 @@ async fn protocol_native_credentials_authenticate_their_own_entries() {
 
     // Gemini entries accept x-goog-api-key; anthropic entries x-api-key.
     let ok = http
-        .post(format!("{}/v1beta/models/glm-x:generateContent", gemini_server.url))
+        .post(format!(
+            "{}/v1beta/models/glm-x:generateContent",
+            gemini_server.url
+        ))
         .header("x-goog-api-key", &key)
         .header("Content-Type", "application/json")
-        .body(r#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":64}}"#)
+        .body(
+            r#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":64}}"#,
+        )
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        ok.status(),
-        StatusCode::OK,
-        "{}",
-        ok.text().await.unwrap()
-    );
+    assert_eq!(ok.status(), StatusCode::OK, "{}", ok.text().await.unwrap());
     let ok = http
         .post(format!("{}/v1/messages", messages_server.url))
         .header("x-api-key", &key)
@@ -3740,37 +3766,75 @@ async fn restores_gemini_tool_signature_through_responses_without_sharing_it_acr
     }).await;
     let mut config = config(&upstream.url, "openai-responses", "gemini");
     config.routes[0].upstream_model = None;
-    config.routes[0].upstream_url = format!("{}/v1beta/models/provider-model:generateContent", upstream.url);
+    config.routes[0].upstream_url = format!(
+        "{}/v1beta/models/provider-model:generateContent",
+        upstream.url
+    );
     let server = gateway(config, Registry::builtins()).await;
     let url = format!("{}/v1/chat/completions", server.url);
     let http = client();
     for streaming in [false, true] {
-        let reply = http.post(&url).bearer_auth("fixture-a")
-            .json(&json!({"model":"fixture","input":"Look it up.","store":false,"stream":streaming}))
-            .send().await.unwrap().error_for_status().unwrap();
+        let reply = http
+            .post(&url)
+            .bearer_auth("fixture-a")
+            .json(
+                &json!({"model":"fixture","input":"Look it up.","store":false,"stream":streaming}),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
         let first: Value = if streaming {
             let events = reply.text().await.unwrap();
-            events.lines().filter_map(|line| line.strip_prefix("data: "))
+            events
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                 .find(|event| event["type"] == "response.completed")
-                .expect("Responses terminal")["response"].clone()
+                .expect("Responses terminal")["response"]
+                .clone()
         } else {
             reply.json().await.unwrap()
         };
         let call = &first["output"][0];
         assert_eq!(call["name"], "lookup");
-        let input = |call: &Value| json!({"model":"fixture","store":false,"input":[
-            {"role":"user","content":"Look it up."},call,
-            {"type":"function_call_output","call_id":call["call_id"],"output":"Found"}
-        ]});
-        let wrong_credential = http.post(&url).bearer_auth("fixture-b").json(&input(call)).send().await.unwrap();
+        let input = |call: &Value| {
+            json!({"model":"fixture","store":false,"input":[
+                {"role":"user","content":"Look it up."},call,
+                {"type":"function_call_output","call_id":call["call_id"],"output":"Found"}
+            ]})
+        };
+        let wrong_credential = http
+            .post(&url)
+            .bearer_auth("fixture-b")
+            .json(&input(call))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(wrong_credential.status(), StatusCode::BAD_REQUEST);
         let mut changed = call.clone();
         changed["arguments"] = json!("{\"city\":\"上海\"}");
-        let wrong_args = http.post(&url).bearer_auth("fixture-a").json(&input(&changed)).send().await.unwrap();
+        let wrong_args = http
+            .post(&url)
+            .bearer_auth("fixture-a")
+            .json(&input(&changed))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(wrong_args.status(), StatusCode::BAD_REQUEST);
-        let result: Value = http.post(&url).bearer_auth("fixture-a").json(&input(call)).send().await
-            .unwrap().error_for_status().unwrap().json().await.unwrap();
+        let result: Value = http
+            .post(&url)
+            .bearer_auth("fixture-a")
+            .json(&input(call))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(result["output"][0]["content"][0]["text"], "Done");
     }
 }

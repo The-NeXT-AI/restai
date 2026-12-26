@@ -328,10 +328,7 @@ fn reasoning_sse_roundtrip_preserves_step_order_terminal_content_and_usage() {
         (reasoning.as_str(), answer.as_str(), thoughts_ended),
         ("先思考", "你好", 1)
     );
-    assert_eq!(
-        usage,
-        Some(Usage::new(3, 2))
-    );
+    assert_eq!(usage, Some(Usage::new(3, 2)));
 }
 
 #[test]
@@ -437,10 +434,7 @@ fn text_sse_is_incremental_and_final_usage_is_observed() {
         for delta in d.decode(e).unwrap() {
             match delta {
                 Delta::Text(t) => text.push_str(&t),
-                Delta::Usage(u) => assert_eq!(
-                    u,
-                    Usage::new(3, 2)
-                ),
+                Delta::Usage(u) => assert_eq!(u, Usage::new(3, 2)),
                 Delta::End => terminal = true,
                 _ => {}
             }

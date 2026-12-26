@@ -5,7 +5,10 @@ use crate::{Error, Result};
 use serde_json::{Value, json};
 
 pub(super) fn supports_style(model: &str) -> bool {
-    matches!(model.rsplit('/').next(), Some("gemini-3.8-flash-tts" | "gemini-3.8-flash-lite-tts"))
+    matches!(
+        model.rsplit('/').next(),
+        Some("gemini-3.8-flash-tts" | "gemini-3.8-flash-lite-tts")
+    )
 }
 
 pub(super) fn to_google(v: &Value, model: &str) -> Result<Value> {

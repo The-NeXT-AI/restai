@@ -218,7 +218,11 @@ pub fn inline_edit(body: &[u8], boundary: &str) -> Result<serde_json::Value> {
     inline_edit_with_policy(body, boundary, true)
 }
 
-pub fn inline_edit_with_policy(body: &[u8], boundary: &str, strict: bool) -> Result<serde_json::Value> {
+pub fn inline_edit_with_policy(
+    body: &[u8],
+    boundary: &str,
+    strict: bool,
+) -> Result<serde_json::Value> {
     use base64::Engine;
     use serde_json::{Value, json};
     let mut input = json!({});
@@ -248,12 +252,14 @@ pub fn inline_edit_with_policy(body: &[u8], boundary: &str, strict: bool) -> Res
             return Err(invalid());
         }
         input[part.name] = match part.name {
-            "prompt" | "model" | "size" | "response_format" | "output_format"
-            | "quality" | "moderation" | "background" => {
+            "prompt" | "model" | "size" | "response_format" | "output_format" | "quality"
+            | "moderation" | "background" => {
                 Value::String(std::str::from_utf8(data).map_err(|_| invalid())?.into())
             }
             "user" | "metadata" | "style" | "input_fidelity" | "complexity" | "reasoning"
-            | "output_compression" | "safety_identifier" | "seed" if !strict => {
+            | "output_compression" | "safety_identifier" | "seed"
+                if !strict =>
+            {
                 // Reserve the field name for duplicate detection until adapt_options.
                 std::str::from_utf8(data).map_err(|_| invalid())?;
                 Value::Null

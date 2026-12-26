@@ -103,7 +103,13 @@ impl ResponseContext {
             "parallel_tool_calls":r.parallel_tool_calls.unwrap_or(true),"store":false});
         if let Some(options) = &r.openai_options {
             // The actual serving tier can differ from the one requested.
-            for key in ["metadata", "prompt_cache_key", "prompt_cache_retention", "safety_identifier", "user"] {
+            for key in [
+                "metadata",
+                "prompt_cache_key",
+                "prompt_cache_retention",
+                "safety_identifier",
+                "user",
+            ] {
                 if let Some(value) = options.get(key) {
                     fields[key] = value.clone();
                 }

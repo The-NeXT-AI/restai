@@ -15,7 +15,13 @@ pub struct Usage {
 }
 impl Usage {
     pub const fn new(input: u64, output: u64) -> Self {
-        Self { input, output, cached_input: None, cache_write_input: None, reasoning_output: None }
+        Self {
+            input,
+            output,
+            cached_input: None,
+            cache_write_input: None,
+            reasoning_output: None,
+        }
     }
     pub fn total(self) -> u64 {
         self.input.saturating_add(self.output)

@@ -216,7 +216,8 @@ pub(crate) fn annotations(value: Ref<'_>) -> Result<Vec<serde_json::Value>> {
     if value.is_null() {
         return Ok(Vec::new());
     }
-    let list = value.as_array()
+    let list = value
+        .as_array()
         .ok_or_else(|| Error::Protocol("text annotations must be an array".into()))?;
     if list.len() > 128 {
         return Err(Error::Limit("text annotations"));
@@ -229,16 +230,23 @@ pub(crate) fn annotations(value: Ref<'_>) -> Result<Vec<serde_json::Value>> {
             let raw_url = string(citation, "url")?;
             let parsed = url::Url::parse(raw_url)
                 .map_err(|_| Error::Protocol("invalid citation URL".into()))?;
-            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none()
-                || !parsed.username().is_empty() || parsed.password().is_some()
-                || raw_url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            if !matches!(parsed.scheme(), "http" | "https")
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || raw_url
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
             {
                 return Err(Error::Protocol("invalid citation URL".into()));
             }
             let mut data = citation.to_owned();
             data["type"] = serde_json::json!("url_citation");
             output.push(data);
-        } else if matches!(typ.as_str(), Some("file_citation" | "container_file_citation" | "file_path")) {
+        } else if matches!(
+            typ.as_str(),
+            Some("file_citation" | "container_file_citation" | "file_path")
+        ) {
             string(annotation, "file_id")?;
             output.push(annotation.to_owned());
         }
@@ -246,10 +254,7 @@ pub(crate) fn annotations(value: Ref<'_>) -> Result<Vec<serde_json::Value>> {
     Ok(output)
 }
 
-pub(crate) fn push_annotations(
-    output: &mut Vec<Content>,
-    value: Ref<'_>,
-) -> Result<()> {
+pub(crate) fn push_annotations(output: &mut Vec<Content>, value: Ref<'_>) -> Result<()> {
     let annotations = annotations(value)?;
     if !annotations.is_empty() {
         output.push(Content::Annotations(annotations));
@@ -264,7 +269,8 @@ pub(crate) fn cited_text(text: &str, annotations: Ref<'_>) -> Result<String> {
     if annotations.is_null() {
         return Ok(result);
     }
-    let annotations = annotations.as_array()
+    let annotations = annotations
+        .as_array()
         .ok_or_else(|| Error::Protocol("text annotations must be an array".into()))?;
     let mut seen = std::collections::HashSet::new();
     for annotation in annotations {
@@ -273,16 +279,24 @@ pub(crate) fn cited_text(text: &str, annotations: Ref<'_>) -> Result<String> {
             _ => continue,
         };
         let raw_url = string(citation, "url")?;
-        let parsed = url::Url::parse(raw_url)
-            .map_err(|_| Error::Protocol("invalid citation URL".into()))?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none()
-            || !parsed.username().is_empty() || parsed.password().is_some()
-            || raw_url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        let parsed =
+            url::Url::parse(raw_url).map_err(|_| Error::Protocol("invalid citation URL".into()))?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || raw_url
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
         {
             return Err(Error::Protocol("invalid citation URL".into()));
         }
         if seen.insert(raw_url) {
-            let title = citation.at("title").as_str().filter(|s| !s.trim().is_empty()).unwrap_or("Source");
+            let title = citation
+                .at("title")
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Source");
             let mut label = String::new();
             for ch in title.chars() {
                 match ch {
@@ -295,7 +309,11 @@ pub(crate) fn cited_text(text: &str, annotations: Ref<'_>) -> Result<String> {
                     _ => {}
                 }
             }
-            let url = parsed.as_str().replace('<', "%3C").replace('>', "%3E").replace('\\', "%5C");
+            let url = parsed
+                .as_str()
+                .replace('<', "%3C")
+                .replace('>', "%3E")
+                .replace('\\', "%5C");
             write!(result, "\n\n[{label}](<{url}>)").expect("write to String");
         }
     }
@@ -315,7 +333,8 @@ fn openai_part(v: Ref<'_>, output: bool) -> Result<Content> {
     match v.at("type").as_str() {
         Some("text" | "input_text" | "output_text") => {
             fields(v, &["type", "text", "annotations", "logprobs"])?;
-            if !output && let Some(logprobs) = v.get("logprobs").filter(|values| !values.is_null())
+            if !output
+                && let Some(logprobs) = v.get("logprobs").filter(|values| !values.is_null())
                 && !logprobs.as_array().is_some_and(|values| values.is_empty())
             {
                 return Err(Error::Unsupported("unmapped text logprobs".into()));
@@ -756,7 +775,20 @@ pub fn reject_shared_references(value: Ref<'_>) -> Result<()> {
                 ));
             }
             for (key, v) in object.iter() {
-                if v.is_null() && matches!(key, "container" | "continuationToken" | "continuation_token" | "previous_response_id" | "conversation" | "comparison_response_id" | "previous_interaction_id" | "cachedContent" | "cached_content") {
+                if v.is_null()
+                    && matches!(
+                        key,
+                        "container"
+                            | "continuationToken"
+                            | "continuation_token"
+                            | "previous_response_id"
+                            | "conversation"
+                            | "comparison_response_id"
+                            | "previous_interaction_id"
+                            | "cachedContent"
+                            | "cached_content"
+                    )
+                {
                     continue;
                 }
                 if [

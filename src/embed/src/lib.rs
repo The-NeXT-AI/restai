@@ -18,5 +18,5 @@ pub use restai_gateway_runtime::{
     logging, portal, routing, server_tools, telemetry, token_counting,
 };
 
-pub use restai_gateway_runtime::{SpeechBridgeConfig, websocket};
 pub use restai_gateway_runtime::config::{LiveWebRtcConfig, OperationDefaults, UpstreamProxy};
+pub use restai_gateway_runtime::{SpeechBridgeConfig, websocket};

@@ -61,20 +61,34 @@ impl Decoder {
             });
         }
     }
-    fn tool(&mut self, index: usize, id: String, name: String, thought_signature: Option<String>, out: &mut Output<'_>) -> Result<()> {
+    fn tool(
+        &mut self,
+        index: usize,
+        id: String,
+        name: String,
+        thought_signature: Option<String>,
+        out: &mut Output<'_>,
+    ) -> Result<()> {
         if id.is_empty() || name.is_empty() || id.len() > 512 || name.len() > 256 {
             return Err(Error::Limit("tool metadata"));
         }
         if self.tools.contains_key(&index) {
             return Err(protocol("duplicate tool start"));
         }
-        self.retained = self.retained.saturating_add(id.len() + name.len() + thought_signature.as_ref().map_or(0, String::len));
+        self.retained = self.retained.saturating_add(
+            id.len() + name.len() + thought_signature.as_ref().map_or(0, String::len),
+        );
         if self.tools.len() >= 128 || self.retained > self.max {
             return Err(Error::Limit("stream tool state"));
         }
         self.tools.insert(index, true);
         self.saw_tool = true;
-        out.push(Delta::ToolStart { index, id, name, thought_signature });
+        out.push(Delta::ToolStart {
+            index,
+            id,
+            name,
+            thought_signature,
+        });
         Ok(())
     }
 }
@@ -131,12 +145,23 @@ impl Decoder {
                         if part.get("thought").is_some_and(|b| !b.is_boolean()) {
                             return Err(protocol("thought must be boolean"));
                         }
-                        if fields.keys().filter(|k| !matches!(*k, "thought" | "thoughtSignature")).count() != 1 {
+                        if fields
+                            .keys()
+                            .filter(|k| !matches!(*k, "thought" | "thoughtSignature"))
+                            .count()
+                            != 1
+                        {
                             return Err(protocol("Gemini part needs exactly one data field"));
                         }
                         for key in fields.keys() {
-                            if !["text", "functionCall", "functionResponse", "thought", "thoughtSignature"]
-                                .contains(&key)
+                            if ![
+                                "text",
+                                "functionCall",
+                                "functionResponse",
+                                "thought",
+                                "thoughtSignature",
+                            ]
+                            .contains(&key)
                             {
                                 return Err(protocol(format!("unsupported Gemini part {key}")));
                             }
@@ -170,7 +195,9 @@ impl Decoder {
                             } else {
                                 format!("call_{i}")
                             };
-                            let signature = super::super::model::request::thought_signature(part.at("thoughtSignature"))?;
+                            let signature = super::super::model::request::thought_signature(
+                                part.at("thoughtSignature"),
+                            )?;
                             self.tool(i, id, string(f, "name")?, signature, out)?;
                             let args = f.get("args");
                             if args.is_some_and(|a| !a.is_object()) {
@@ -458,11 +485,15 @@ impl StreamEncoder for Encoder {
         match delta {
             Delta::OpenaiMetadata(metadata) => {
                 if metadata.moderation.is_some() {
-                    return Err(Error::Unsupported("moderation results require an OpenAI client".into()));
+                    return Err(Error::Unsupported(
+                        "moderation results require an OpenAI client".into(),
+                    ));
                 }
             }
             Delta::TextWithLogprobs { .. } => {
-                return Err(Error::Unsupported("target cannot preserve token log probabilities".into()));
+                return Err(Error::Unsupported(
+                    "target cannot preserve token log probabilities".into(),
+                ));
             }
             Delta::Annotations(_) => {}
             Delta::Start { id, model, usage } => {
@@ -509,7 +540,12 @@ impl StreamEncoder for Encoder {
                     "target protocol has no lossless refusal delta".into(),
                 ));
             }
-            Delta::ToolStart { index, id, name, thought_signature } => {
+            Delta::ToolStart {
+                index,
+                id,
+                name,
+                thought_signature,
+            } => {
                 if !self.started
                     || self.reason.is_some()
                     || self.tools.contains_key(&index)
@@ -517,7 +553,9 @@ impl StreamEncoder for Encoder {
                 {
                     return Err(protocol("invalid ToolStart"));
                 }
-                self.retain(id.len() + name.len() + thought_signature.as_ref().map_or(0, String::len))?;
+                self.retain(
+                    id.len() + name.len() + thought_signature.as_ref().map_or(0, String::len),
+                )?;
 
                 self.tools.insert(
                     index,
@@ -553,7 +591,12 @@ impl StreamEncoder for Encoder {
                     if !args.is_object() {
                         return Err(protocol("tool arguments must be object"));
                     }
-                    parts.push(super::request::function_call(&t.id, &t.name, &args, t.thought_signature.as_deref()));
+                    parts.push(super::request::function_call(
+                        &t.id,
+                        &t.name,
+                        &args,
+                        t.thought_signature.as_deref(),
+                    ));
                 }
                 out.push(self.gemini(parts, Some(super::response::wire_reason(reason)?), true)?);
 

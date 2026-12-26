@@ -592,13 +592,30 @@ fn asr_subtitles_use_final_supplier_milliseconds_in_chronological_order() {
 #[test]
 fn loose_speech_preserves_asr_text_and_final_times_and_bounds_tts_rate() {
     use restai_kernel::protocol::operations::{Format, Operation, Spec};
-    let source = Spec { name: "openai-transcriptions", operation: Operation::Transcription, format: Format::Openai };
-    let body = multipart(&[0, 0], &[
-        ("audio_format", "pcm"), ("sample_rate", "16000"), ("response_format", "verbose_json")
-    ]);
-    let parse = |strict| SpeechRequest::parse_client_with_policy(
-        source, Backend::Paraformer, body.clone(), "multipart/form-data; boundary=b", 1, 16000, strict
+    let source = Spec {
+        name: "openai-transcriptions",
+        operation: Operation::Transcription,
+        format: Format::Openai,
+    };
+    let body = multipart(
+        &[0, 0],
+        &[
+            ("audio_format", "pcm"),
+            ("sample_rate", "16000"),
+            ("response_format", "verbose_json"),
+        ],
     );
+    let parse = |strict| {
+        SpeechRequest::parse_client_with_policy(
+            source,
+            Backend::Paraformer,
+            body.clone(),
+            "multipart/form-data; boundary=b",
+            1,
+            16000,
+            strict,
+        )
+    };
     assert!(parse(true).is_err());
     let request = parse(false).unwrap();
     let mut s = Session::new(Backend::Paraformer, "id".into(), 4096);
@@ -612,13 +629,27 @@ fn loose_speech_preserves_asr_text_and_final_times_and_bounds_tts_rate() {
     s.server(&event("task-finished")).unwrap();
     let (mime, data) = s.response(request.output, 16000).unwrap();
     assert_eq!(mime, "application/json");
-    assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(),
-        json!({"task":"transcribe","text":"AB","segments":[{"id":0,"start":1.002,"end":2.345,"text":"A"}]}));
-    let source = Spec {name:"openai-speech", operation: Operation::Speech, format: Format::Openai};
+    assert_eq!(
+        serde_json::from_slice::<Value>(&data).unwrap(),
+        json!({"task":"transcribe","text":"AB","segments":[{"id":0,"start":1.002,"end":2.345,"text":"A"}]})
+    );
+    let source = Spec {
+        name: "openai-speech",
+        operation: Operation::Speech,
+        format: Format::Openai,
+    };
     let mut v = input();
     v["speed"] = json!(3);
     assert!(tts(v.clone()).is_err());
-    let r = SpeechRequest::parse_client_with_policy(source, Backend::Cosyvoice,
-        serde_json::to_vec(&v).unwrap().into(), "application/json", 1, 16000, false).unwrap();
+    let r = SpeechRequest::parse_client_with_policy(
+        source,
+        Backend::Cosyvoice,
+        serde_json::to_vec(&v).unwrap().into(),
+        "application/json",
+        1,
+        16000,
+        false,
+    )
+    .unwrap();
     assert_eq!(r.speed, Some(2.0));
 }

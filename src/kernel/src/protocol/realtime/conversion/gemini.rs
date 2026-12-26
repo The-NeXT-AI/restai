@@ -73,7 +73,10 @@ impl RealtimeBridge {
                     "audioStreamEnd",
                 ],
             )?;
-            if input.get("audioStreamEnd").is_some_and(|flag| flag != false) {
+            if input
+                .get("audioStreamEnd")
+                .is_some_and(|flag| flag != false)
+            {
                 return reject(
                     "audioStreamEnd is not an explicit translated response boundary; use activityEnd",
                 );

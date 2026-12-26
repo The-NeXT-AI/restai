@@ -1,8 +1,6 @@
 //! Protocol SDK with canonical data, contracts and statically compiled providers.
 //! Public exports are the same facade used by native, embedded and WASM clients.
 mod adapter;
-#[cfg(feature = "protocol-openai")]
-mod serving;
 #[cfg(feature = "protocol-anthropic")]
 pub mod anthropic;
 mod builtin;
@@ -10,12 +8,14 @@ pub mod compatibility;
 pub mod counting;
 #[cfg(feature = "protocol-gemini")]
 pub mod gemini;
-#[cfg(feature = "protocol-gemini")]
-pub mod interactions;
 mod generation;
 mod google_fields;
-pub use google_fields::normalize_generate_content;
+#[cfg(feature = "protocol-gemini")]
+pub mod interactions;
+#[cfg(feature = "protocol-openai")]
+mod serving;
 pub use generation::{GenerationOptions, SafetySetting};
+pub use google_fields::normalize_generate_content;
 mod metering;
 mod model;
 mod reasoning;
@@ -52,8 +52,8 @@ pub use metering::{
 };
 pub use model::media;
 pub use model::{
-    Completion, Content, Delta, GenerateRequest, Media, MediaKind, MediaSource, Message, OpenaiResponseMetadata, OutputFormat,
-    StopReason, Tool, Usage,
+    Completion, Content, Delta, GenerateRequest, Media, MediaKind, MediaSource, Message,
+    OpenaiResponseMetadata, OutputFormat, StopReason, Tool, Usage,
 };
 pub use transcode::{
     finish_stream, transcode_event, transcode_event_bounded, transcode_event_with_budget,

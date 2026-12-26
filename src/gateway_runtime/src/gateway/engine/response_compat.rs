@@ -1,5 +1,9 @@
 //! Response-side semantics for source and target dialects with different controls.
-use crate::{Error, Result, protocol::{Completion, Content, Delta, StopReason, StreamDecoder, StreamEncoder}, sse::Event};
+use crate::{
+    Error, Result,
+    protocol::{Completion, Content, Delta, StopReason, StreamDecoder, StreamEncoder},
+    sse::Event,
+};
 use serde_json::Value;
 
 #[derive(Clone, Default)]
@@ -12,12 +16,16 @@ pub(super) struct Options {
 
 fn json_object(text: &str) -> Result<&str> {
     let text = text.trim();
-    let text = text.strip_prefix("```json").or_else(|| text.strip_prefix("```"))
+    let text = text
+        .strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
         .and_then(|body| body.strip_suffix("```"))
         .map(str::trim)
         .unwrap_or(text);
     if !crate::json::from_str::<Value>(text).is_ok_and(|value| value.is_object()) {
-        return Err(Error::Protocol("upstream final answer is not a JSON object".into()));
+        return Err(Error::Protocol(
+            "upstream final answer is not a JSON object".into(),
+        ));
     }
     Ok(text)
 }
@@ -27,11 +35,16 @@ impl Options {
         if self.serial_tools {
             let mut have_tool = false;
             completion.content.retain(|part| {
-                !matches!(part, Content::ToolCall { .. }) || !std::mem::replace(&mut have_tool, true)
+                !matches!(part, Content::ToolCall { .. })
+                    || !std::mem::replace(&mut have_tool, true)
             });
         }
-        if self.validate_json && completion.reason == StopReason::Stop
-            && !completion.content.iter().any(|part| matches!(part, Content::Refusal(_)))
+        if self.validate_json
+            && completion.reason == StopReason::Stop
+            && !completion
+                .content
+                .iter()
+                .any(|part| matches!(part, Content::Refusal(_)))
         {
             let mut response = String::new();
             for part in &completion.content {
@@ -64,7 +77,8 @@ pub(super) fn legacy_chat(value: &mut Value) {
             for kind in ["message", "delta"] {
                 if let Some(message) = choice.get_mut(kind).and_then(Value::as_object_mut)
                     && let Some(Value::Array(mut calls)) = message.remove("tool_calls")
-                    && let Some(function) = calls.first_mut().and_then(|call| call.get_mut("function"))
+                    && let Some(function) =
+                        calls.first_mut().and_then(|call| call.get_mut("function"))
                 {
                     message.insert("function_call".into(), function.take());
                 }
@@ -84,7 +98,14 @@ pub(super) struct Decoder {
 
 impl Decoder {
     pub(super) fn new(upstream: Box<dyn StreamDecoder>, options: Options, max: usize) -> Self {
-        Self { upstream, options, first_tool: None, text: String::new(), refused: false, max }
+        Self {
+            upstream,
+            options,
+            first_tool: None,
+            text: String::new(),
+            refused: false,
+            max,
+        }
     }
 
     fn transform(&mut self, input: Vec<Delta>) -> Result<Vec<Delta>> {
@@ -103,7 +124,11 @@ impl Decoder {
                 }
                 Delta::Finish(reason) if self.options.validate_json => {
                     let text = std::mem::take(&mut self.text);
-                    let text = if reason == StopReason::Stop && !self.refused { json_object(&text)? } else { &text };
+                    let text = if reason == StopReason::Stop && !self.refused {
+                        json_object(&text)?
+                    } else {
+                        &text
+                    };
                     if !text.is_empty() {
                         out.push(Delta::Text(text.to_owned()));
                     }
@@ -133,18 +158,30 @@ impl StreamDecoder for Decoder {
         let input = self.upstream.finish()?;
         self.transform(input)
     }
-    fn enable_content_observation(&mut self) { self.upstream.enable_content_observation(); }
-    fn has_content(&self) -> bool { self.upstream.has_content() }
+    fn enable_content_observation(&mut self) {
+        self.upstream.enable_content_observation();
+    }
+    fn has_content(&self) -> bool {
+        self.upstream.has_content()
+    }
     fn enable_usage_observation(&mut self) -> bool {
         self.upstream.enable_usage_observation()
     }
     fn take_usage_observation(&mut self) -> Option<(&crate::billing::BillingRecord, Result<bool>)> {
         self.upstream.take_usage_observation()
     }
-    fn enable_billing(&mut self) -> bool { self.upstream.enable_billing() }
-    fn billing(&self) -> Option<&crate::billing::BillingRecord> { self.upstream.billing() }
-    fn billing_complete(&self) -> bool { self.upstream.billing_complete() }
-    fn is_complete(&self) -> bool { self.upstream.is_complete() }
+    fn enable_billing(&mut self) -> bool {
+        self.upstream.enable_billing()
+    }
+    fn billing(&self) -> Option<&crate::billing::BillingRecord> {
+        self.upstream.billing()
+    }
+    fn billing_complete(&self) -> bool {
+        self.upstream.billing_complete()
+    }
+    fn is_complete(&self) -> bool {
+        self.upstream.is_complete()
+    }
 }
 
 pub(super) struct LegacyEncoder(pub Box<dyn StreamEncoder>);
@@ -152,13 +189,16 @@ pub(super) struct LegacyEncoder(pub Box<dyn StreamEncoder>);
 impl StreamEncoder for LegacyEncoder {
     fn encode(&mut self, delta: Delta) -> Result<Vec<Event>> {
         let events = self.0.encode(delta)?;
-        events.into_iter().map(|event| {
-            if event.data.first() != Some(&b'{') {
-                return Ok(event);
-            }
-            let mut chunk = crate::json::from_slice(&event.data)?;
-            legacy_chat(&mut chunk);
-            Event::json(event.event.as_deref(), &chunk)
-        }).collect()
+        events
+            .into_iter()
+            .map(|event| {
+                if event.data.first() != Some(&b'{') {
+                    return Ok(event);
+                }
+                let mut chunk = crate::json::from_slice(&event.data)?;
+                legacy_chat(&mut chunk);
+                Event::json(event.event.as_deref(), &chunk)
+            })
+            .collect()
     }
 }

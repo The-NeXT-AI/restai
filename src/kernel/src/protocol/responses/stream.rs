@@ -117,7 +117,8 @@ impl TrackedItem {
             for (raw, stored) in parts.iter().zip(&self.parts) {
                 if super::super::media::decode_output_part(raw)? != stored.value
                     || token_probs(raw.at("logprobs"))? != stored.logprobs
-                    || super::super::media::annotations(raw.at("annotations"))? != stored.annotations
+                    || super::super::media::annotations(raw.at("annotations"))?
+                        != stored.annotations
                 {
                     return Ok(false);
                 }
@@ -278,12 +279,30 @@ impl StreamDecoder for Decoder {
                     let raw = v.at("item");
                     let id = string(raw, "id")?;
                     let (call, reasoning) = match raw.at("type").as_str() {
-                        Some("message") if raw.at("role") == "assistant" && raw.at("content").as_array().is_some_and(|a| a.is_empty()) => (None, false),
-                        Some("function_call") if raw.at("arguments") == "" => (Some((string(raw,"call_id")?.to_owned(),string(raw,"name")?.to_owned())), false),
+                        Some("message")
+                            if raw.at("role") == "assistant"
+                                && raw.at("content").as_array().is_some_and(|a| a.is_empty()) =>
+                        {
+                            (None, false)
+                        }
+                        Some("function_call") if raw.at("arguments") == "" => (
+                            Some((
+                                string(raw, "call_id")?.to_owned(),
+                                string(raw, "name")?.to_owned(),
+                            )),
+                            false,
+                        ),
                         // Visible reasoning starts empty and fills through
                         // summary part/delta events; encrypted state stays native.
-                        Some("reasoning") if raw.at("summary").as_array().is_some_and(|a| a.is_empty()) => (None, true),
-                        _ => return Err(Error::Unsupported("Responses provider/nonempty initial item requires native passthrough".into())),
+                        Some("reasoning")
+                            if raw.at("summary").as_array().is_some_and(|a| a.is_empty()) =>
+                        {
+                            (None, true)
+                        }
+                        _ => return Err(Error::Unsupported(
+                            "Responses provider/nonempty initial item requires native passthrough"
+                                .into(),
+                        )),
                     };
                     self.retain(
                         id.len() + call.as_ref().map_or(0, |(id, name)| id.len() + name.len()),
@@ -357,7 +376,10 @@ impl StreamDecoder for Decoder {
                                 out.push(Delta::Text(text.into()));
                             } else {
                                 part.logprobs.extend_from_slice(&logprobs);
-                                out.push(Delta::TextWithLogprobs { text: text.into(), logprobs });
+                                out.push(Delta::TextWithLogprobs {
+                                    text: text.into(),
+                                    logprobs,
+                                });
                             }
                         }
                         Content::Refusal(all) if kind == "response.refusal.delta" => {
@@ -379,30 +401,45 @@ impl StreamDecoder for Decoder {
                     }
                     let mut probs = token_probs(v.at("logprobs"))?;
                     if !probs.is_empty() {
-                        if kind != "response.output_text.done" || !probs.starts_with(&part.logprobs) {
+                        if kind != "response.output_text.done" || !probs.starts_with(&part.logprobs)
+                        {
                             return Err(invalid("Responses output_text.done logprobs mismatch"));
                         }
                         probs.drain(..part.logprobs.len());
                     }
                     let (full, existing, refusal) = match &mut part.value {
-                        Content::Text(text) if kind == "response.output_text.done" => (string(v, "text")?, text, false),
-                        Content::Refusal(text) if kind == "response.refusal.done" => (string(v, "refusal")?, text, true),
+                        Content::Text(text) if kind == "response.output_text.done" => {
+                            (string(v, "text")?, text, false)
+                        }
+                        Content::Refusal(text) if kind == "response.refusal.done" => {
+                            (string(v, "refusal")?, text, true)
+                        }
                         _ => return Err(invalid("Responses done content type mismatch")),
                     };
-                    let suffix = full.strip_prefix(existing.as_str())
+                    let suffix = full
+                        .strip_prefix(existing.as_str())
                         .ok_or_else(|| invalid("Responses done content mismatch"))?;
                     let mut extra = suffix.len();
                     if !suffix.is_empty() {
                         existing.push_str(suffix);
                         if probs.is_empty() {
-                            out.push(if refusal { Delta::Refusal(suffix.into()) } else { Delta::Text(suffix.into()) });
+                            out.push(if refusal {
+                                Delta::Refusal(suffix.into())
+                            } else {
+                                Delta::Text(suffix.into())
+                            });
                         } else {
                             extra = extra.saturating_add(crate::json::to_vec(&probs)?.len());
                             part.logprobs.extend_from_slice(&probs);
-                            out.push(Delta::TextWithLogprobs { text: suffix.into(), logprobs: probs });
+                            out.push(Delta::TextWithLogprobs {
+                                text: suffix.into(),
+                                logprobs: probs,
+                            });
                         }
                     } else if !probs.is_empty() {
-                        return Err(invalid("Responses done probabilities have no corresponding text"));
+                        return Err(invalid(
+                            "Responses done probabilities have no corresponding text",
+                        ));
                     }
                     part.text_done = true;
                     self.retain(extra)?;
@@ -414,9 +451,13 @@ impl StreamDecoder for Decoder {
                     let annotation = json!([v.at("annotation").to_owned()]);
                     let annotations = super::super::media::annotations(Ref::Compat(&annotation))?;
                     self.retain(crate::json::to_vec(&annotation)?.len())?;
-                    let part = self.item(v)?.parts.get_mut(p)
+                    let part = self
+                        .item(v)?
+                        .parts
+                        .get_mut(p)
                         .ok_or_else(|| invalid("unknown Responses annotated part"))?;
-                    if part.part_done || !matches!(part.value, Content::Text(_))
+                    if part.part_done
+                        || !matches!(part.value, Content::Text(_))
                         || annotation_index != part.annotation_events
                     {
                         return Err(invalid("invalid Responses annotation position"));
@@ -431,9 +472,13 @@ impl StreamDecoder for Decoder {
                     let logprobs = token_probs(raw.at("logprobs"))?;
                     let annotations = super::super::media::annotations(raw.at("annotations"))?;
                     self.retain(crate::json::to_vec(&annotations)?.len())?;
-                    let part = self.item(v)?.parts.get_mut(p)
+                    let part = self
+                        .item(v)?
+                        .parts
+                        .get_mut(p)
                         .ok_or_else(|| invalid("unknown Responses done part"))?;
-                    if part.part_done || !annotations.starts_with(&part.annotations)
+                    if part.part_done
+                        || !annotations.starts_with(&part.annotations)
                         || logprobs != part.logprobs
                     {
                         return Err(invalid("Responses content_part.done mismatch"));
@@ -445,11 +490,17 @@ impl StreamDecoder for Decoder {
                             (Content::Refusal(full), Content::Refusal(seen)) => (full, seen, true),
                             _ => return Err(invalid("Responses final part type mismatch")),
                         };
-                        let suffix = full.strip_prefix(seen.as_str()).filter(|_| !part.text_done)
+                        let suffix = full
+                            .strip_prefix(seen.as_str())
+                            .filter(|_| !part.text_done)
                             .ok_or_else(|| invalid("Responses final part contradicts text"))?;
                         extra = suffix.len();
                         if !suffix.is_empty() {
-                            out.push(if refusal { Delta::Refusal(suffix.into()) } else { Delta::Text(suffix.into()) });
+                            out.push(if refusal {
+                                Delta::Refusal(suffix.into())
+                            } else {
+                                Delta::Text(suffix.into())
+                            });
                         }
                     }
                     part.value = content;
@@ -566,12 +617,16 @@ impl StreamDecoder for Decoder {
                     }
                     let mut extra = 0;
                     if !arguments_match_if_complete(arguments, &item.args) {
-                        let suffix = arguments.strip_prefix(item.args.as_str())
+                        let suffix = arguments
+                            .strip_prefix(item.args.as_str())
                             .ok_or_else(|| invalid("Responses arguments.done mismatch"))?;
                         extra = suffix.len();
                         item.args.push_str(suffix);
                         if !suffix.is_empty() {
-                            out.push(Delta::ToolArguments { index: i, json: suffix.into() });
+                            out.push(Delta::ToolArguments {
+                                index: i,
+                                json: suffix.into(),
+                            });
                         }
                     }
                     item.content()?;
@@ -587,12 +642,17 @@ impl StreamDecoder for Decoder {
                     if item.call.is_some() && !item.args_done {
                         let full = string(raw, "arguments")?;
                         if !arguments_match_if_complete(full, &item.args) {
-                            let suffix = full.strip_prefix(item.args.as_str())
-                                .ok_or_else(|| invalid("Responses item contradicts tool arguments"))?;
+                            let suffix =
+                                full.strip_prefix(item.args.as_str()).ok_or_else(|| {
+                                    invalid("Responses item contradicts tool arguments")
+                                })?;
                             extra = suffix.len();
                             item.args.push_str(suffix);
                             if !suffix.is_empty() {
-                                out.push(Delta::ToolArguments { index: i, json: suffix.into() });
+                                out.push(Delta::ToolArguments {
+                                    index: i,
+                                    json: suffix.into(),
+                                });
                             }
                         }
                         item.content()?;
@@ -716,7 +776,8 @@ impl Encoder {
         if matches!(
             kind,
             "response.output_text.delta" | "response.output_text.done"
-        ) && v.get("logprobs").is_none() {
+        ) && v.get("logprobs").is_none()
+        {
             v["logprobs"] = json!([]);
         }
         if let Some(response) = v.get_mut("response") {
@@ -888,8 +949,8 @@ impl StreamEncoder for Encoder {
                             Content::Text(String::new())
                         },
                         args: String::new(),
-                            annotations: Vec::new(),
-                            logprobs: Vec::new(),
+                        annotations: Vec::new(),
+                        logprobs: Vec::new(),
                     });
                     if refusal {
                         self.refusal = Some(index);
@@ -927,7 +988,11 @@ impl StreamEncoder for Encoder {
                         "document citation requires native Messages offsets".into(),
                     ));
                 }
-                let index = self.text.or_else(|| self.items.iter().rposition(|item| matches!(item.part, Content::Text(_))));
+                let index = self.text.or_else(|| {
+                    self.items
+                        .iter()
+                        .rposition(|item| matches!(item.part, Content::Text(_)))
+                });
                 if let Some(index) = index {
                     for annotation in annotations {
                         self.retain(crate::json::to_vec(&annotation)?.len())?;
@@ -937,7 +1002,9 @@ impl StreamEncoder for Encoder {
                     }
                 }
             }
-            Delta::ToolStart { index, id, name, .. } => {
+            Delta::ToolStart {
+                index, id, name, ..
+            } => {
                 if !self.started
                     || self.reason.is_some()
                     || self.tools.contains_key(&index)
@@ -960,8 +1027,8 @@ impl StreamEncoder for Encoder {
                         arguments: json!({}),
                     },
                     args: String::new(),
-                            annotations: Vec::new(),
-                            logprobs: Vec::new(),
+                    annotations: Vec::new(),
+                    logprobs: Vec::new(),
                 });
                 out.push(self.event(
                     "response.output_item.added",

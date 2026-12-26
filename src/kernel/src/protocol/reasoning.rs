@@ -58,7 +58,9 @@ pub(super) fn interactions(g: Ref<'_>) -> Result<Option<ReasoningConfig>> {
 pub(super) fn decode(v: Ref<'_>, protocol: &str, keys: &[&str]) -> Result<Option<ReasoningConfig>> {
     let mut options = serde_json::Map::new();
     for &key in keys {
-        let Some(value) = v.get(key).filter(|v| !v.is_null()) else { continue };
+        let Some(value) = v.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
         match key {
             "reasoning_effort" => {
                 effort(value)?;
@@ -138,17 +140,22 @@ pub(super) fn decode(v: Ref<'_>, protocol: &str, keys: &[&str]) -> Result<Option
                     return Err(invalid("reasoning.max_tokens must be positive"));
                 }
                 for key in ["summary", "generate_summary"] {
-                    if value.get(key).is_some_and(|s| !s.is_null() &&
-                        !matches!(s.as_str(), Some("auto" | "concise" | "detailed"))) {
+                    if value.get(key).is_some_and(|s| {
+                        !s.is_null() && !matches!(s.as_str(), Some("auto" | "concise" | "detailed"))
+                    }) {
                         return Err(invalid("invalid reasoning summary"));
                     }
                 }
                 if !value.at("summary").is_null() && !value.at("generate_summary").is_null() {
                     return Err(invalid("conflicting summary and generate_summary"));
                 }
-                if value.get("context").filter(|s| !s.is_null()).is_some_and(|s| {
-                    !matches!(s.as_str(), Some("auto" | "current_turn" | "all_turns"))
-                }) {
+                if value
+                    .get("context")
+                    .filter(|s| !s.is_null())
+                    .is_some_and(|s| {
+                        !matches!(s.as_str(), Some("auto" | "current_turn" | "all_turns"))
+                    })
+                {
                     return Err(invalid("invalid reasoning.context"));
                 }
             }
@@ -194,7 +201,12 @@ pub(super) fn decode(v: Ref<'_>, protocol: &str, keys: &[&str]) -> Result<Option
         }
         let mut field = value.to_owned();
         if key == "reasoning" && protocol == "openai-responses" {
-            if let Some(old) = field.as_object_mut().unwrap().remove("generate_summary").filter(|s| !s.is_null()) {
+            if let Some(old) = field
+                .as_object_mut()
+                .unwrap()
+                .remove("generate_summary")
+                .filter(|s| !s.is_null())
+            {
                 field["summary"] = old;
             }
         }
@@ -264,9 +276,14 @@ pub(super) fn encode(config: &Option<ReasoningConfig>, target: &str, v: &mut Val
     // Context scope and retention controls cannot become ordinary effort hints.
     if thinking.get("clear_thinking").is_some()
         || thinking.get("keep").is_some()
-        || reasoning.get("context").is_some_and(|c| !c.is_null() && c != "auto")
-        || reasoning.get("summary").is_some_and(|s| !s.is_null()
-            && !(s == "auto" && matches!(target, "gemini" | "gemini-interactions" | "anthropic")))
+        || reasoning
+            .get("context")
+            .is_some_and(|c| !c.is_null() && c != "auto")
+        || reasoning.get("summary").is_some_and(|s| {
+            !s.is_null()
+                && !(s == "auto"
+                    && matches!(target, "gemini" | "gemini-interactions" | "anthropic"))
+        })
         || thinking["display"] == "titles"
     {
         return Err(unsupported());
@@ -306,7 +323,8 @@ pub(super) fn encode(config: &Option<ReasoningConfig>, target: &str, v: &mut Val
     };
 
     let summarized = gemini["includeThoughts"] == true
-        || reasoning["summary"] == "auto" || thinking["display"] == "summarized";
+        || reasoning["summary"] == "auto"
+        || thinking["display"] == "summarized";
     let hidden = matches!(thinking["display"].as_str(), Some("omitted"))
         || reasoning["exclude"] == true
         || gemini["includeThoughts"] == false;
@@ -319,14 +337,14 @@ pub(super) fn encode(config: &Option<ReasoningConfig>, target: &str, v: &mut Val
             } else if target == "anthropic" && disabled {
                 v["thinking"] = json!({"type": "disabled"});
             }
-            if target == "anthropic" && !disabled && level != Some("none") && (hidden || summarized) {
+            if target == "anthropic" && !disabled && level != Some("none") && (hidden || summarized)
+            {
                 if v["thinking"].is_null() {
                     v["thinking"] = json!({"type":"adaptive"});
                 }
                 v["thinking"]["display"] = json!(if hidden { "omitted" } else { "summarized" });
             }
-            if hidden && !disabled && level != Some("none")
-                && v["thinking"]["display"] != "omitted"
+            if hidden && !disabled && level != Some("none") && v["thinking"]["display"] != "omitted"
             {
                 return Err(unsupported());
             }
@@ -352,7 +370,13 @@ pub(super) fn encode(config: &Option<ReasoningConfig>, target: &str, v: &mut Val
             }
         }
         "gemini" | "gemini-interactions" => {
-            let visible = if hidden { Some(false) } else if summarized { Some(true) } else { None };
+            let visible = if hidden {
+                Some(false)
+            } else if summarized {
+                Some(true)
+            } else {
+                None
+            };
             if target == "gemini-interactions" {
                 if gemini.get("thinkingBudget").is_some_and(|b| b != -1) {
                     return Err(unsupported());
@@ -361,7 +385,8 @@ pub(super) fn encode(config: &Option<ReasoningConfig>, target: &str, v: &mut Val
                     v["generation_config"]["thinking_level"] = json!(level.to_ascii_lowercase());
                 }
                 if let Some(show) = visible {
-                    v["generation_config"]["thinking_summaries"] = json!(if show { "auto" } else { "none" });
+                    v["generation_config"]["thinking_summaries"] =
+                        json!(if show { "auto" } else { "none" });
                 }
             } else {
                 if let Some(level) = level.and_then(gemini_effort) {
@@ -487,8 +512,12 @@ pub(super) fn normalize_openai_sampling(model: &str, protocol: &str, body: &mut 
         &body["reasoning_effort"]
     };
     let requires_default_sampling = matches!(model.split('-').next(), Some("o1" | "o3" | "o4"))
-        || ["gpt-5.1", "gpt-5.2", "gpt-5.4"].iter().any(|family|
-            model == *family || model.strip_prefix(family).is_some_and(|rest| rest.starts_with('-')));
+        || ["gpt-5.1", "gpt-5.2", "gpt-5.4"].iter().any(|family| {
+            model == *family
+                || model
+                    .strip_prefix(family)
+                    .is_some_and(|rest| rest.starts_with('-'))
+        });
     if requires_default_sampling && effort != "none" {
         let values = body.as_object_mut().expect("request object");
         values.remove("temperature");

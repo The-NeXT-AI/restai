@@ -532,11 +532,15 @@ impl StreamEncoder for Encoder {
         match delta {
             Delta::OpenaiMetadata(metadata) => {
                 if metadata.moderation.is_some() {
-                    return Err(Error::Unsupported("moderation results require an OpenAI client".into()));
+                    return Err(Error::Unsupported(
+                        "moderation results require an OpenAI client".into(),
+                    ));
                 }
             }
             Delta::TextWithLogprobs { .. } => {
-                return Err(Error::Unsupported("target cannot preserve token log probabilities".into()));
+                return Err(Error::Unsupported(
+                    "target cannot preserve token log probabilities".into(),
+                ));
             }
             Delta::Annotations(_) => {}
             Delta::ReasoningSignature(_)
@@ -586,7 +590,9 @@ impl StreamEncoder for Encoder {
                     json!({"event_type":"step.delta","index":i,"delta":{"type":"text","text":t}}),
                 )?);
             }
-            Delta::ToolStart { index, id, name, .. } => {
+            Delta::ToolStart {
+                index, id, name, ..
+            } => {
                 if self.steps.iter().any(|s| s.tool == Some(index))
                     || id.is_empty()
                     || name.is_empty()

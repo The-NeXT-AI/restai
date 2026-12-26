@@ -738,7 +738,11 @@ impl Portal {
                         .retain(|p| {
                             !matches!(
                                 p.as_str(),
-                                Some("moderation-request-v1" | "rerank-tokens-v1" | "rerank-search-v1")
+                                Some(
+                                    "moderation-request-v1"
+                                        | "rerank-tokens-v1"
+                                        | "rerank-search-v1"
+                                )
                             )
                         });
                     value = request(&self.client, &self.shared, "resolve", Some(&lookup)).await;

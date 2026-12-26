@@ -5,12 +5,16 @@ use crate::{Error, Result};
 use serde_json::{Value, json};
 
 fn tool_search_requires_native() -> Error {
-    unsupported("Anthropic Tool Search requires a native Messages upstream; set ENABLE_TOOL_SEARCH=false in Claude Code to send complete tool definitions")
+    unsupported(
+        "Anthropic Tool Search requires a native Messages upstream; set ENABLE_TOOL_SEARCH=false in Claude Code to send complete tool definitions",
+    )
 }
 
 pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
     if !v.at("safeguards").is_null() {
-        return Err(unsupported("Anthropic safeguards require a native Messages upstream; the gateway cannot enforce the permission classifier through protocol conversion"));
+        return Err(unsupported(
+            "Anthropic safeguards require a native Messages upstream; the gateway cannot enforce the permission classifier through protocol conversion",
+        ));
     }
     let mut r = base(v);
     r.generation_options = super::super::generation::decode(v, "anthropic")?;
@@ -75,7 +79,11 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             // Keep inline system instructions in sequence rather than merging
             // them into the top-level instruction before the conversation.
             "system" if !m.at("content").is_null() => texts(m.at("content"))?,
-            "system" => return Err(Error::Invalid("Anthropic system message requires text content".into())),
+            "system" => {
+                return Err(Error::Invalid(
+                    "Anthropic system message requires text content".into(),
+                ));
+            }
             _ => return Err(unsupported(format!("Anthropic role {role}"))),
         };
         r.messages.push(Message { role, content });
@@ -88,10 +96,24 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             .as_array()
             .ok_or_else(|| Error::Invalid("tools must be array".into()))?
         {
-            if t.at("type").as_str().is_some_and(|kind| kind.starts_with("tool_search_tool_")) {
+            if t.at("type")
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("tool_search_tool_"))
+            {
                 return Err(tool_search_requires_native());
             }
-            allowed(t, &["type", "name", "description", "input_schema", "strict", "cache_control", "defer_loading"])?;
+            allowed(
+                t,
+                &[
+                    "type",
+                    "name",
+                    "description",
+                    "input_schema",
+                    "strict",
+                    "cache_control",
+                    "defer_loading",
+                ],
+            )?;
             if !t.at("type").is_null() && t.at("type") != "custom" {
                 return Err(unsupported("Anthropic hosted tool requires native support"));
             }
@@ -101,7 +123,11 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
                     // False is equivalent to an ordinary, eagerly declared function.
                     Some(false) => {}
                     Some(true) => return Err(tool_search_requires_native()),
-                    None => return Err(Error::Invalid("Anthropic defer_loading must be boolean".into())),
+                    None => {
+                        return Err(Error::Invalid(
+                            "Anthropic defer_loading must be boolean".into(),
+                        ));
+                    }
                 }
             }
             r.tools.push(tool(t, "input_schema")?);
@@ -173,7 +199,16 @@ pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
                 })
             }
             Some("tool_result") => {
-                allowed(p, &["type", "tool_use_id", "content", "is_error", "cache_control"])?;
+                allowed(
+                    p,
+                    &[
+                        "type",
+                        "tool_use_id",
+                        "content",
+                        "is_error",
+                        "cache_control",
+                    ],
+                )?;
                 check_cache_control(p)?;
                 Ok(Content::ToolResult {
                     id: string(p, "tool_use_id")?,
@@ -195,14 +230,20 @@ pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
                             } else if part.at("type") == "tool_reference" {
                                 return Err(tool_search_requires_native());
                             } else {
-                                let Content::Media(media) = super::super::media::decode_anthropic(part)? else {
+                                let Content::Media(media) =
+                                    super::super::media::decode_anthropic(part)?
+                                else {
                                     return Err(unsupported("Anthropic tool result part"));
                                 };
                                 has_media = true;
                                 wire.push(super::super::media::encode_openai(&media, true)?);
                             }
                         }
-                        if has_media { json!(wire) } else { json!(all_text) }
+                        if has_media {
+                            json!(wire)
+                        } else {
+                            json!(all_text)
+                        }
                     } else if p.at("content").is_string() {
                         p.at("content").to_owned()
                     } else {
@@ -210,7 +251,9 @@ pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
                     },
                 })
             }
-            Some("tool_reference" | "tool_search_tool_result") => Err(tool_search_requires_native()),
+            Some("tool_reference" | "tool_search_tool_result") => {
+                Err(tool_search_requires_native())
+            }
             _ => Err(unsupported("unsupported Anthropic content block")),
         }?;
         content.push(block);
@@ -272,8 +315,14 @@ pub(super) fn anthropic_blocks(content: &[Content]) -> Result<Vec<Value>> {
     let mut blocks: Vec<Value> = Vec::new();
     for c in content {
         let block = match c {
-            Content::TextWithLogprobs { .. } => return Err(unsupported("token probabilities require an OpenAI output")),
-            Content::CacheBreakpoint { .. } => return Err(unsupported("prompt_cache_breakpoint requires an OpenAI target")),
+            Content::TextWithLogprobs { .. } => {
+                return Err(unsupported("token probabilities require an OpenAI output"));
+            }
+            Content::CacheBreakpoint { .. } => {
+                return Err(unsupported(
+                    "prompt_cache_breakpoint requires an OpenAI target",
+                ));
+            }
             Content::Annotations(annotations) => {
                 if annotations
                     .iter()
@@ -288,17 +337,25 @@ pub(super) fn anthropic_blocks(content: &[Content]) -> Result<Vec<Value>> {
                 }
                 if let Some(last) = blocks.last_mut().filter(|block| block["type"] == "text")
                     && let Some(text) = last["text"].as_str()
-                    && !matches!(crate::json::from_str::<Value>(text), Ok(Value::Object(_) | Value::Array(_)))
+                    && !matches!(
+                        crate::json::from_str::<Value>(text),
+                        Ok(Value::Object(_) | Value::Array(_))
+                    )
                 {
-                    last["text"] = json!(super::super::media::cited_text(text, Ref::Compat(&json!(annotations)))?);
+                    last["text"] = json!(super::super::media::cited_text(
+                        text,
+                        Ref::Compat(&json!(annotations))
+                    )?);
                 }
                 continue;
             }
             Content::Reasoning { text, signature } => {
                 let mut b = json!({"type":"thinking","thinking":text});
-                if let Some(s) = signature { b["signature"] = json!(s); }
+                if let Some(s) = signature {
+                    b["signature"] = json!(s);
+                }
                 b
-            },
+            }
             Content::RedactedThinking(data) => json!({"type":"redacted_thinking","data":data}),
             Content::ReasoningDetails(items) => {
                 // Some Chat responses repeat the same unsigned text in both
@@ -331,7 +388,7 @@ pub(super) fn anthropic_blocks(content: &[Content]) -> Result<Vec<Value>> {
                 ));
             }
             Content::Text(t) => json!({"type":"text","text":t}),
-            Content::Media(m)=>super::super::media::encode_anthropic(m)?,
+            Content::Media(m) => super::super::media::encode_anthropic(m)?,
             Content::Refusal(text) => json!({"type":"text","text":text}),
             Content::ToolCall {
                 id,
@@ -339,22 +396,44 @@ pub(super) fn anthropic_blocks(content: &[Content]) -> Result<Vec<Value>> {
                 arguments,
                 ..
             } => json!({"type":"tool_use","id":id,"name":name,"input":arguments}),
-            Content::ToolResult { id, result, is_error, .. } => {
-                let output = if let Some(parts) = result.as_array().filter(|parts| parts.iter().all(|part| {
-                    matches!(part["type"].as_str(), Some("input_text" | "input_image" | "input_file"))
-                })) {
+            Content::ToolResult {
+                id,
+                result,
+                is_error,
+                ..
+            } => {
+                let output = if let Some(parts) = result.as_array().filter(|parts| {
+                    parts.iter().all(|part| {
+                        matches!(
+                            part["type"].as_str(),
+                            Some("input_text" | "input_image" | "input_file")
+                        )
+                    })
+                }) {
                     let mut blocks = Vec::new();
                     for part in parts {
-                        blocks.push(match super::super::media::decode_openai(Ref::Compat(part))? {
-                            Content::Text(text) => json!({"type":"text","text":text}),
-                            Content::Media(media) => super::super::media::encode_anthropic(&media)?,
-                            _ => return Err(unsupported("unsupported Responses tool result part")),
-                        });
+                        blocks.push(
+                            match super::super::media::decode_openai(Ref::Compat(part))? {
+                                Content::Text(text) => json!({"type":"text","text":text}),
+                                Content::Media(media) => {
+                                    super::super::media::encode_anthropic(&media)?
+                                }
+                                _ => {
+                                    return Err(unsupported(
+                                        "unsupported Responses tool result part",
+                                    ));
+                                }
+                            },
+                        );
                     }
                     json!(blocks)
-                } else { json!(tool_result_text(result, false)?) };
+                } else {
+                    json!(tool_result_text(result, false)?)
+                };
                 let mut content = json!({"type":"tool_result","tool_use_id":id,"content":output});
-                if *is_error { content["is_error"] = json!(true); }
+                if *is_error {
+                    content["is_error"] = json!(true);
+                }
                 content
             }
         };
@@ -370,7 +449,10 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     let mut messages: Vec<Value> = Vec::new();
     for m in &r.messages {
         if matches!(m.role.as_str(), "system" | "developer") {
-            if m.content.iter().any(|part| !matches!(part, Content::Text(_))) {
+            if m.content
+                .iter()
+                .any(|part| !matches!(part, Content::Text(_)))
+            {
                 return Err(unsupported("non-text system content"));
             }
             let content = anthropic_blocks(&m.content)?;
@@ -425,7 +507,9 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     if let Some(parallel) = r.parallel_tool_calls
         && !r.tools.is_empty()
     {
-        if v.get("tool_choice").is_none() { v["tool_choice"] = json!({"type":"auto"}); }
+        if v.get("tool_choice").is_none() {
+            v["tool_choice"] = json!({"type":"auto"});
+        }
         if v["tool_choice"]["type"] != "none" {
             v["tool_choice"]["disable_parallel_tool_use"] = json!(!parallel);
         }

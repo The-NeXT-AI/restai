@@ -151,11 +151,14 @@ fn responses_conversion_accepts_named_chat_tool_results() {
         [Content::ToolResult { name: Some(name), .. }] if name == "weather"
     ));
     let wire = response_adapter().encode_request(&chat).unwrap();
-    assert_eq!(wire["input"][2], json!({
-        "type":"function_call_output",
-        "call_id":"call_weather",
-        "output":"sunny"
-    }));
+    assert_eq!(
+        wire["input"][2],
+        json!({
+            "type":"function_call_output",
+            "call_id":"call_weather",
+            "output":"sunny"
+        })
+    );
 }
 #[test]
 fn stateful_provider_tools_and_options_are_not_silently_discarded() {
@@ -183,7 +186,10 @@ fn responses_cached_tokens_above_input_count_as_uncached_input() {
     let c = a.decode_response(v.clone()).unwrap();
     assert_eq!(
         c.usage,
-        Usage { cached_input: Some(14933), ..Usage::new(16979, 54) }
+        Usage {
+            cached_input: Some(14933),
+            ..Usage::new(16979, 54)
+        }
     );
     let mut b = Default::default();
     a.observe_usage(&mut b, &serde_json::to_vec(&v).unwrap())
@@ -204,7 +210,10 @@ fn responses_final_usage_and_incomplete_are_normalized() {
     assert_eq!(c.reason, StopReason::Length);
     assert_eq!(
         c.usage,
-        Usage { cached_input: Some(1), ..Usage::new(2, 3) }
+        Usage {
+            cached_input: Some(1),
+            ..Usage::new(2, 3)
+        }
     );
     let mut b = Default::default();
     a.observe_usage(&mut b, &serde_json::to_vec(&v).unwrap())
@@ -275,7 +284,11 @@ fn responses_stream_preserves_text_parallel_tools_and_terminal_usage() {
     );
     assert!(output.iter().any(|d| matches!(
         d,
-        Delta::Usage(Usage { input: 3, output: 4, .. })
+        Delta::Usage(Usage {
+            input: 3,
+            output: 4,
+            ..
+        })
     )));
     assert!(decoder.finish().is_ok());
     assert!(decoder.is_complete());
@@ -508,7 +521,9 @@ fn metered_caps_are_optional_and_field_errors_stay_precise() {
         let v = match name {
             "openai" => json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
             "anthropic" => json!({"model":"m","messages":[{"role":"user","content":"hi"}]}),
-            _ => json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{}}),
+            _ => {
+                json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{}})
+            }
         };
         let proof =
             protocol::inspect_metered(name, restai_kernel::json::Ref::Compat(&v), false, "m")
@@ -525,15 +540,23 @@ fn metered_caps_are_optional_and_field_errors_stay_precise() {
     assert_eq!(err.output_cap, None);
     let zero = json!({"model":"m","max_tokens":0,"messages":[{"role":"user","content":"hi"}]});
     assert!(
-        protocol::inspect_metered("openai", restai_kernel::json::Ref::Compat(&zero), false, "m")
-            .is_err()
+        protocol::inspect_metered(
+            "openai",
+            restai_kernel::json::Ref::Compat(&zero),
+            false,
+            "m"
+        )
+        .is_err()
     );
     // Field-name mapping for the caller-side "bound required" error.
     assert_eq!(
         protocol::output_cap_field("openai"),
         "\"max_tokens\"/\"max_completion_tokens\""
     );
-    assert_eq!(protocol::output_cap_field("openai-responses"), "\"max_output_tokens\"");
+    assert_eq!(
+        protocol::output_cap_field("openai-responses"),
+        "\"max_output_tokens\""
+    );
     assert_eq!(protocol::output_cap_field("anthropic"), "\"max_tokens\"");
     assert_eq!(
         protocol::output_cap_field("gemini"),

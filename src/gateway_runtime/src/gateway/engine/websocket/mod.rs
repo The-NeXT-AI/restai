@@ -234,7 +234,8 @@ impl PreparedGateway {
                 &format!("restai-ws-{id}"),
                 self.config.max_event_bytes,
                 strict,
-            )?.with_strict_conversion(self.config.strict_protocol_conversion);
+            )?
+            .with_strict_conversion(self.config.strict_protocol_conversion);
             if strict && let Some(policy) = &meter.policy {
                 bridge.set_output_limit(policy.max_output_tokens)?;
             }

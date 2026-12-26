@@ -57,7 +57,9 @@ fn sizes(model: &str) -> &'static [Geometry] {
 }
 
 pub(super) fn supports_size(model: &str, size: &str) -> bool {
-    sizes(model).iter().any(|&(_, _, one, two)| size == one || size == two)
+    sizes(model)
+        .iter()
+        .any(|&(_, _, one, two)| size == one || size == two)
 }
 
 pub(super) fn dimensions(v: &Value, config: &Value, modern: bool, target: &str) -> Result<Value> {
