@@ -187,6 +187,7 @@ fn anthropic_tool_search_and_safeguards_fail_explicitly_without_changing_eager_t
 #[test]
 fn response_conversion_matrix() {
     let c = Completion {
+        openai_metadata: None,
         id: "msg_1".into(),
         model: "test".into(),
         content: vec![
@@ -364,7 +365,7 @@ fn fails_closed_for_unsupported_request_features() {
     for (field, value) in [
         ("n", json!(2)),
         ("response_format", json!({"type":"json_schema"})),
-        ("logprobs", json!(true)),
+        ("top_logprobs", json!(1)),
     ] {
         let mut v = request();
         v[field] = value;
@@ -653,6 +654,7 @@ fn malformed_tool_schema_and_usage_flags_are_rejected() {
 #[test]
 fn tool_results_cannot_be_serialized_as_model_completion() {
     let c = Completion {
+        openai_metadata: None,
         id: "m".into(),
         model: "t".into(),
         content: vec![Content::ToolResult {

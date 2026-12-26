@@ -3,7 +3,7 @@ use super::operations::RequestHead;
 use super::*;
 use crate::{
     access::{VideoJob, accounting::Accounting},
-    billing::video::{VideoProvider, VideoResult, VideoState},
+    billing::video::{VideoProvider, VideoState},
     protocol::operations::{self as api, Operation},
 };
 
@@ -33,7 +33,10 @@ fn conflict() -> Error {
 }
 fn quote_json(input: &[u8], content_type: &str, multipart: bool) -> Result<Value> {
     if !multipart {
-        return crate::json::from_slice(input);
+        return crate::json::with_slice(input, |v| {
+            crate::json::validate_unique(v)?;
+            Ok(v.to_owned())
+        });
     }
     let boundary = api::multipart::boundary(content_type)?;
     let mut map = serde_json::Map::new();
@@ -234,7 +237,16 @@ impl PreparedGateway {
                 _ => return Err(Error::Invalid("duplicate Idempotency-Key".into())),
             };
             let (job, replay) = ledger
-                .reserve_video(account_index, tenant, credential, scope, quote, idempotency)
+                .reserve_video(
+                    account_index,
+                    tenant,
+                    credential,
+                    scope,
+                    quote,
+                    idempotency,
+                    &config.backend,
+                    |tokens| ticket.hold_media_tokens(tokens),
+                )
                 .await?;
             if replay {
                 managed.local_status = if job.provider_id.is_some() && !job.deleted {
@@ -296,8 +308,11 @@ impl PreparedGateway {
         let input: Value = if video.deletes && bytes.data_mut().is_empty() {
             json!({})
         } else {
-            crate::json::from_slice(bytes.data_mut())
-                .map_err(|_| Error::Protocol("invalid native video response JSON".into()))?
+            crate::json::with_slice(bytes.data_mut(), |v| {
+                crate::json::validate_unique(v)?;
+                Ok(v.to_owned())
+            })
+            .map_err(|_| Error::Protocol("invalid native video response JSON".into()))?
         };
         let job = video.job.as_ref().expect("managed task");
         if video.deletes {
@@ -309,7 +324,7 @@ impl PreparedGateway {
             }
             video.ledger.video_deleted(&job.reservation_id).await?;
         } else {
-            let result = VideoResult::decode(job.quote.provider, &job.quote.model, &input)?;
+            let result = job.quote.decode_result(&input)?;
             if !video.creates && job.provider_id.as_deref() != Some(result.id()) {
                 return Err(Error::Protocol(
                     "video polling returned another task".into(),
@@ -333,12 +348,25 @@ impl PreparedGateway {
                     "Veo operation name does not match configured poll route".into(),
                 ));
             }
+            let preview = life
+                .observation
+                .as_ref()
+                .filter(|o| {
+                    o.report.billing_preview.is_some()
+                        && o.report.upstream_model.as_deref() == Some(job.quote.model.as_str())
+                })
+                .and_then(|_| {
+                    crate::billing::rating::VideoFacts::completed(&job.quote, &result).ok()
+                });
             video.job = Some(
                 video
                     .ledger
                     .video_observe(&job.reservation_id, result)
                     .await?,
             );
+            if let (Some(facts), Some(o)) = (preview, &mut life.observation) {
+                o.preview(crate::billing::rating::UsageFacts::Video(&facts));
+            }
         }
         let job = video.job.as_ref().expect("managed task");
         life.upstream_complete = true;

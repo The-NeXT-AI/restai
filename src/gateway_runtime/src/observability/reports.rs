@@ -38,6 +38,8 @@ pub struct RequestReport {
     /// Decimal display estimate from configured prices, never a provider settlement.
     pub estimated_cost: Option<String>,
     pub cost_currency: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing_preview: Option<Box<super::BillingPreview>>,
 }
 /// A bounded handoff for OTLP/log/analytics exporters on a host-owned task.
 /// Overflow drops reports and increments a counter; it never blocks requests.

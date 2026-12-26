@@ -23,6 +23,66 @@ use tokio_tungstenite::{
 fn ws_error() -> Error {
     Error::Protocol("WebSocket upstream/transport failure".into())
 }
+// HTTP Upgrade uses the configured proxy for ws and CONNECT for wss. Keep
+// HTTP/1.1 negotiation explicit, and validate the server handshake before
+// handing upgraded I/O (including already buffered frames) to tungstenite.
+async fn connect_websocket(
+    request: Request<()>,
+    ws_config: WebSocketConfig,
+    config: &Config,
+) -> Result<(WebSocketStream<reqwest::Upgraded>, http::HeaderMap)> {
+    let (parts, _) = request.into_parts();
+    let mut url = reqwest::Url::parse(&parts.uri.to_string()).map_err(|_| ws_error())?;
+    let scheme = if url.scheme() == "wss" {
+        "https"
+    } else {
+        "http"
+    };
+    url.set_scheme(scheme).map_err(|_| ws_error())?;
+    let expected = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+        parts
+            .headers
+            .get("sec-websocket-key")
+            .ok_or_else(ws_error)?
+            .as_bytes(),
+    );
+    let mut builder = reqwest::Client::builder()
+        .http1_only()
+        .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    for proxy in config.upstream_proxy.proxies()? {
+        builder = builder.proxy(proxy);
+    }
+    let response = builder
+        .build()
+        .map_err(|_| ws_error())?
+        .get(url)
+        .headers(parts.headers)
+        .send()
+        .await
+        .map_err(|_| ws_error())?;
+    let headers = response.headers();
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS
+        || !single(headers, "upgrade")?.is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        || !single(headers, "connection")?.is_some_and(|v| {
+            v.split(',')
+                .any(|s| s.trim().eq_ignore_ascii_case("upgrade"))
+        })
+        || single(headers, "sec-websocket-accept")? != Some(expected.as_str())
+        || headers.contains_key("sec-websocket-extensions")
+        || headers.contains_key("sec-websocket-protocol")
+    {
+        return Err(ws_error());
+    }
+    let headers = headers.clone();
+    let io = response.upgrade().await.map_err(|_| ws_error())?;
+    Ok((
+        WebSocketStream::from_raw_socket(io, Role::Client, Some(ws_config)).await,
+        headers,
+    ))
+}
+
 fn clean_close(frame: &Option<CloseFrame>) -> bool {
     frame
         .as_ref()
@@ -174,7 +234,7 @@ impl PreparedGateway {
                 &format!("restai-ws-{id}"),
                 self.config.max_event_bytes,
                 strict,
-            )?;
+            )?.with_strict_conversion(self.config.strict_protocol_conversion);
             if strict && let Some(policy) = &meter.policy {
                 bridge.set_output_limit(policy.max_output_tokens)?;
             }
@@ -221,6 +281,10 @@ impl PreparedGateway {
             url.set_query(None);
             url.query_pairs_mut().append_pair("model", model);
         }
+        let shared_live_key = (self.access.is_some() || self.portal.is_some()) && !route.byok;
+        if upstream_protocol == Protocol::OpenaiLive {
+            live::Session::new(model, &public_model, shared_live_key).for_path(url.path())?;
+        }
         let mut upstream_request = url.as_str().into_client_request().map_err(|_| ws_error())?;
         for (key, value) in route
             .request_headers(route.byok.then_some(credential.as_ref()).flatten())?
@@ -230,6 +294,13 @@ impl PreparedGateway {
                 .headers_mut()
                 .insert(key.clone(), value.clone());
         }
+        http_policy::Exchange::new(
+            route,
+            &entry.config.client_protocol,
+            req.uri(),
+            req.headers(),
+        )
+        .websocket_headers(upstream_request.headers_mut())?;
         if let Some(correlation) = ticket.as_ref().and_then(|t| t.correlation()) {
             upstream_request.headers_mut().insert(
                 "x-restai-request-id",
@@ -281,11 +352,7 @@ impl PreparedGateway {
                 Duration::from_secs(
                     self.config.connect_timeout_secs + self.config.upstream_header_timeout_secs,
                 ),
-                tokio_tungstenite::connect_async_with_config(
-                    upstream_request,
-                    Some(ws_config),
-                    true,
-                ),
+                connect_websocket(upstream_request, ws_config, &self.config),
             )
             .await
             .map_err(|_| Error::Timeout("WebSocket upstream handshake"))?
@@ -308,7 +375,7 @@ impl PreparedGateway {
             o.websocket();
         }
         if let Some(ticket) = ticket.as_mut() {
-            ticket.upstream_headers(upstream_response.headers());
+            ticket.upstream_headers(&upstream_response);
         }
         let upgrade = hyper::upgrade::on(&mut req);
         let owner = req
@@ -333,6 +400,7 @@ impl PreparedGateway {
             o.report.client_model = Some(public_model.as_str().into());
             o.report.metering_model = route.metering_model.clone();
             o.report.byok = route.byok;
+            o.bind_billing(route.billing.as_ref());
             o.report.upstream_model = Some(model.into());
             if let Some(t) = &ticket {
                 let (tenant, key) = t.identity();
@@ -355,7 +423,6 @@ impl PreparedGateway {
         let mut observation = observation.take();
         let live_model = (upstream_protocol == Protocol::OpenaiLive)
             .then(|| route.effective_model.as_ref().expect("fixed model").clone());
-        let shared_live_key = self.access.is_some() && !route.byok;
         tokio::spawn(async move {
             let (_permit, _scopes, _budget, _activity, _owner, _connection) =
                 (permit, scopes, budget, activity, owner, connection);
@@ -396,7 +463,8 @@ impl PreparedGateway {
                             live_model.as_deref().expect("Live route"),
                             &public_model,
                             shared_live_key,
-                        ),
+                        )
+                        .for_path(url.path())?,
                     ))
                     .await
                 }
@@ -425,6 +493,12 @@ impl PreparedGateway {
             if let Some(o) = &mut observation {
                 if let Some(t) = &ticket {
                     o.usage(t.usage(), t.usage_complete());
+                }
+                if let Some(meter) = meter
+                    && complete
+                    && meter.completed > 0
+                {
+                    o.preview(crate::billing::rating::UsageFacts::Modalities(&meter.usage));
                 }
                 if let Err(error) = &result {
                     o.error(error);

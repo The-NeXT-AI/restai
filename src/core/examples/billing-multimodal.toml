@@ -1,0 +1,185 @@
+# Local settlement with synthetic contracts and loopback test upstreams.
+# Run restai --config billing-multimodal.toml --check without secrets.
+# Before serving set RESTAI_ACCESS_PEPPER (>=32 bytes), RESTAI_METER_KEY
+# (64 random hex characters) and MOCK_SPEECH_API_KEY. Replace all caps and
+# prices using verified supplier limits, terminal usage and your sales contract.
+listen = "127.0.0.1:8080"
+workers = 1
+max_request_bytes = 16777216
+max_response_bytes = 16777216
+max_buffered_body_bytes = 268435456
+max_event_bytes = 65536
+max_stream_secs = 600
+
+[speech_bridge]
+max_audio_seconds = 300
+max_text_bytes = 16000
+max_messages = 10000
+max_session_bytes = 67108864
+
+[[routes]]
+path = "/v1/audio/transcriptions"
+client_protocol = "openai-transcriptions"
+upstream_protocol = "dashscope-asr-ws"
+upstream_url = "ws://127.0.0.1:9090/api-ws/v1/inference"
+upstream_model = "paraformer-realtime-v2"
+api_key_env = "MOCK_SPEECH_API_KEY"
+
+[[routes]]
+path = "/v1/audio/speech"
+client_protocol = "openai-speech"
+upstream_protocol = "dashscope-tts-ws"
+upstream_url = "ws://127.0.0.1:9090/api-ws/v1/inference"
+upstream_model = "cosyvoice-v3-flash"
+api_key_env = "MOCK_SPEECH_API_KEY"
+
+[[routes]]
+path = "/v1/systemone"
+client_protocol = "typesafe-systemone"
+upstream_protocol = "typesafe-systemone"
+upstream_url = "http://127.0.0.1:9090/v1/systemone"
+upstream_model = "jev-latest"
+
+[[routes]]
+path = "/v1/clairic"
+client_protocol = "cloudflare-clairic"
+upstream_protocol = "cloudflare-clairic"
+upstream_url = "http://127.0.0.1:9090/v1/clairic"
+upstream_model = "clairic"
+
+[[routes]]
+path = "/v1/videos"
+client_protocol = "openai-videos"
+upstream_protocol = "openai-videos"
+upstream_url = "http://127.0.0.1:9090/v1/videos"
+upstream_model = "mock-video"
+[[routes]]
+path = "/v1/videos/{id}"
+client_protocol = "openai-video-get"
+upstream_protocol = "openai-video-get"
+upstream_url = "http://127.0.0.1:9090/v1/videos/{id}"
+upstream_model = "mock-video"
+
+[access]
+pepper_secret = "RESTAI_ACCESS_PEPPER"
+
+[[access.tenants]]
+id = 1
+account_id = 42
+max_reading = 16
+max_inflight = 8
+# No tokens_per_minute: seconds/characters are NOT tokens.
+rate = { requests = 60, period_ms = 60000, burst_extra = 4 }
+
+[[access.keys]]
+id = 7
+tenant_id = 1
+secret_ref = "RESTAI_METER_KEY"
+routes = ["/v1/audio/transcriptions", "/v1/audio/speech", "/v1/systemone", "/v1/clairic", "/v1/videos", "/v1/videos/{id}"]
+models = ["paraformer-realtime-v2", "cosyvoice-v3-flash", "jev-latest", "clairic", "mock-video"]
+
+[access.accounting]
+# Relative to this config file. Use an exclusive trusted local writable path.
+journal = "multimodal-billing.jsonl"
+prewarm_accounts = [42]
+models = []
+max_pending = 256
+batch_records = 64 # <=256 when speech billing is enabled
+flush_interval_ms = 2
+credit_block_requests = 8
+
+[[access.accounting.accounts]]
+id = 42
+currency = "USD"
+# Quanta = 10^-9 currency. Initial balance only seeds a NEW journal account.
+initial_quanta = 10000000000 # synthetic 10 USD
+# Must cover the full upper bound of any selected contract.
+grant_quanta = 2000000000   # synthetic 2 USD concurrent grant exposure
+daily_spend_quanta = 5000000000
+monthly_spend_quanta = 10000000000
+
+[[access.accounting.tariffs]]
+model = "jev-latest"
+protocol = "typesafe-systemone"
+max_input_tokens = 1024
+max_output_tokens = 32
+decision = { max_request_bytes = 4096, max_items = 3, max_images = 1, max_state_question_bytes = 1024 }
+[access.accounting.tariffs.price]
+version = 1
+currency = "USD"
+profile = "jev"
+components = [
+  { id = "input", meter = "usage.input.tokens", unit = "token", minimum = "0", maximum = "1024", quantum = "1", scope = "request", maxAssets = 1, rates = [{ when = {}, amount = "0.05", per = "1000000" }] },
+]
+
+[[access.accounting.tariffs]]
+model = "clairic"
+protocol = "cloudflare-clairic"
+max_input_tokens = 1024
+max_output_tokens = 32
+decision = { max_request_bytes = 4096, max_items = 3, max_images = 1, max_documents = 1 }
+[access.accounting.tariffs.price]
+version = 1
+currency = "USD"
+profile = "clairic"
+components = [
+  { id = "input", meter = "usage.input.tokens", unit = "token", minimum = "0", maximum = "1024", quantum = "1", scope = "request", maxAssets = 1, rates = [{ when = {}, amount = "0.05", per = "1000000" }] },
+]
+
+[[access.accounting.speech_models]]
+route = "/v1/audio/transcriptions"
+[access.accounting.speech_models.pricing]
+model = "paraformer-realtime-v2"
+unit = "seconds"
+currency = "USD"
+price_version = 1
+max_units = 300
+[access.accounting.speech_models.tariff]
+version = 1
+currency = "USD"
+profile = "speech-tokens"
+components = [
+  { id = "input", meter = "usage.input.tokens", unit = "token", minimum = "0", maximum = "10000", quantum = "1", scope = "request", maxAssets = 1, rates = [{ when = {}, amount = "4", per = "1000000" }] },
+  { id = "output", meter = "usage.output.tokens", unit = "token", minimum = "0", maximum = "2000", quantum = "1", scope = "request", maxAssets = 1, rates = [{ when = {}, amount = "8", per = "1000000" }] },
+]
+
+[[access.accounting.speech_models]]
+route = "/v1/audio/speech"
+[access.accounting.speech_models.pricing]
+model = "cosyvoice-v3-flash"
+unit = "characters"
+currency = "USD"
+price_version = 1
+max_units = 16000
+[access.accounting.speech_models.tariff]
+version = 1
+currency = "USD"
+profile = "tts-characters"
+components = [
+  { id = "text", meter = "text.input.characters", unit = "character", minimum = "0", maximum = "16000", quantum = "1", scope = "request", maxAssets = 1, rates = [{ when = {}, amount = "0.1", per = "10000" }] },
+]
+
+[[access.accounting.video_models]]
+backend = "mock-openai-video"
+create_route = "/v1/videos"
+resource_routes = ["/v1/videos/{id}"]
+[access.accounting.video_models.pricing]
+model = "mock-video"
+provider = "openai"
+currency = "USD"
+price_version = 1
+max_seconds = 8
+max_videos = 1
+# Do NOT enable without a supplier contract establishing these failures are free.
+refund_failed = false
+refund_rejected = false
+[[access.accounting.video_models.pricing.rates]]
+resolution = "720x1280"
+
+[access.accounting.video_models.pricing.tariff.price]
+version = 1
+currency = "USD"
+profile = "video-duration"
+components = [
+  { id = "clip", meter = "video.output.duration", unit = "millisecond", minimum = "0", maximum = "8000", quantum = "1000", scope = "asset", maxAssets = 1, rates = [{ when = {}, amount = "0.1", per = "1000" }] },
+]

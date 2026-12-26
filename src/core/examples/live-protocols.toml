@@ -1,0 +1,52 @@
+# Single-owner example. The host authorizes session IDs and accounts for media.
+# These routes are opt-in. --check does not open connections.
+listen = "127.0.0.1:8080"
+gateway_api_key_env = "RESTAI_API_KEY"
+
+[[routes]]
+path = "/v1/realtime"
+client_protocol = "openai-realtime"
+upstream_protocol = "openai-realtime"
+upstream_url = "wss://api.openai.com/v1/realtime"
+upstream_model = "gpt-realtime-2.1-mini"
+api_key_env = "OPENAI_API_KEY"
+
+[[routes]]
+path = "/v1/realtime/translations"
+client_protocol = "openai-realtime"
+upstream_protocol = "openai-realtime"
+upstream_url = "wss://api.openai.com/v1/realtime/translations"
+upstream_model = "gpt-realtime-translate"
+api_key_env = "OPENAI_API_KEY"
+
+[[routes]]
+path = "/v1/realtime/calls"
+client_protocol = "openai-realtime-calls"
+upstream_protocol = "openai-realtime-calls"
+upstream_url = "https://api.openai.com/v1/realtime/calls"
+upstream_model = "gpt-realtime-2.1"
+api_key_env = "OPENAI_API_KEY"
+
+[[routes]]
+path = "/v1beta/interactions"
+client_protocol = "gemini-interactions"
+upstream_protocol = "gemini-interactions"
+upstream_url = "https://generativelanguage.googleapis.com/v1beta/interactions"
+upstream_model = "gemini-live-1"
+api_key_env = "GEMINI_API_KEY"
+
+[[routes]]
+path = "/v1beta/interactions/{id}/auth_tokens"
+client_protocol = "gemini-interaction-auth-tokens"
+upstream_protocol = "gemini-interaction-auth-tokens"
+upstream_url = "https://generativelanguage.googleapis.com/v1beta/interactions/{id}/auth_tokens"
+upstream_model = "gemini-live-1"
+api_key_env = "GEMINI_API_KEY"
+
+[[routes]]
+path = "/v1beta/interactions/live"
+client_protocol = "gemini-live-interactions"
+upstream_protocol = "gemini-live-interactions"
+upstream_url = "wss://generativelanguage.googleapis.com/v1beta/interactions/live"
+upstream_model = "gemini-live-1"
+api_key_env = "GEMINI_API_KEY"

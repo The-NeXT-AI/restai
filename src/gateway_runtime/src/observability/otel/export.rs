@@ -180,7 +180,12 @@ impl Transport {
                 .timeout(remaining)
                 .body(body.clone())
                 .send();
-            let mut delay = Duration::from_millis(100 << attempt);
+            // Full jitter for connection failures and responses without Retry-After.
+            // RandomState uses per-instance randomized keys without a separate RNG dependency.
+            use std::hash::BuildHasher;
+            let ceiling: u64 = 100 << attempt;
+            let random = std::collections::hash_map::RandomState::new().hash_one(attempt);
+            let mut delay = Duration::from_millis(1 + random % ceiling);
             if let Ok(response) = response {
                 let status = response.status().as_u16();
                 if status == 200 {

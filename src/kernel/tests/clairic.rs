@@ -42,6 +42,9 @@ fn invalid_or_ambiguous_usage_never_overwrites_prior_observation() {
         br#"{"usage":{"input_tokens":7,"output_tokens":0},"us\u0061ge":null}"#,
         br#"{"usage":{"input_tokens":7}}"#,
         br#"{"usage":{"input_tokens":-7,"output_tokens":0}}"#,
+        br#"{"usage":{"input_tokens":7,"output_tokens":0,"total_tokens":8}}"#,
+        br#"{"errors":[{"code":42}],"result":{"usage":{"input_tokens":7,"output_tokens":0}}}"#,
+        br#"{"result":{"error":"failed","usage":{"input_tokens":7,"output_tokens":0}}}"#,
         br#"{"usage":{"input_tokens":18446744073709551615,"output_tokens":1}}"#,
     ] {
         let mut usage = valid.clone();
@@ -57,4 +60,34 @@ fn invalid_or_ambiguous_usage_never_overwrites_prior_observation() {
         .observe("cloudflare-clairic", br#"{"result":{"answers":{}}}"#)
         .unwrap();
     assert_eq!(usage.total_tokens(), None);
+}
+
+#[test]
+fn embedded_media_item_and_size_limits_apply_together() {
+    use bytes::Bytes;
+    let check = |images: usize, pdfs: usize| {
+        let b = serde_json::json!({"model":"clairic","fields":{"x":{"type":"text"}},
+            "images":vec!["data:image/png;base64,AA==";images],
+            "documents":vec!["data:application/pdf;base64,AA==";pdfs]});
+        restai_kernel::protocol::operations::clairic::rewrite_json(
+            Bytes::from(b.to_string()),
+            "clairic",
+            &Bytes::from_static(br#""clairic""#),
+            1 << 24,
+        )
+    };
+    assert!(check(5, 0).is_ok());
+    assert!(check(31, 1).is_ok());
+    assert!(check(32, 1).is_err());
+    assert!(check(33, 0).is_err());
+    let b = serde_json::json!({"fields":{"x":{"type":"text"}},"images":[{"content_type":"image/jpeg","base64":"AAAA".repeat(1_398_102)}]});
+    assert!(
+        restai_kernel::protocol::operations::clairic::rewrite_json(
+            Bytes::from(b.to_string()),
+            "clairic",
+            &Bytes::from_static(br#""clairic""#),
+            1 << 24
+        )
+        .is_err()
+    );
 }

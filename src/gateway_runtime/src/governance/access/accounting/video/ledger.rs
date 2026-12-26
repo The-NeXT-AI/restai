@@ -1,6 +1,69 @@
 //! Serialized, fsynced video journal transitions and replay invariants.
 use super::*;
 
+// Manual positive reconciliations without token evidence consume the held
+// token budget conservatively. A verified free rejection returns it in full.
+fn settled_tokens(
+    job: &VideoJob,
+    proof: Option<&VideoResult>,
+    charge: Option<u128>,
+    manual: bool,
+) -> Result<u64> {
+    if job.reserved_tokens == 0 || charge.is_none() {
+        return Ok(0);
+    }
+    if manual {
+        return Ok(if charge == Some(0) {
+            0
+        } else {
+            job.reserved_tokens
+        });
+    }
+    match proof {
+        Some(p) if p.state == VideoState::Completed => p
+            .usage
+            .as_ref()
+            .and_then(|e| e.billed_tokens)
+            .filter(|n| *n <= job.reserved_tokens)
+            .ok_or_else(invalid),
+        _ => Ok(0),
+    }
+}
+
+impl VideoJob {
+    // A later poll may supply a missing counter. It cannot replace a previously
+    // observed terminal fact or turn an unresolved completion into a free failure.
+    fn accepts_terminal(&self, next: Option<&VideoResult>) -> bool {
+        if self.quote.sale.is_none() || self.state != VideoState::Completed {
+            return true;
+        }
+        let (Some(old), Some(new)) = (self.result.as_ref(), next) else {
+            return false;
+        };
+        if old.resource != new.resource
+            || old.state != new.state
+            || old.seconds != new.seconds
+            || old.count != new.count
+            || old.resolution != new.resolution
+        {
+            return false;
+        }
+        let (Some(a), Some(b)) = (&old.usage, &new.usage) else {
+            return old.usage.is_none();
+        };
+        fn consistent<T: PartialEq>(old: &Option<T>, new: &Option<T>) -> bool {
+            old.is_none() || old == new
+        }
+        consistent(&a.input_ms, &b.input_ms)
+            && consistent(&a.output_ms, &b.output_ms)
+            && consistent(&a.billed_ms, &b.billed_ms)
+            && consistent(&a.has_reference, &b.has_reference)
+            && consistent(&a.input_images, &b.input_images)
+            && consistent(&a.billed_tokens, &b.billed_tokens)
+            && consistent(&a.served_model, &b.served_model)
+    }
+}
+
 impl Ledger {
     fn video_owner(&self, tenant: u64, account: u64, scope: &str, id: &str) -> Result<VideoJob> {
         let key = self
@@ -20,6 +83,7 @@ impl Ledger {
         provider_id: Option<String>,
         state: VideoState,
         charge: Option<u128>,
+        statement: Option<Box<Statement>>,
         evidence: Option<String>,
         proof: Option<VideoResult>,
         grants: &HashMap<u64, Arc<Grant>>,
@@ -39,17 +103,23 @@ impl Ledger {
                     return Err(conflict());
                 }
             } else if state != VideoState::Pending
-                && (state != job.state || charge.map(|n| n.to_string()).as_ref() != Some(old))
+                && (state != job.state
+                    || charge.map(|n| n.to_string()).as_ref() != Some(old)
+                    || statement != job.statement
+                    || job.quote.sale.is_some() && job.result != proof)
             {
                 return Err(conflict());
             }
             return Ok(job.clone());
         }
-        if evidence.is_none() && job.state == VideoState::Failed && state != VideoState::Failed {
+        if evidence.is_none()
+            && (job.state == VideoState::Failed && state != VideoState::Failed
+                || !job.accepts_terminal(proof.as_ref()))
+        {
             return Err(conflict());
         }
-        if charge
-            .is_some_and(|n| quanta(n).is_err() || quanta(n).is_ok_and(|n| n > job.reserved_quanta))
+        if let Some(n) = charge
+            && n > job.quote.reserved_peta()?
         {
             return Err(conflict());
         }
@@ -57,9 +127,13 @@ impl Ledger {
             && state == job.state
             && charge.is_none()
             && evidence.is_none()
+            && (job.state != VideoState::Completed
+                || job.quote.sale.is_none()
+                || job.result == proof)
         {
             return Ok(job.clone());
         }
+        let spent_tokens = settled_tokens(job, proof.as_ref(), charge, evidence.is_some())?;
         let return_to_root = grants
             .get(&job.grant_id)
             .is_none_or(|g| g.retired.load(Acquire));
@@ -69,6 +143,7 @@ impl Ledger {
                 provider_id,
                 state,
                 charge_peta: charge.map(|n| n.to_string()),
+                statement,
                 return_to_root,
                 evidence,
                 result: proof,
@@ -79,6 +154,8 @@ impl Ledger {
             let refund = job.reserved_quanta - quanta(cost).map_err(Rejection::error)?;
             if !return_to_root && let Some(g) = grants.get(&job.grant_id) {
                 g.money.fetch_add(refund, Release);
+                g.tokens
+                    .fetch_add(job.reserved_tokens - spent_tokens, Release);
             }
         }
         Ok(self.video_jobs[&job.reservation_id].clone())
@@ -87,6 +164,21 @@ impl Ledger {
         match event {
             VideoEvent::Reserve { job, record } => {
                 let g = self.grants.get(&job.grant_id).ok_or_else(invalid)?;
+                if job.quote.sale.is_some() {
+                    let key = self
+                        .video_books
+                        .get(&(record.boot, record.model_index))
+                        .ok_or_else(invalid)?;
+                    self.video_versions
+                        .get(key)
+                        .ok_or_else(invalid)?
+                        .verify_quote(&job.quote)?;
+                } else if self
+                    .video_books
+                    .contains_key(&(record.boot, record.model_index))
+                {
+                    return Err(invalid());
+                }
                 if self.video_jobs.contains_key(&job.reservation_id)
                     || job.provider_id.is_some()
                     || job.charge_peta.is_some()
@@ -100,7 +192,14 @@ impl Ledger {
                     || record.price_version != job.quote.price_version
                     || job.request_key.is_some() != job.request_hash.is_some()
                     || job.result.is_some()
-                    || record.reserved_tokens != 0
+                    || job.statement.is_some()
+                    || record.reserved_tokens != job.reserved_tokens
+                    || job.reserved_tokens
+                        != if g.tokens > 0 {
+                            job.quote.token_bound()?
+                        } else {
+                            0
+                        }
                     || record.reserved_quanta != job.reserved_quanta
                     || quanta(job.quote.reserved_peta()?).map_err(Rejection::error)?
                         != job.reserved_quanta
@@ -126,10 +225,16 @@ impl Ledger {
                 {
                     return Err(invalid());
                 }
-                self.grants
-                    .get_mut(&job.grant_id)
-                    .expect("validated")
-                    .unknown += job.reserved_quanta;
+                let mut g = *g;
+                g.unknown += job.reserved_quanta;
+                g.unknown_tokens = g
+                    .unknown_tokens
+                    .checked_add(job.reserved_tokens)
+                    .ok_or_else(invalid)?;
+                if !g.valid_balance() {
+                    return Err(invalid());
+                }
+                self.replace_grant(job.grant_id, g);
                 if let Some(key) = &job.request_key {
                     self.video_requests.insert(
                         (
@@ -149,12 +254,15 @@ impl Ledger {
                 provider_id,
                 state,
                 charge_peta,
+                statement,
                 return_to_root,
                 evidence,
                 result,
             } => {
                 let job = self.video_jobs.get(reservation).ok_or_else(invalid)?;
-                if job.charge_peta.is_some() {
+                if job.charge_peta.is_some()
+                    || evidence.is_none() && !job.accepts_terminal(result.as_ref())
+                {
                     return Err(invalid());
                 }
                 if let Some(id) = provider_id
@@ -170,34 +278,52 @@ impl Ledger {
                     if proof.state != *state || provider_id.as_deref() != Some(proof.id()) {
                         return Err(invalid());
                     }
-                    if evidence.is_none()
-                        && job.quote.charge(proof)?.map(|n| n.to_string()) != *charge_peta
+                    let charge = job.quote.settle(proof)?;
+                    if evidence.is_some()
+                        || charge.as_ref().map(|n| n.peta.to_string()) != *charge_peta
+                        || charge.and_then(|n| n.statement) != *statement
                     {
                         return Err(invalid());
                     }
-                } else if evidence.is_none()
-                    && charge_peta.is_some()
-                    && (!job.quote.refund_rejected || charge_peta.as_deref() != Some("0"))
+                } else if statement.is_some()
+                    || (evidence.is_none()
+                        && charge_peta.is_some()
+                        && (!job.quote.refund_rejected || charge_peta.as_deref() != Some("0")))
                 {
                     return Err(invalid());
                 }
-                let settled = charge_peta
+                let exact = charge_peta
                     .as_ref()
-                    .map(|n| {
-                        n.parse::<u128>()
-                            .map_err(|_| invalid())
-                            .and_then(|n| quanta(n).map_err(|_| invalid()))
-                    })
+                    .map(|n| n.parse::<u128>().map_err(|_| invalid()))
                     .transpose()?;
-                if let Some(cost) = settled {
+                if let Some(amount) = exact {
+                    if amount > job.quote.reserved_peta()? {
+                        return Err(invalid());
+                    }
+                    let cost = quanta(amount).map_err(|_| invalid())?;
+                    let spent_tokens =
+                        settled_tokens(job, result.as_ref(), exact, evidence.is_some())?;
                     let g = self.grants.get(&job.grant_id).ok_or_else(invalid)?;
                     if cost > job.reserved_quanta || g.unknown < job.reserved_quanta {
                         return Err(invalid());
                     }
                     let mut g = *g;
+                    self.video_settled += 1;
                     g.unknown -= job.reserved_quanta;
+                    g.unknown_tokens = g
+                        .unknown_tokens
+                        .checked_sub(job.reserved_tokens)
+                        .ok_or_else(invalid)?;
+                    g.spent_tokens = g
+                        .spent_tokens
+                        .checked_add(spent_tokens)
+                        .ok_or_else(invalid)?;
                     g.spent = g.spent.checked_add(cost).ok_or_else(invalid)?;
                     if *return_to_root {
+                        g.returned_tokens = g
+                            .returned_tokens
+                            .checked_add(job.reserved_tokens - spent_tokens)
+                            .ok_or_else(invalid)?;
                         g.returned = g
                             .returned
                             .checked_add(job.reserved_quanta - cost)
@@ -216,6 +342,7 @@ impl Ledger {
                 }
                 job.state = *state;
                 job.charge_peta = charge_peta.clone();
+                job.statement = statement.clone();
                 job.reconciliation = evidence.clone();
                 if result.is_some() {
                     job.result = result.clone();
@@ -368,12 +495,13 @@ impl Ledger {
                         .get(&reservation)
                         .ok_or_else(denied)?
                         .clone();
-                    let charge = job.quote.charge(&result)?;
+                    let charge = job.quote.settle(&result)?;
                     Ok(vec![self.video_update(
                         &job,
                         Some(result.id().into()),
                         result.state,
-                        charge,
+                        charge.as_ref().map(|c| c.peta),
+                        charge.and_then(|c| c.statement),
                         None,
                         Some(result),
                         grants,
@@ -391,6 +519,7 @@ impl Ledger {
                         None,
                         VideoState::Failed,
                         charge,
+                        None,
                         None,
                         None,
                         grants,
@@ -431,6 +560,7 @@ impl Ledger {
                         job.provider_id.clone(),
                         job.state,
                         Some(amount),
+                        None,
                         Some(evidence),
                         None,
                         grants,

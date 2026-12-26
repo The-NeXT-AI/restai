@@ -34,6 +34,18 @@ pub(crate) fn observe(previous: &mut BillingRecord, data: &[u8]) -> Result<()> {
 pub(crate) fn observe_ref(previous: &mut BillingRecord, v: Ref<'_>) -> Result<()> {
     let usage = v.at("usageMetadata");
     if !usage.is_null() {
+        previous.check_keys(v, &["usageMetadata"]);
+        previous.check_keys(
+            usage,
+            &[
+                "promptTokenCount",
+                "toolUsePromptTokenCount",
+                "candidatesTokenCount",
+                "thoughtsTokenCount",
+                "totalTokenCount",
+                "cachedContentTokenCount",
+            ],
+        );
         previous.modality_usage =
             crate::protocol::realtime::gemini_http_usage(&serde_json::to_value(usage)?).ok();
     }

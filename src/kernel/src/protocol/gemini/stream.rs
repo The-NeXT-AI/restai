@@ -213,8 +213,12 @@ impl Decoder {
             self.usage = usage;
             out.push(Delta::Usage(self.usage));
         }
-        if v.get("promptFeedback").is_some() && v.get("candidates").is_none() {
-            return Err(protocol("Gemini prompt blocked"));
+        if super::response::prompt_blocked(v) {
+            if self.finished || self.saw_tool {
+                return Err(protocol("unexpected Gemini block after output"));
+            }
+            self.finished = true;
+            out.push(Delta::Finish(StopReason::ContentFilter));
         }
 
         if self.billing.is_some()
@@ -452,6 +456,14 @@ impl StreamEncoder for Encoder {
         }
         let mut out = Vec::new();
         match delta {
+            Delta::OpenaiMetadata(metadata) => {
+                if metadata.moderation.is_some() {
+                    return Err(Error::Unsupported("moderation results require an OpenAI client".into()));
+                }
+            }
+            Delta::TextWithLogprobs { .. } => {
+                return Err(Error::Unsupported("target cannot preserve token log probabilities".into()));
+            }
             Delta::Annotations(_) => {}
             Delta::Start { id, model, usage } => {
                 if self.started {

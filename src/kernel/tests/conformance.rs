@@ -333,7 +333,7 @@ fn official_responses_cross_every_compiled_pair() {
                 let result = a.decode_response(encoded.clone()).unwrap();
                 assert_eq!(result.content, c.content, "{source}->{target}");
                 assert_eq!(result.reason, c.reason);
-                assert_eq!(result.usage, c.usage);
+                assert_eq!(result.usage, fixture_usage(target == "openai-responses"));
                 match target {
                     "openai" => {
                         assert_eq!(encoded["object"], "chat.completion");
@@ -395,7 +395,7 @@ fn official_streams_cross_every_compiled_pair_owned_and_fused() {
                 }
                 let expected = snapshot(decode(target, owned).unwrap());
                 let actual = snapshot(decode(target, fused.clone()).unwrap());
-                assert_snapshot(&actual, tools);
+                assert_projected_snapshot(&actual, tools, target == "openai-responses");
                 assert_eq!(actual, expected, "{source}->{target}");
                 if target == "openai" {
                     assert_eq!(fused.last().unwrap().data, "[DONE]");
@@ -477,9 +477,10 @@ fn client_session_json_and_one_byte_sse_cross_every_compiled_pair() {
                 assert_eq!(session.billing().usage.input_tokens.as_deref(), Some("11"));
                 assert_eq!(session.billing().usage.output_tokens.as_deref(), Some("7"));
                 if streaming {
-                    assert_snapshot(
+                    assert_projected_snapshot(
                         &snapshot(decode(client, parse_chunks([out.as_slice()]).unwrap()).unwrap()),
                         true,
+                        client == "openai-responses" && client != upstream,
                     );
                 } else {
                     let c = protocol::builtin_adapter(client)

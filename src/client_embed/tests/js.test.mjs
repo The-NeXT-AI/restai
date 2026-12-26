@@ -200,3 +200,27 @@ test("real WASM converts Interactions step SSE and recognizes partial final reso
  const text=await(await fetch("https://client.example/api",{method:"POST",body:body(true)})).text();
  assert.ok(text.includes("你好😀"));assert.ok(text.includes("[DONE]"));
 });
+
+test("real WASM carries Chat token probabilities and cache options through Responses", async () => {
+ const tokens = [{token:"A",bytes:[65],logprob:-0.5,top_logprobs:[{token:"B",bytes:[66],logprob:-2}]}];
+ const fetch = createFetch({
+  ClientSession:wasm.ClientSession,
+  resolve:()=>({config:config({upstream_protocol:"openai-responses",upstream_url:"https://provider.example/v1/responses"})}),
+  fetch:async (_url, init) => {
+   const wire = JSON.parse(init.body);
+   assert.deepEqual(wire.include, ["message.output_text.logprobs"]);
+   assert.equal(wire.top_logprobs, 1);
+   assert.equal(wire.service_tier, "flex");
+   assert.deepEqual(wire.prompt_cache_options, {mode:"implicit",ttl:"30m"});
+   const response = {object:"response",id:"resp_1",model:"up",status:"completed",
+    output:[{type:"message",role:"assistant",content:[{type:"output_text",text:"A",annotations:[],logprobs:tokens}]}],
+    usage:{input_tokens:2,output_tokens:1,total_tokens:3}};
+   return Response.json(response);
+  },
+ });
+ const input = {model:"alias",messages:[{role:"user",content:"hi"}],service_tier:"flex",
+  prompt_cache_options:{mode:"implicit",ttl:"30m"},logprobs:true,top_logprobs:1,store:false};
+ const out = await (await fetch("https://client.example/api",{method:"POST",body:JSON.stringify(input)})).json();
+ assert.equal(out.choices[0].message.content, "A");
+ assert.deepEqual(out.choices[0].logprobs.content, tokens);
+});

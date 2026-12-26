@@ -18,6 +18,23 @@ pub(crate) const UPSTREAMS: &[&str] = &[
     "openai-embeddings",
     "cohere-embeddings",
     "cohere-rerank",
+    "openai-completions",
+    "openai-moderations",
+    "openai-response-compact",
+    "deepseek-search",
+    "deepseek-fetch",
+    "mj-imagine",
+    "mj-blend",
+    "mj-describe",
+    "mj-shorten",
+    "mj-edit",
+    "mj-retexture",
+    "mj-action",
+    "mj-modal",
+    "mj-video",
+    "mj-tasks",
+    "bedrock-converse",
+    "vertex-generate",
     "dashscope-embeddings",
     "dashscope-rerank",
     "openai-responses-ws",
@@ -26,6 +43,8 @@ pub(crate) const UPSTREAMS: &[&str] = &[
     "gemini-live",
     "dashscope-asr-ws",
     "dashscope-tts-ws",
+    "typesafe-systemone",
+    "cloudflare-clairic",
 ];
 pub(crate) const CLIENTS: &[&str] = &[
     "openai",
@@ -45,6 +64,23 @@ pub(crate) const CLIENTS: &[&str] = &[
     "openai-embeddings",
     "cohere-embeddings",
     "cohere-rerank",
+    "openai-completions",
+    "openai-moderations",
+    "openai-response-compact",
+    "deepseek-search",
+    "deepseek-fetch",
+    "mj-imagine",
+    "mj-blend",
+    "mj-describe",
+    "mj-shorten",
+    "mj-edit",
+    "mj-retexture",
+    "mj-action",
+    "mj-modal",
+    "mj-video",
+    "mj-tasks",
+    "bedrock-converse",
+    "vertex-generate",
     "dashscope-embeddings",
     "dashscope-rerank",
     "openai-responses-ws",
@@ -53,6 +89,8 @@ pub(crate) const CLIENTS: &[&str] = &[
     "gemini-live",
     "dashscope-asr-ws",
     "dashscope-tts-ws",
+    "typesafe-systemone",
+    "cloudflare-clairic",
 ];
 pub(crate) fn websocket(protocol: &str) -> bool {
     matches!(
@@ -110,8 +148,8 @@ mod tests {
 
     #[test]
     fn closed_contract_and_conversion_families() {
-        assert_eq!(UPSTREAMS.len(), 26);
-        assert_eq!(CLIENTS.len(), 25);
+        assert_eq!(UPSTREAMS.len(), 45);
+        assert_eq!(CLIENTS.len(), 44);
         for client in CLIENTS {
             assert!(UPSTREAMS.contains(client));
             assert!(compatible(client, client));

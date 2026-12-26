@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
     let mut c = Completion {
+        openai_metadata: None,
         id: v.at("id").as_str().unwrap_or("restai").into(),
         model: v.at("model").as_str().unwrap_or_default().into(),
         content: Vec::new(),
@@ -14,6 +15,11 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
     };
     c.id = v.at("responseId").as_str().unwrap_or("restai").into();
     c.model = v.at("modelVersion").as_str().unwrap_or_default().into();
+    if prompt_blocked(v) {
+        c.reason = StopReason::ContentFilter;
+        c.usage = usage(v.at("usageMetadata"))?;
+        return Ok(c);
+    }
     let choices = array(v, "candidates")?;
     if choices.len() != 1 {
         return Err(Error::Unsupported(
@@ -21,8 +27,10 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
         ));
     }
     let choice = choices.get(0).expect("one choice");
-    c.content = super::request::gemini_parts(array(choice.at("content"), "parts")?)?;
     c.reason = parse_reason(&string(choice, "finishReason")?)?;
+    if c.reason != StopReason::ContentFilter || choice.get("content").is_some() {
+        c.content = super::request::gemini_parts(array(choice.at("content"), "parts")?)?;
+    }
     if c.reason == StopReason::Stop
         && c.content
             .iter()
@@ -47,6 +55,9 @@ fn array<'a>(v: Ref<'a>, field: &str) -> Result<Array<'a>> {
 }
 
 pub(super) fn encode(c: &Completion) -> Result<Value> {
+    if c.openai_metadata.as_ref().is_some_and(|m| m.moderation.is_some()) {
+        return Err(Error::Unsupported("moderation results require an OpenAI client".into()));
+    }
     if c.content
         .iter()
         .any(|part| matches!(part, Content::ToolResult { .. }))
@@ -89,7 +100,12 @@ pub(crate) fn parse_reason(s: &str) -> Result<StopReason> {
         "RECITATION" => Ok(StopReason::ContentFilter),
         "BLOCKLIST" => Ok(StopReason::ContentFilter),
         "PROHIBITED_CONTENT" => Ok(StopReason::ContentFilter),
-        "SPII" => Ok(StopReason::ContentFilter),
+        "SPII" | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" => {
+            Ok(StopReason::ContentFilter)
+        }
+        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "TOO_MANY_TOOL_CALLS" => Err(
+            Error::Protocol(format!("Gemini tool generation failed: {s}")),
+        ),
         _ => Err(Error::Unsupported(format!("finish reason {s}"))),
     }
 }
@@ -97,6 +113,14 @@ pub(crate) fn wire_reason(reason: StopReason) -> Result<&'static str> {
     match reason {
         StopReason::Stop => Ok("STOP"),
         StopReason::Length => Ok("MAX_TOKENS"),
+        StopReason::PauseTurn => Err(Error::Unsupported(
+            "pause_turn requires a resumable Messages client".into(),
+        )),
+        StopReason::MaxMessages | StopReason::Steered | StopReason::ReasoningDeadlineExceeded => {
+            Err(Error::Unsupported(
+                "incomplete reason requires a Responses client".into(),
+            ))
+        }
         StopReason::ToolCalls => Ok("STOP"),
         StopReason::ContentFilter => Ok("SAFETY"),
     }
@@ -122,4 +146,13 @@ pub(super) fn wire_usage(usage: Usage) -> Value {
         value["thoughtsTokenCount"] = json!(n);
     }
     value
+}
+
+pub(super) fn prompt_blocked(v: Ref<'_>) -> bool {
+    v.get("candidates")
+        .is_none_or(|a| a.as_array().is_some_and(|c| c.is_empty()))
+        && v.at("promptFeedback")
+            .at("blockReason")
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s != "BLOCK_REASON_UNSPECIFIED")
 }

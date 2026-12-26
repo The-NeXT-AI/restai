@@ -6,6 +6,13 @@ use serde_json::Value;
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum Content {
     Text(String),
+    /// Input-only boundary attached to the immediately preceding OpenAI part.
+    CacheBreakpoint { ttl: Option<String> },
+    /// Alternative tokens belong to this exact text segment, never to a later chunk.
+    TextWithLogprobs {
+        text: String,
+        logprobs: Vec<serde_json::Value>,
+    },
     /// Provider annotations carried separately from answer text.
     Annotations(Vec<serde_json::Value>),
     Media(super::media::Media),
@@ -64,6 +71,12 @@ pub enum OutputFormat {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenerateRequest {
+    /// Additional sampling and provider controls checked on both sides of conversion.
+    #[serde(default, skip_serializing_if = "super::super::GenerationOptions::is_empty")]
+    pub generation_options: super::super::GenerationOptions,
+    /// Validated shared Chat/Responses controls. Never forward arbitrary extra keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_options: Option<Value>,
     /// Exact validated controls, tagged with their originating wire protocol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<super::super::reasoning::ReasoningConfig>,

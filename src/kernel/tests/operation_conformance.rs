@@ -11,7 +11,9 @@ fn spec(n: &str) -> Spec {
 fn every_registered_operation_has_an_explicit_conversion_contract() {
     // Independent allowlist: adding an endpoint cannot accidentally opt it into
     // conversions intended for images, speech or stateless text embeddings.
-    const PAIRS: [(&str, &str); 11] = [
+    const PAIRS: [(&str, &str); 13] = [
+        ("openai-image-edits", "gemini-images"),
+        ("gemini-images", "openai-image-edits"),
         ("openai-images", "gemini-images"),
         ("openai-images", "imagen-images"),
         ("gemini-images", "openai-images"),
@@ -42,6 +44,36 @@ fn every_registered_operation_has_an_explicit_conversion_contract() {
             }
         }
         let value = serde_json::json!({"model":"alias","unknown_provider_option":{"enabled":true},"exact":"中文","nested":[null,1,true]});
+        if source.operation == Operation::ImageTask {
+            assert!(!source.model_in_body());
+            assert!(convert_json_request(source, source, &value, "fixed").is_err());
+            assert_eq!(
+                convert_json_response(source, source, &value, &serde_json::json!({}), "fixed")
+                    .unwrap(),
+                value
+            );
+            continue;
+        }
+        let tool = match source.operation {
+            Operation::WebSearch => Some(serde_json::json!({"query":"中文","count":5})),
+            Operation::WebFetch => Some(serde_json::json!({"url":"https://example.org"})),
+            _ => None,
+        };
+        if let Some(payload) = tool {
+            assert!(convert_json_request(source, source, &value, "fixed").is_err());
+            let mut input = payload.clone();
+            input["model"] = serde_json::json!("alias");
+            assert_eq!(
+                convert_json_request(source, source, &input, "fixed").unwrap(),
+                payload
+            );
+            assert_eq!(
+                convert_json_response(source, source, &value, &serde_json::json!({}), "fixed")
+                    .unwrap(),
+                value
+            );
+            continue;
+        }
         let converted = convert_json_request(source, source, &value, "fixed").unwrap();
         let mut expected = value.clone();
         if source.model_in_body() {
@@ -147,7 +179,7 @@ fn images_reject_unequal_counts_and_non_equivalent_options() {
         ("n", json!(1.5)),
         ("size", json!("1024x1024")),
         ("quality", json!("hd")),
-        ("response_format", Value::Null),
+        ("response_format", json!("unknown")),
     ] {
         let mut v = base.clone();
         v[key] = value;
@@ -159,6 +191,9 @@ fn images_reject_unequal_counts_and_non_equivalent_options() {
         }
     }
     let mut v = base;
+    v["response_format"] = Value::Null;
+    assert!(convert_json_request(spec("openai-images"), spec("gemini-images"), &v, "b").is_ok());
+    v["response_format"] = json!("b64_json");
     v["n"] = json!(2);
     assert!(convert_json_request(spec("openai-images"), spec("gemini-images"), &v, "b").is_err());
     assert_eq!(
@@ -191,7 +226,7 @@ fn images_reject_unequal_counts_and_non_equivalent_options() {
 }
 #[cfg(all(feature = "protocol-openai", feature = "protocol-gemini"))]
 #[test]
-fn speech_conversion_drops_only_unmapped_optional_controls() {
+fn speech_conversion_rejects_unrepresentable_controls() {
     let a = spec("openai-speech");
     let g = spec("gemini-speech");
     let base = json!({"model":"a","input":"你好","voice":"Kore","response_format":"pcm"});
@@ -200,13 +235,13 @@ fn speech_conversion_drops_only_unmapped_optional_controls() {
     v["instructions"] = json!("Speak cheerfully");
     v["speed"] = json!(1.5);
     v["metadata"] = json!({"nested":[true, null]});
-    assert_eq!(convert_json_request(a, g, &v, "fixed").unwrap(), expected);
+    assert!(convert_json_request(a, g, &v, "fixed").is_err());
 
     let mut gemini = expected;
     gemini["systemInstruction"] = json!({"parts":[{"text":"Speak cheerfully"}]});
     gemini["generationConfig"]["temperature"] = json!(0.7);
     gemini["generationConfig"]["speechConfig"]["unused"] = json!({});
-    assert_eq!(convert_json_request(g, a, &gemini, "a").unwrap(), base);
+    assert!(convert_json_request(g, a, &gemini, "a").is_err());
     for (key, value) in [
         ("stream", json!(true)),
         ("speed", json!("fast")),
@@ -305,4 +340,69 @@ fn embeddings_require_task_semantics_and_preserve_vector_order() {
     shuffled["data"].as_array_mut().unwrap().reverse();
     let back = convert_json_response(a, c, &shuffled, &json!({}), "fixed").unwrap();
     assert_eq!(back["embeddings"]["float"], reply["embeddings"]["float"]);
+}
+
+#[test]
+fn realtime_calls_pin_nested_model_and_preserve_sdp() {
+    use bytes::{Buf, Bytes};
+    let offer = "--test\r\nContent-Disposition: form-data; name=\"sdp\"\r\nContent-Type: application/sdp\r\n\r\nv=0\r\na=ice-options:trickle\r\n\r\n";
+    let session = "--test\r\nContent-Disposition: form-data; name=\"session\"\r\nContent-Type: application/json\r\n\r\n{\"type\":\"realtime\",\"model\":\"wrong\",\"instructions\":\"hello\"}\r\n";
+    let body = |parts: &str| Bytes::from(format!("{parts}--test--\r\n"));
+    for original in [offer.to_owned(), format!("{offer}{session}")] {
+        let mut chain = multipart::realtime_call(body(&original), "test", "pinned").unwrap();
+        let bytes = chain.copy_to_bytes(chain.remaining());
+        assert!(bytes.starts_with(offer.as_bytes()));
+        let parts = multipart::parse(&bytes, "test").unwrap();
+        assert_eq!(parts.len(), 2);
+        let v: serde_json::Value = serde_json::from_slice(&bytes[parts[1].data.clone()]).unwrap();
+        assert_eq!(v["model"], "pinned");
+        assert_eq!(v["type"], "realtime");
+        if original.contains("hello") {
+            assert_eq!(v["instructions"], "hello");
+        }
+    }
+    for invalid in [
+        session.to_owned(),
+        format!("{offer}{offer}"),
+        format!("{offer}{session}{session}"),
+        format!("{offer}{session}").replace("realtime", "transcription"),
+    ] {
+        assert!(multipart::realtime_call(body(&invalid), "test", "pinned").is_err());
+    }
+}
+
+#[cfg(all(feature = "protocol-openai", feature = "protocol-gemini"))]
+#[test]
+fn inline_edits_roundtrip_and_reject_lossy_parameters() {
+    let a = spec("openai-image-edits");
+    let g = spec("gemini-images");
+    let request = json!({"model":"m","prompt":"make blue","images":[{"image_url":"data:image/png;base64,iVBORw0KGgo="}]});
+    let wire = convert_json_request(a, g, &request, "fixed").unwrap();
+    assert_eq!(
+        wire["contents"][0]["parts"][0]["inlineData"]["data"],
+        "iVBORw0KGgo="
+    );
+    assert_eq!(convert_json_request(g, a, &wire, "m").unwrap(), request);
+    for (key, value) in [
+        ("stream", json!(true)),
+        ("n", json!(2)),
+        ("mask", json!({"file_id":"x"})),
+        (
+            "images",
+            json!([{"image_url":"https://example.com/input.png"}]),
+        ),
+    ] {
+        let mut invalid = request.clone();
+        invalid[key] = value;
+        assert!(convert_json_request(a, g, &invalid, "m").is_err());
+    }
+    let reply = json!({"candidates":[{"content":wire["contents"][0]}]});
+    assert_eq!(
+        convert_json_response(g, a, &reply, &request, "m").unwrap()["data"][0]["b64_json"],
+        "iVBORw0KGgo="
+    );
+    let speech = json!({"input":"test","voice":"alloy","response_format":"pcm"});
+    assert!(
+        convert_json_request(spec("openai-speech"), spec("gemini-speech"), &speech, "m").is_err()
+    );
 }

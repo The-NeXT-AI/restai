@@ -20,6 +20,8 @@ pub(super) fn base(v: Ref<'_>) -> GenerateRequest {
         legacy_function_calls: false,
         verbosity: None,
         include_usage: false,
+        openai_options: None,
+        generation_options: Default::default(),
         reasoning: None,
     }
 }
@@ -376,4 +378,162 @@ pub(super) fn tool_result_text(value: &Value, is_error: bool) -> Result<String> 
         return Ok(text);
     }
     crate::json::to_string(&render_tool_result(value, is_error))
+}
+
+const OPENAI_OPTIONS: &[&str] = &[
+    "metadata", "safety_identifier", "user", "prompt_cache_key",
+    "prompt_cache_retention", "prompt_cache_options", "service_tier", "store", "stream_options",
+    "moderation",
+];
+
+pub(super) fn openai_options(v: Ref<'_>) -> Result<Option<Value>> {
+    check_metadata(v)?;
+    let mut options = serde_json::Map::new();
+    for &key in OPENAI_OPTIONS {
+        let Some(value) = v.get(key).filter(|v| !v.is_null()) else { continue };
+        let valid = match key {
+            "metadata" => {
+                let map = value.as_object().expect("checked metadata");
+                map.iter().take(17).count() <= 16 && map.iter().all(|(key, val)|
+                    key.chars().count() <= 64 && val.as_str().is_some_and(|s| s.chars().count() <= 512))
+            }
+            "moderation" => {
+                allowed(value, &["model", "policy"])?;
+                string(value, "model")?;
+                if let Some(policy) = value.get("policy").filter(|p| !p.is_null()) {
+                    allowed(policy, &["input", "output"])?;
+                    for key in ["input", "output"] {
+                        if let Some(side) = policy.get(key).filter(|s| !s.is_null()) {
+                            allowed(side, &["mode"])?;
+                            if !matches!(side.at("mode").as_str(), Some("score" | "block")) {
+                                return Err(Error::Invalid("invalid moderation policy mode".into()));
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            "prompt_cache_retention" => matches!(value.as_str(), Some("in_memory" | "24h")),
+            "prompt_cache_options" => {
+                allowed(value, &["mode", "ttl", "prewarm", "comparison_response_id"])?;
+                if opt_bool(value, "prewarm")? == Some(true) || !value.at("comparison_response_id").is_null() {
+                    return Err(unsupported("cache prewarming and comparisons require native Responses"));
+                }
+                let mut cache = json!({});
+                if let Some(mode) = value.get("mode") {
+                    if !matches!(mode.as_str(), Some("implicit" | "explicit")) {
+                        return Err(Error::Invalid("invalid prompt_cache_options.mode".into()));
+                    }
+                    cache["mode"] = mode.to_owned();
+                }
+                if let Some(ttl) = value.get("ttl") {
+                    if !matches!(ttl.as_str(), Some("30m" | "12h")) {
+                        return Err(Error::Invalid("invalid prompt_cache_options.ttl".into()));
+                    }
+                    cache["ttl"] = ttl.to_owned();
+                }
+                options.insert(key.into(), cache);
+                continue;
+            }
+            "service_tier" => matches!(value.as_str(), Some("auto" | "default" | "flex" | "scale" | "priority" | "fast")),
+            "store" => {
+                if opt_bool(v, key)? == Some(true) {
+                    return Err(unsupported("storage requires a native OpenAI endpoint"));
+                }
+                true
+            }
+            "stream_options" => {
+                if let Some(flag) = opt_bool(value, "include_obfuscation")? {
+                    options.insert(key.into(), json!({"include_obfuscation":flag}));
+                }
+                continue;
+            }
+            _ => value.as_str().is_some_and(|s| !s.is_empty()),
+        };
+        if !valid { return Err(Error::Invalid(format!("invalid OpenAI {key}"))); }
+        options.insert(key.into(), value.to_owned());
+    }
+    Ok((!options.is_empty()).then_some(Value::Object(options)))
+}
+
+#[cfg(feature = "protocol-openai")]
+pub(super) fn write_openai_options(r: &GenerateRequest, output: &mut Value) -> Result<()> {
+    let Some(options) = &r.openai_options else { return Ok(()) };
+    let options = Ref::Compat(options);
+    allowed(options, OPENAI_OPTIONS)?;
+    if let Some(stream) = options.get("stream_options") {
+        allowed(stream, &["include_obfuscation"])?;
+    }
+    if let Some(Value::Object(options)) = openai_options(options)? {
+        for (key, value) in options {
+            if key == "stream_options" {
+                if r.stream {
+                    output["stream_options"]["include_obfuscation"] = value["include_obfuscation"].clone();
+                }
+            } else {
+                if key == "prompt_cache_options" && value["ttl"] == "12h" && output.get("messages").is_some() {
+                    return Err(unsupported("12h cache TTL requires Responses"));
+                }
+                output[key] = value;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "protocol-openai")]
+pub(super) fn openai_parts(parts: crate::json::Array<'_>, role: &str) -> Result<Vec<Content>> {
+    let mut result = Vec::new();
+    for part in parts.iter() {
+        let mut copy;
+        let breakpoint = part.get("prompt_cache_breakpoint");
+        let history = role == "assistant" && part.at("type") == "output_text"
+            && !part.at("logprobs").is_null();
+        let value = if breakpoint.is_some() || history {
+            copy = part.to_owned();
+            let obj = copy.as_object_mut().expect("part with fields");
+            obj.remove("prompt_cache_breakpoint");
+            if history {
+                // Observations on a completed turn are not input tokens.
+                super::response_support::token_probs(part.at("logprobs"))?;
+                obj.remove("logprobs");
+            }
+            Ref::Compat(&copy)
+        } else { part };
+        let content = super::media::decode_openai(value)?;
+        result.push(content);
+        if let Some(cache) = breakpoint.filter(|c| !c.is_null()) {
+            if !matches!(role, "user" | "system" | "developer")
+                || !matches!(part.at("type").as_str(), Some("text" | "input_text" | "image_url" | "input_image" | "file" | "input_file"))
+            {
+                return Err(unsupported("prompt_cache_breakpoint requires a shared input part"));
+            }
+            allowed(cache, &["mode", "ttl"])?;
+            if cache.get("mode").is_some_and(|m| m != "explicit") {
+                return Err(Error::Invalid("invalid prompt_cache_breakpoint.mode".into()));
+            }
+            let ttl = cache.get("ttl").map(|_| string(cache, "ttl")).transpose()?;
+            if ttl.as_deref().is_some_and(|s| !matches!(s, "30m" | "12h")) {
+                return Err(Error::Invalid("invalid prompt_cache_breakpoint.ttl".into()));
+            }
+            result.push(Content::CacheBreakpoint { ttl });
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "protocol-openai")]
+pub(super) fn mark_prefix(parts: &mut [Value], ttl: Option<&str>) -> Result<()> {
+    let part = parts.last_mut().filter(|p| p.get("prompt_cache_breakpoint").is_none()
+        && matches!(p["type"].as_str(), Some("text" | "input_text" | "image_url" | "input_image" | "file" | "input_file")))
+        .ok_or_else(|| Error::Invalid("cache breakpoint needs one preceding input part".into()))?;
+    let mut cache = json!({"mode":"explicit"});
+    if let Some(ttl) = ttl {
+        if !matches!(ttl, "30m" | "12h") {
+            return Err(Error::Invalid("invalid prompt_cache_breakpoint.ttl".into()));
+        }
+        cache["ttl"] = json!(ttl);
+    }
+    part["prompt_cache_breakpoint"] = cache;
+    Ok(())
 }

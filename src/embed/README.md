@@ -143,7 +143,7 @@ S3 音视频链路通过 `GatewayConfig.media_storage` 与同一 `SecretProvider
 
 ### HTTP → WS 语音桥接
 
-`GatewayConfig.speech_bridge` 与 CLI 共享限额和校验。`openai-transcriptions → dashscope-asr-ws` / `openai-speech → dashscope-tts-ws` 使用普通 HTTP 请求，无需宿主支持下游 Upgrade。示例见 [语音桥接配置](../core/examples/speech-bridge.toml)。支持 `access.accounting.speech_models` 按 ASR 秒数 / TTS 字符数进行本机持久扣费，与普通请求共用余额；缺失可信终态用量保留冻结。token TPM / Portal 仍不支持，不会用音频字节估算账单。
+`GatewayConfig.speech_bridge` 与 CLI 共享限额和校验。`openai-transcriptions → dashscope-asr-ws` / `openai-speech → dashscope-tts-ws` 使用普通 HTTP 请求，无需宿主支持下游 Upgrade。示例见 [语音桥接配置](../core/examples/speech-bridge.toml)。`access.accounting.speech_models` 按识别时长、合成字符数或终态输入输出 token 进行本机持久扣费，与普通请求共用余额。缺失可信终态用量保留冻结。语音 TPM 仅适用于 token 合同。新增合同的使用范围与迁移步骤见[多模态计费说明](../../docs/billing-design.md#106-结构化决策与音视频分项扣款)。
 
 ### 原生 WS 实时 ASR/TTS
 

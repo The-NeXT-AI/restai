@@ -345,6 +345,7 @@ pub(crate) struct Observation {
     pub(crate) owned: Option<super::otel::OwnedRequest>,
     pub(crate) report: ReportSlot,
     pub(crate) usage_enabled: bool,
+    pub(super) billing: Option<Arc<super::PreparedBilling>>,
     pub(crate) pricing: Option<Arc<crate::billing::Pricing>>,
     start: Instant,
     series: Option<Arc<Series>>,
@@ -416,11 +417,13 @@ impl Observation {
                 byok: false,
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                billing_preview: None,
                 estimated_cost: None,
                 cost_currency: None,
             }
             .into(),
             usage_enabled,
+            billing: None,
             pricing: None,
             start,
             series,
@@ -557,6 +560,7 @@ impl Observation {
             otel: self.otel.take(),
             owned: self.owned.take(),
             usage_enabled: self.usage_enabled,
+            billing: self.billing.take(),
             pricing: self.pricing.take(),
             start: self.start,
             series: self.series.take(),
@@ -589,6 +593,7 @@ impl Observation {
             Some("invalid_optional_usage" | "invalid_optional_sse")
         ) {
             self.report.usage_complete = false;
+            self.reset_preview();
         }
         if self.report.usage_complete
             && let Some(pricing) = &self.pricing

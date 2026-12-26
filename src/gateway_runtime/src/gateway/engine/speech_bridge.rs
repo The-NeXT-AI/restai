@@ -34,6 +34,7 @@ pub(super) fn public_error(error: &Error) -> Option<&'static str> {
         | "unknown or out-of-order speech upstream event"
         | "unexpected speech binary frame"
         | "speech input finished out of order"
+        | "ASR subtitles need complete sentence timestamps"
         | "ASR sentence begin_time"
         | "ASR sentence_id"
         | "ASR sentence text"
@@ -41,6 +42,7 @@ pub(super) fn public_error(error: &Error) -> Option<&'static str> {
         | "ASR final sentence changed"
         | "ASR task ended with unfinished hypothesis"
         | "unsupported TTS result event"
+        | "invalid or incomplete compressed TTS audio"
         | "TTS output is empty or incomplete PCM16"
         | "speech task has no trusted terminal event" => "speech_upstream_event_invalid",
         "invalid speech usage object"
@@ -185,7 +187,8 @@ impl PreparedGateway {
             .as_ref()
             .and_then(|h| h.to_str().ok())
             .unwrap_or("");
-        let input = if owner.bytes().len() >= c.json_offload_threshold_bytes {
+        let strict = c.strict_protocol_conversion;
+        let mut input = if owner.bytes().len() >= c.json_offload_threshold_bytes {
             let job = self
                 .resources
                 .json_jobs
@@ -203,13 +206,14 @@ impl PreparedGateway {
             let (input, returned_budget) = tokio::task::spawn_blocking(move || {
                 let _job = job;
                 let _activity = activity;
-                let input = SpeechRequest::parse_client(
+                let input = SpeechRequest::parse_client_with_policy(
                     source,
                     backend,
                     bytes,
                     &content_type,
                     limits.max_audio_seconds,
                     limits.max_text_bytes,
+                    strict,
                 )?;
                 Ok::<_, Error>((input, request_budget))
             })
@@ -218,15 +222,34 @@ impl PreparedGateway {
             request_budget = returned_budget;
             input
         } else {
-            SpeechRequest::parse_client(
+            SpeechRequest::parse_client_with_policy(
                 source,
                 backend,
                 owner.bytes().clone(),
                 content_type,
                 c.speech_bridge.max_audio_seconds,
                 c.speech_bridge.max_text_bytes,
+                strict,
             )?
         };
+        if backend == Backend::Cosyvoice {
+            if let Some(mapping) = c
+                .operation_defaults
+                .get(&route.config.path)
+                .map(|defaults| &defaults.voices)
+                .filter(|m| !m.is_empty())
+            {
+                input.voice = mapping.get(&input.voice).cloned().ok_or_else(|| {
+                    Error::Invalid("voice has no configured target mapping".into())
+                })?;
+            } else if source.name == "openai-speech"
+                && crate::protocol::operations::speech_ws::openai_voice(&input.voice)
+            {
+                return Err(Error::Unsupported(
+                    "configure an explicit CosyVoice voice mapping".into(),
+                ));
+            }
+        }
         let task = task_id()?;
         // Validate every command before opening a billable task.
         let run = command(&input.run_task(&task, model), c.max_event_bytes)?;
@@ -256,14 +279,18 @@ impl PreparedGateway {
             }
             Backend::Cosyvoice => 1,
         };
-        if let Some((_, policy)) = pricing {
+        if let Some(maximum) = pricing.map(|(_, p)| p.pricing.max_units).or_else(|| {
+            life.access
+                .as_ref()
+                .and_then(|t| t.speech_unit_bound(route.authorization_model(model)))
+        }) {
             let requested = match backend {
                 Backend::Paraformer => {
                     (input.audio.len() as u64 / 2).div_ceil(u64::from(input.sample_rate))
                 }
                 Backend::Cosyvoice => input.text.len() as u64, // conservative admission bound, NEVER settlement evidence
             };
-            if requested > policy.pricing.max_units {
+            if requested > maximum {
                 return Err(Error::Limit("speech request exceeds funded unit bound"));
             }
         }
@@ -313,6 +340,11 @@ impl PreparedGateway {
         if let Some(trace) = otel_call.as_ref().and_then(|c| c.trace()) {
             request.headers_mut().insert("traceparent", trace.header());
         }
+        if let Some(id) = life.access.as_ref().and_then(RequestTicket::correlation) {
+            request
+                .headers_mut()
+                .insert("x-client-request-id", id.parse().map_err(|_| ws_error())?);
+        }
         let ws_config = WebSocketConfig::default()
             .read_buffer_size(4096)
             .write_buffer_size(4096)
@@ -328,7 +360,9 @@ impl PreparedGateway {
         let write_timeout = Duration::from_secs(c.body_timeout_secs);
         let idle_timeout = Duration::from_secs(c.stream_idle_timeout_secs);
         let start_timeout = Duration::from_secs(c.upstream_header_timeout_secs);
-        let output_limit = if backend == Backend::Cosyvoice {
+        let output_limit = if backend == Backend::Cosyvoice
+            && !matches!(input.output, OutputFormat::Mp3 | OutputFormat::Opus)
+        {
             c.max_response_bytes
                 .saturating_sub(if input.output == OutputFormat::Wav {
                     44
@@ -343,7 +377,12 @@ impl PreparedGateway {
         } else {
             c.max_response_bytes
         };
-        let mut session = Session::new(backend, task, output_limit);
+        let mut session = Session::for_request(
+            &input,
+            task,
+            output_limit,
+            c.speech_bridge.max_audio_seconds,
+        );
         let funded = pricing.is_some() || life.access.as_ref().is_some_and(|t| t.metered());
         if funded {
             session.require_billing_coverage(coverage_floor);
@@ -351,7 +390,7 @@ impl PreparedGateway {
         let finished_input = AtomicBool::new(false);
         life.ctx.state.advance(Phase::Connecting)?;
         let exchange = async {
-            let (mut ws, _) = timeout(
+            let (mut ws, upstream_response) = timeout(
                 Duration::from_secs(c.connect_timeout_secs + c.upstream_header_timeout_secs),
                 connect_async_with_config(request, Some(ws_config), true),
             )
@@ -373,6 +412,9 @@ impl PreparedGateway {
                 );
                 ws_error()
             })?;
+            if let Some(ticket) = &mut life.access {
+                ticket.upstream_headers(upstream_response.headers());
+            }
             #[cfg(feature = "otel")]
             if let Some(call) = &otel_call {
                 call.headers(101);
@@ -498,7 +540,22 @@ impl PreparedGateway {
                                 Some(session.billing_usage()),
                             )?;
                             if funded {
-                                if event == Event::Finished && !session.billing_usage().complete {
+                                if event == Event::Finished
+                                    && !pricing.map_or_else(
+                                        || {
+                                            if life
+                                                .access
+                                                .as_ref()
+                                                .is_some_and(RequestTicket::portal_speech_tokens)
+                                            {
+                                                session.billing_usage().terminal_tokens.is_some()
+                                            } else {
+                                                session.billing_usage().complete
+                                            }
+                                        },
+                                        |(_, p)| p.has_terminal(session.billing_usage()),
+                                    )
+                                {
                                     return diagnostic(
                                         Err(Error::Protocol(
                                             "speech task lacks final supplier usage".into(),
@@ -570,6 +627,11 @@ impl PreparedGateway {
             _ = self.resources.tasks.stop.cancelled() => return Err(Error::Busy),
             result = timeout(Duration::from_secs(c.max_stream_secs), exchange) => result.map_err(|_| Error::Timeout("speech task duration"))??,
         };
+        if let Some(o) = &mut life.observation {
+            o.report.byok = route.byok;
+            o.bind_billing(route.billing.as_ref());
+            o.preview_speech(route.upstream.name(), session.billing_usage());
+        }
         let (content_type, bytes) = if session.retained_bytes() >= c.json_offload_threshold_bytes {
             let job = self
                 .resources

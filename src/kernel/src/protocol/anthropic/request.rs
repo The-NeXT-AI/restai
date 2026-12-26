@@ -9,37 +9,55 @@ fn tool_search_requires_native() -> Error {
 }
 
 pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
-    if v.get("safeguards").is_some() {
+    if !v.at("safeguards").is_null() {
         return Err(unsupported("Anthropic safeguards require a native Messages upstream; the gateway cannot enforce the permission classifier through protocol conversion"));
     }
     let mut r = base(v);
-    allowed(
-        v,
-        &[
-            "model",
-            "messages",
-            "system",
-            "max_tokens",
-            "stream",
-            "temperature",
-            "top_p",
-            "stop_sequences",
-            "tools",
-            "tool_choice",
-            "thinking",
-            "output_config",
-            "metadata",
-            "cache_control",
-        ],
-    )?;
+    r.generation_options = super::super::generation::decode(v, "anthropic")?;
+    allowed(v, super::super::request_fields::MESSAGES)?;
+    if !v.at("speed").is_null() && v.at("speed") != "standard" {
+        return Err(unsupported("nonstandard speed requires native Messages"));
+    }
+    for key in ["container", "diagnostics", "inference_geo"] {
+        if !v.at(key).is_null() {
+            return Err(unsupported(format!("{key} requires native Messages")));
+        }
+    }
     r.reasoning = super::super::reasoning::decode(v, "anthropic", &["thinking", "output_config"])?;
     r.output_format = decode_format(v.at("output_config").at("format"), false)?;
     check_cache_control(v)?;
     check_metadata(v)?;
+    if let Some(metadata) = v.get("metadata").filter(|m| !m.is_null()) {
+        allowed(metadata, &["user_id"])?;
+        if !metadata.at("user_id").is_null() {
+            let user_id = string(metadata, "user_id")?;
+            if user_id.chars().count() > 512 {
+                return Err(Error::Invalid("metadata.user_id too long".into()));
+            }
+            r.openai_options = Some(json!({"metadata":{"user_id":user_id}}));
+        }
+    }
+    if !v.at("service_tier").is_null() {
+        let tier = match v.at("service_tier").as_str() {
+            Some("auto") => "auto",
+            Some("standard_only") => "default",
+            _ => return Err(Error::Invalid("invalid Messages service_tier".into())),
+        };
+        r.openai_options.get_or_insert_with(|| json!({}))["service_tier"] = json!(tier);
+    }
     r.model = string(v, "model")?;
     r.max_tokens = opt_u64(v, "max_tokens")?;
     if r.max_tokens.is_none() {
         return Err(Error::Invalid("Anthropic max_tokens is required".into()));
+    }
+    if let Some(tokens) = v.at("thinking").at("budget_tokens").as_u64()
+        && (tokens < 1024
+            || v.at("thinking").at("type").as_str() != Some("enabled")
+            || (r.model.starts_with("claude-") && r.max_tokens.is_some_and(|max| tokens >= max)))
+    {
+        return Err(Error::Invalid(
+            "manual thinking requires at least 1024 tokens and room for the answer".into(),
+        ));
     }
     r.temperature = opt_f64(v, "temperature")?;
     r.top_p = opt_f64(v, "top_p")?;
@@ -110,10 +128,12 @@ pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
     if v.is_string() {
         return texts(v);
     }
-    v.as_array()
+    let mut content = Vec::new();
+    for p in v
+        .as_array()
         .ok_or_else(|| Error::Invalid("content must be array".into()))?
-        .iter()
-        .map(|p| match p.at("type").as_str() {
+    {
+        let block = match p.at("type").as_str() {
             Some("thinking") => {
                 allowed(p, &["type", "thinking", "signature"])?;
                 Ok(Content::Reasoning {
@@ -137,7 +157,7 @@ pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
                 Ok(Content::RedactedThinking(string(p, "data")?))
             }
             Some("text") => {
-                allowed(p, &["type", "text", "cache_control"])?;
+                allowed(p, &["type", "text", "cache_control", "citations"])?;
                 check_cache_control(p)?;
                 Ok(Content::Text(string(p, "text")?))
             }
@@ -192,14 +212,80 @@ pub(super) fn anthropic_content(v: Ref<'_>) -> Result<Vec<Content>> {
             }
             Some("tool_reference" | "tool_search_tool_result") => Err(tool_search_requires_native()),
             _ => Err(unsupported("unsupported Anthropic content block")),
-        })
-        .collect()
+        }?;
+        content.push(block);
+        if p.at("type") == "text" {
+            let citations = citations(p.at("citations"))?;
+            if !citations.is_empty() {
+                content.push(Content::Annotations(citations));
+            }
+        }
+    }
+    Ok(content)
 }
+
+pub(super) fn citation(value: Ref<'_>) -> Result<Value> {
+    if !matches!(
+        value.at("type").as_str(),
+        Some(
+            "char_location"
+                | "page_location"
+                | "content_block_location"
+                | "web_search_result_location"
+                | "search_result_location"
+        )
+    ) {
+        return Err(unsupported("unrecognized Messages citation"));
+    }
+    if value.at("type") == "web_search_result_location" {
+        let url = value
+            .at("url")
+            .as_str()
+            .ok_or_else(|| Error::Protocol("missing citation URL".into()))?;
+        let parsed =
+            url::Url::parse(url).map_err(|_| Error::Protocol("invalid citation URL".into()))?;
+        if !matches!(parsed.scheme(), "https" | "http")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(Error::Protocol("invalid citation URL".into()));
+        }
+    }
+    Ok(value.to_owned())
+}
+
+pub(super) fn citations(v: Ref<'_>) -> Result<Vec<Value>> {
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = v
+        .as_array()
+        .ok_or_else(|| Error::Protocol("citations must be an array".into()))?;
+    if items.len() > 128 {
+        return Err(Error::Limit("Messages citations"));
+    }
+    items.iter().map(citation).collect()
+}
+
 pub(super) fn anthropic_blocks(content: &[Content]) -> Result<Vec<Value>> {
     let mut blocks: Vec<Value> = Vec::new();
     for c in content {
         let block = match c {
+            Content::TextWithLogprobs { .. } => return Err(unsupported("token probabilities require an OpenAI output")),
+            Content::CacheBreakpoint { .. } => return Err(unsupported("prompt_cache_breakpoint requires an OpenAI target")),
             Content::Annotations(annotations) => {
+                if annotations
+                    .iter()
+                    .all(|a| a["type"].as_str().is_some_and(|s| s.ends_with("_location")))
+                {
+                    let last = blocks
+                        .last_mut()
+                        .filter(|b| b["type"] == "text")
+                        .ok_or_else(|| unsupported("Messages citation without text"))?;
+                    last["citations"] = json!(citations(Ref::Compat(&json!(annotations)))?);
+                    continue;
+                }
                 if let Some(last) = blocks.last_mut().filter(|block| block["type"] == "text")
                     && let Some(text) = last["text"].as_str()
                     && !matches!(crate::json::from_str::<Value>(text), Ok(Value::Object(_) | Value::Array(_)))
@@ -214,7 +300,36 @@ pub(super) fn anthropic_blocks(content: &[Content]) -> Result<Vec<Value>> {
                 b
             },
             Content::RedactedThinking(data) => json!({"type":"redacted_thinking","data":data}),
-            Content::ReasoningDetails(_) => return Err(unsupported("structured Chat reasoning has no lossless Messages mapping")),
+            Content::ReasoningDetails(items) => {
+                // Some Chat responses repeat the same unsigned text in both
+                // reasoning_content and adjacent reasoning.text fragments.
+                // Only the exact duplicate has a lossless Messages mapping.
+                let plain = items.iter().all(|item| {
+                    item["type"] == "reasoning.text"
+                        && item["text"].is_string()
+                        && item.as_object().is_some_and(|fields| {
+                            fields.keys().all(|key| {
+                                matches!(key.as_str(), "type" | "text" | "format" | "index")
+                            })
+                        })
+                });
+                if plain
+                    && let Some(previous) = blocks.last()
+                    && previous["type"] == "thinking"
+                    && previous.get("signature").is_none()
+                {
+                    let joined: String = items
+                        .iter()
+                        .filter_map(|item| item["text"].as_str())
+                        .collect();
+                    if previous["thinking"].as_str() == Some(joined.as_str()) {
+                        continue;
+                    }
+                }
+                return Err(unsupported(
+                    "structured Chat reasoning has no lossless Messages mapping",
+                ));
+            }
             Content::Text(t) => json!({"type":"text","text":t}),
             Content::Media(m)=>super::super::media::encode_anthropic(m)?,
             Content::Refusal(text) => json!({"type":"text","text":text}),
@@ -327,6 +442,10 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
                 v["system"] = json!(instructions);
             }
         }
+    }
+    super::super::generation::write(r, "anthropic", &mut v)?;
+    if r.model.starts_with("claude-") {
+        super::validate_outbound(Ref::Compat(&v), "2023-06-01")?;
     }
     Ok(v)
 }

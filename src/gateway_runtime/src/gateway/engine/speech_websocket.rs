@@ -259,6 +259,7 @@ impl PreparedGateway {
             o.report.client_model = Some(public_model.as_str().into());
             o.report.metering_model = route.metering_model.clone();
             o.report.byok = route.byok;
+            o.bind_billing(route.billing.as_ref());
             o.report.upstream_model = Some(model.into());
             if let Some(t) = &ticket {
                 let (tenant, key) = t.identity();
@@ -294,8 +295,15 @@ impl PreparedGateway {
                     Some(ws_config),
                 )
                 .await;
-                self.relay_speech_websocket(index, downstream, upstream, &mut ticket, &stop)
-                    .await
+                self.relay_speech_websocket(
+                    index,
+                    downstream,
+                    upstream,
+                    &mut ticket,
+                    &mut observation,
+                    &stop,
+                )
+                .await
             };
             let result = tokio::select! {
                 biased;
@@ -346,6 +354,7 @@ impl PreparedGateway {
         mut down: WebSocketStream<D>,
         mut up: WebSocketStream<U>,
         ticket: &mut Option<RequestTicket>,
+        observation: &mut Option<crate::telemetry::Observation>,
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<()>
     where
@@ -437,7 +446,18 @@ impl PreparedGateway {
                         } else {
                             let event = session.server(&value)?;
                             if event == Event::Started { starting_deadline = None; }
-                            if (pricing.is_some() || ticket.as_ref().is_some_and(|t|t.metered())) && event == Event::Finished && !session.billing_usage().complete {
+                            if event == Event::Finished && let Some(o) = observation {
+                                o.preview_speech(route.upstream.name(), session.billing_usage());
+                            }
+                            if event == Event::Finished
+                                && (pricing.is_some() || ticket.as_ref().is_some_and(|t| t.metered()))
+                                && !pricing.map_or_else(
+                                    || if ticket.as_ref().is_some_and(RequestTicket::portal_speech_tokens){
+                                        session.billing_usage().terminal_tokens.is_some()
+                                    }else{session.billing_usage().complete},
+                                    |(_, p)| p.has_terminal(session.billing_usage()),
+                                )
+                            {
                                 return Err(Error::Protocol("speech task lacks final supplier usage".into()));
                             }
                             if let Some(t) = ticket.as_mut() { t.speech_usage(session.billing_usage())?; }

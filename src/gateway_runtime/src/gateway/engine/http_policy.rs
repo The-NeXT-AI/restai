@@ -32,6 +32,17 @@ impl<'a> Exchange<'a> {
 
     pub(super) fn request(&self, url: &reqwest::Url) -> Result<RequestChanges> {
         let mut changes = RequestChanges::default();
+        if self.context.upstream_protocol == "anthropic" {
+            if url.host_str() == Some("api.anthropic.com") {
+                changes.headers.insert(
+                    "anthropic-version",
+                    http::HeaderValue::from_static("2026-10-21"),
+                );
+            }
+            if self.context.client_protocol == "anthropic" {
+                copy_anthropic_headers(self.client_headers, &mut changes.headers)?;
+            }
+        }
         if let Some(policy) = &self.route.http_policy {
             let mut query = url.query().map(str::to_owned);
             policy.request(
@@ -46,6 +57,58 @@ impl<'a> Exchange<'a> {
             strip_reserved(&mut changes.headers, self.client_headers);
         }
         Ok(changes)
+    }
+
+    pub(super) fn websocket_headers(&self, output: &mut HeaderMap) -> Result<()> {
+        if let Some(plugin) = &self.route.http_policy {
+            let mut extra = HeaderMap::new();
+            plugin.websocket_headers(&self.context, self.client_headers, &mut extra)?;
+            for (name, value) in &extra {
+                if matches!(name.as_str(), "authorization" | "x-api-key" | "x-goog-api-key")
+                    || (!reserved(name, self.client_headers)
+                        && !name.as_str().starts_with("sec-websocket-")
+                        && name != header::ORIGIN)
+                {
+                    output.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn prepare(
+        &self,
+        changes: &mut RequestChanges,
+        body: &mut crate::buffer::BufferChain,
+    ) -> Result<()> {
+        if let Some(plugin) = &self.route.http_policy {
+            let Some(future) = plugin.prepare_inference(&self.context, self.client_headers, body)
+            else {
+                return Ok(());
+            };
+            let prepared = future.await?;
+            for (name, value) in &prepared.headers {
+                if matches!(
+                    name.as_str(),
+                    "authorization" | "x-api-key" | "x-goog-api-key"
+                ) || !reserved(name, self.client_headers)
+                {
+                    changes.headers.insert(name.clone(), value.clone());
+                }
+            }
+            *body = prepared.body.into();
+        }
+        Ok(())
+    }
+
+    pub(super) fn observer(
+        &self,
+        body: &crate::buffer::BufferChain,
+    ) -> Option<Box<dyn crate::plugin::InferenceObserver>> {
+        self.route
+            .http_policy
+            .as_ref()?
+            .observe_inference(&self.context, self.client_headers, body)
     }
 
     pub(super) fn response(
@@ -149,4 +212,69 @@ fn reserved(name: &HeaderName, source: &HeaderMap) -> bool {
                 .split(|byte| *byte == b',')
                 .any(|item| item.trim_ascii().eq_ignore_ascii_case(name.as_bytes()))
         })
+}
+
+fn copy_anthropic_headers(source: &HeaderMap, target: &mut HeaderMap) -> Result<()> {
+    for name in ["anthropic-version", "anthropic-beta"] {
+        if reserved(&HeaderName::from_static(name), source) {
+            continue;
+        }
+        for value in source.get_all(name) {
+            if name == "anthropic-version" {
+                if source.get_all(name).iter().count() != 1
+                    || !matches!(value.to_str(), Ok("2023-06-01" | "2026-10-21"))
+                {
+                    return Err(crate::Error::Invalid(
+                        "unsupported or ambiguous anthropic-version".into(),
+                    ));
+                }
+                target.insert(name, value.clone());
+            } else {
+                let flags = value
+                    .to_str()
+                    .map_err(|_| crate::Error::Invalid("invalid anthropic-beta".into()))?;
+                if flags.split(',').map(str::trim).any(|s| {
+                    s.is_empty()
+                        || !s
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                }) {
+                    return Err(crate::Error::Invalid("invalid anthropic-beta".into()));
+                }
+                target.append(name, value.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "protocol-anthropic")]
+impl RequestChanges {
+    pub(super) fn validate_claude(
+        &self,
+        chain: &crate::buffer::BufferChain,
+        model: &str,
+    ) -> Result<()> {
+        let version = self
+            .headers
+            .get("anthropic-version")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("2023-06-01");
+        if version != "2026-10-21" && !model.starts_with("claude-") {
+            return Ok(());
+        }
+        let validate = |bytes: &[u8]| {
+            crate::json::with_slice(bytes, |view| {
+                crate::protocol::anthropic::validate_outbound(view, version)
+            })
+        };
+        if chain.len() == 1 {
+            return validate(chain.segments().next().expect("one segment"));
+        }
+        let mut body = Vec::with_capacity(chain.byte_len());
+        for segment in chain.segments() {
+            body.extend_from_slice(segment);
+        }
+        validate(&body)
+    }
 }

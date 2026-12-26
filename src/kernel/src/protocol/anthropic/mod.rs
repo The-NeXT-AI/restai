@@ -66,8 +66,18 @@ impl ProtocolAdapter for Adapter {
         Ok(headers)
     }
     fn error_body(&self, status: http::StatusCode, message: &str) -> Value {
-        let _ = status;
-        serde_json::json!({"type":"error","error":{"type":"api_error","message":message}})
+        let kind = match status.as_u16() {
+            401 => "authentication_error",
+            402 => "billing_error",
+            403 => "permission_error",
+            404 => "not_found_error",
+            413 => "request_too_large",
+            429 => "rate_limit_error",
+            400..=499 => "invalid_request_error",
+            503 | 529 => "overloaded_error",
+            _ => "api_error",
+        };
+        serde_json::json!({"type":"error","error":{"type":kind,"message":message}})
     }
 
     fn builtin_protocol(&self) -> Option<WireProtocol> {
@@ -136,4 +146,93 @@ pub fn observe_billing_ref(
     value: crate::json::Ref<'_>,
 ) -> crate::Result<()> {
     billing::observe_ref(record, value)
+}
+
+/// Version-specific checks shared by Messages and the count_tokens endpoint.
+/// Keep legacy-compatible hosts on the version they explicitly select.
+pub fn validate_outbound(v: crate::json::Ref<'_>, version: &str) -> Result<()> {
+    use crate::Error;
+    fn check_user_parts(value: crate::json::Ref<'_>, depth: usize) -> Result<()> {
+        if depth > 32 {
+            return Err(Error::Limit("Messages content nesting"));
+        }
+        if let Some(parts) = value.as_array() {
+            for part in parts {
+                match part.at("type").as_str() {
+                    Some("text")
+                        if part
+                            .at("citations")
+                            .as_array()
+                            .is_some_and(|a| !a.is_empty()) =>
+                    {
+                        return Err(Error::Invalid("user text cannot contain citations".into()));
+                    }
+                    Some("tool_result" | "search_result") => {
+                        check_user_parts(part.at("content"), depth + 1)?
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+    let model = v.at("model").as_str().unwrap_or_default();
+    let sonnet56 = model == "claude-sonnet-5-6" || model.starts_with("claude-sonnet-5-6-");
+    let modern = version == "2026-10-21";
+    let invalid = |reason: &str| Error::Invalid(reason.to_owned());
+    if (modern || sonnet56)
+        && ["temperature", "top_p", "top_k"]
+            .iter()
+            .any(|key| v.get(key).is_some())
+    {
+        return Err(invalid(
+            "selected Claude model or API version does not accept temperature, top_p or top_k",
+        ));
+    }
+    let thinking = v.at("thinking");
+    if sonnet56
+        && (matches!(thinking.at("type").as_str(), Some("disabled" | "enabled"))
+            || thinking.get("budget_tokens").is_some()
+            || matches!(
+                v.at("tool_choice").at("type").as_str(),
+                Some("any" | "tool")
+            ))
+    {
+        return Err(invalid(
+            "Sonnet 5.6 requires adaptive thinking and does not support forced tool use",
+        ));
+    }
+    if let Some(budget) = thinking.get("budget_tokens")
+        && budget
+            .as_u64()
+            .is_none_or(|n| n < 1024 || v.at("max_tokens").as_u64().is_some_and(|max| n >= max))
+    {
+        return Err(invalid(
+            "Claude thinking budget must be at least 1024 and below max_tokens",
+        ));
+    }
+    if let Some(messages) = v.at("messages").as_array() {
+        for (index, message) in messages.iter().enumerate() {
+            let role = message.at("role").as_str();
+            if sonnet56 && index + 1 == messages.len() && role == Some("assistant") {
+                return Err(invalid("Sonnet 5.6 does not accept assistant prefill"));
+            }
+            if modern {
+                match role {
+                    Some("user") => check_user_parts(message.at("content"), 0)?,
+                    Some("assistant")
+                        if message.at("content").as_array().is_some_and(|a| {
+                            a.iter().any(|part| part.at("type") == "document")
+                        }) =>
+                    {
+                        return Err(invalid(
+                            "assistant documents must be nested in a tool result",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
 }

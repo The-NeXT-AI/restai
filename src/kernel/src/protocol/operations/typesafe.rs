@@ -115,7 +115,20 @@ pub fn observe_billing_ref(
     let invalid = || Error::Protocol("invalid or ambiguous System One token usage".into());
     let object = input.as_object().ok_or_else(invalid)?;
     let mut usage = None;
+    let mut model = None;
+    let mut ambiguous_model = false;
+    let mut success = None;
+    let mut error = None;
     for (name, value) in object.iter() {
+        if (name == "success"
+            && (success.replace(value).is_some() || value.as_bool() != Some(true)))
+            || (name == "error" && (error.replace(value).is_some() || !value.is_null()))
+        {
+            return Err(invalid());
+        }
+        if name == "model" && model.replace(value).is_some() {
+            ambiguous_model = true;
+        }
         if name == "usage" && usage.replace(value).is_some() {
             return Err(invalid());
         }
@@ -126,10 +139,12 @@ pub fn observe_billing_ref(
     let usage = usage.as_object().ok_or_else(invalid)?;
     let mut input_tokens = None;
     let mut output_tokens = None;
+    let mut total_tokens = None;
     for (name, value) in usage.iter() {
         let counter = match name {
             "input_tokens" => &mut input_tokens,
             "output_tokens" => &mut output_tokens,
+            "total_tokens" => &mut total_tokens,
             _ => continue,
         };
         if counter.is_some() {
@@ -138,11 +153,20 @@ pub fn observe_billing_ref(
         *counter = Some(value.as_u64().ok_or_else(invalid)?);
     }
     if let (Some(input), Some(output)) = (input_tokens, output_tokens) {
-        input.checked_add(output).ok_or_else(invalid)?;
+        let sum = input.checked_add(output).ok_or_else(invalid)?;
+        if total_tokens.is_some_and(|n| n != sum) {
+            return Err(invalid());
+        }
     }
     previous.input_tokens = input_tokens;
     previous.output_tokens = output_tokens;
     previous.cached_input_tokens = None;
     previous.cache_creation_input_tokens = None;
+    previous.provider_details = None;
+    if let Some(model) = model {
+        let model = model.as_str().filter(|s| !s.is_empty() && s.len() <= 256);
+        previous.details().served_model = model.map(str::to_owned);
+        previous.details().invalid = ambiguous_model || model.is_none();
+    }
     Ok(())
 }

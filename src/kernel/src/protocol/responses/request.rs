@@ -3,26 +3,23 @@ use crate::{Error, Result, json::Ref};
 use serde_json::{Value, json};
 pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
     // Stateful IDs, provider tools and unknown options cannot silently become stateless messages.
-    allowed(
-        v,
-        &[
-            "model",
-            "input",
-            "instructions",
-            "max_output_tokens",
-            "stream",
-            "temperature",
-            "top_p",
-            "tools",
-            "tool_choice",
-            "parallel_tool_calls",
-            "text",
-            "store",
-            "background",
-            "metadata",
-            "reasoning",
-        ],
-    )?;
+    allowed(v, super::super::request_fields::RESPONSES)?;
+    for field in ["previous_response_id", "conversation", "prompt", "storage_routing", "context_management"] {
+        if !v.at(field).is_null() {
+            return Err(unsupported(format!("{field} requires native Responses")));
+        }
+    }
+    if let Some(image) = v.get("image").filter(|v| !v.is_null()) {
+        allowed(image, &["context_compression"])?;
+        if image.get("context_compression").is_some_and(|m| m != "auto") {
+            return Err(unsupported("image.context_compression requires native Responses"));
+        }
+    }
+    // Only built-in tools consume this quota. The conversion path below
+    // accepts custom functions exclusively and rejects every hosted tool.
+    if opt_u64(v, "max_tool_calls")? == Some(0) {
+        return Err(Error::Invalid("max_tool_calls must be positive".into()));
+    }
     if v.at("store").as_bool() == Some(true)
         || v.at("background").as_bool() == Some(true)
     {
@@ -30,11 +27,24 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
             "Responses storage/background requires native Responses endpoint",
         ));
     }
-    check_metadata(v)?;
+    if v.get("truncation").is_some_and(|t| !t.is_null() && t != "disabled")
+    {
+        return Err(unsupported("automatic truncation requires native Responses"));
+    }
+    let options = openai_options(v)?;
+    if let Some(opts) = v.get("stream_options").filter(|v| !v.is_null()) {
+        allowed(opts, &["include_obfuscation"])?;
+        opt_bool(opts, "include_obfuscation")?;
+        if v.at("stream").as_bool() != Some(true) {
+            return Err(Error::Invalid("stream_options requires stream=true".into()));
+        }
+    }
     for key in ["store", "background"] {
         opt_bool(v, key)?;
     }
     let mut r = base(v);
+    r.generation_options = super::super::generation::decode(v, "openai-responses")?;
+    r.openai_options = options;
     r.reasoning = super::super::reasoning::decode(v, "openai-responses", &["reasoning"])?;
     r.model = string(v, "model")?;
     r.parallel_tool_calls = opt_bool(v, "parallel_tool_calls")?;
@@ -74,10 +84,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
                     let content = if let Some(text) = item.at("content").as_str() {
                         vec![Content::Text(text.into())]
                     } else {
-                        array(item, "content")?
-                            .iter()
-                            .map(media::decode_openai)
-                            .collect::<Result<Vec<_>>>()?
+                        openai_parts(array(item, "content")?, &role)?
                     };
                     r.messages.push(Message { role, content });
                 }
@@ -121,7 +128,10 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
                     // summaries become assistant reasoning and ride chat
                     // upstreams as reasoning_content. Encrypted provider state
                     // stays native-only (rejected by the field allowlist).
-                    allowed(item, &["type", "id", "summary"])?;
+                    allowed(item, &["type", "id", "summary", "status", "encrypted_content"])?;
+                    if !item.at("encrypted_content").is_null() || item.get("status").is_some_and(|s| !s.is_null() && s != "completed") {
+                        return Err(unsupported("encrypted or unfinished reasoning requires native Responses"));
+                    }
                     let summary = array(item, "summary")?;
                     if summary.is_empty() {
                         return Err(unsupported(
@@ -154,7 +164,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
             }
         }
     }
-    if let Some(tools) = v.get("tools") {
+    if let Some(tools) = v.get("tools").filter(|t| !t.is_null()) {
         for t in tools
             .as_array()
             .ok_or_else(|| Error::Invalid("tools must be array".into()))?
@@ -218,10 +228,12 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         };
         for c in &m.content {
             match c{
+            Content::TextWithLogprobs { .. } => return Err(unsupported("token probabilities require an OpenAI output")),
             Content::Annotations(_) => continue,
             Content::Reasoning{signature:None,text}=>{flush(&mut input,&mut parts);input.push(json!({"type":"reasoning","id":format!("rs_{}",input.len()),"summary":[{"type":"summary_text","text":text}]}));},
             Content::Reasoning{signature:Some(_),..}|Content::RedactedThinking(_)|Content::ReasoningDetails(_)=>return Err(unsupported("reasoning history requires native Responses items")),
             Content::Text(text)=>parts.push(json!({"type":if m.role=="assistant"{"output_text"}else{"input_text"},"text":text})),
+            Content::CacheBreakpoint { ttl } => mark_prefix(&mut parts, ttl.as_deref())?,
             Content::Media(media)=>parts.push(media::encode_openai(media,true)?),
             Content::Refusal(text)=>parts.push(json!({"type":"refusal","refusal":text})),
             Content::ToolCall{id,name,arguments, ..}=>{flush(&mut input,&mut parts);input.push(json!({"type":"function_call","call_id":id,"name":name,"arguments":crate::json::to_string(arguments)?}));},
@@ -239,7 +251,13 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     }
     let mut v = json!({"model":r.model,"input":input,"stream":r.stream,"store":false});
     if let Some(n) = r.max_tokens {
-        v["max_output_tokens"] = json!(n.max(16));
+        if n < 16 {
+            return Err(Error::Invalid(
+                "Responses requires max_output_tokens >= 16; refusing to raise the requested cap"
+                    .into(),
+            ));
+        }
+        v["max_output_tokens"] = json!(n);
     }
     if let Some(n) = r.temperature {
         v["temperature"] = json!(n);
@@ -268,6 +286,8 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         v["text"]["verbosity"] = json!(verbosity);
     }
     super::super::reasoning::encode(&r.reasoning, "openai-responses", &mut v)?;
+    super::super::generation::write(r, "openai-responses", &mut v)?;
+    write_openai_options(r, &mut v)?;
     super::super::reasoning::normalize_openai_sampling(&r.model, "openai-responses", &mut v);
     Ok(v)
 }

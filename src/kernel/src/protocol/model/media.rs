@@ -303,10 +303,19 @@ pub(crate) fn cited_text(text: &str, annotations: Ref<'_>) -> Result<String> {
 }
 
 pub fn decode_openai(v: Ref<'_>) -> Result<Content> {
+    openai_part(v, false)
+}
+
+#[cfg(feature = "protocol-openai")]
+pub(crate) fn decode_output_part(v: Ref<'_>) -> Result<Content> {
+    openai_part(v, true)
+}
+
+fn openai_part(v: Ref<'_>, output: bool) -> Result<Content> {
     match v.at("type").as_str() {
         Some("text" | "input_text" | "output_text") => {
             fields(v, &["type", "text", "annotations", "logprobs"])?;
-            if let Some(logprobs) = v.get("logprobs").filter(|values| !values.is_null())
+            if !output && let Some(logprobs) = v.get("logprobs").filter(|values| !values.is_null())
                 && !logprobs.as_array().is_some_and(|values| values.is_empty())
             {
                 return Err(Error::Unsupported("unmapped text logprobs".into()));
@@ -747,9 +756,17 @@ pub fn reject_shared_references(value: Ref<'_>) -> Result<()> {
                 ));
             }
             for (key, v) in object.iter() {
+                if v.is_null() && matches!(key, "container" | "continuationToken" | "continuation_token" | "previous_response_id" | "conversation" | "comparison_response_id" | "previous_interaction_id" | "cachedContent" | "cached_content") {
+                    continue;
+                }
                 if [
                     "previous_response_id",
+                    "previous_request_id",
+                    "encrypted_edit_state",
                     "previous_interaction_id",
+                    "continuation_token",
+                    "continuationToken",
+                    "comparison_response_id",
                     "cached_content",
                     "cachedContent",
                     "environment",
@@ -777,6 +794,7 @@ pub fn reject_shared_references(value: Ref<'_>) -> Result<()> {
                     key,
                     "messages"
                         | "generateContentRequest"
+                        | "generate_content_request"
                         | "contents"
                         | "content"
                         | "parts"
@@ -787,6 +805,8 @@ pub fn reject_shared_references(value: Ref<'_>) -> Result<()> {
                         | "image"
                         | "images"
                         | "mask"
+                        | "markup"
+                        | "prompt_cache_options"
                         | "input_image_mask"
                         | "video"
                         | "instances"

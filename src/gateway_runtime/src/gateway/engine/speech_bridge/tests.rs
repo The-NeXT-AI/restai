@@ -211,7 +211,7 @@ async fn tts_ws_audio_returns_http_wav_and_keeps_output_lease() {
     vendor.await.unwrap();
 }
 #[tokio::test]
-async fn tts_unmapped_optional_controls_are_dropped_before_ws_dispatch() {
+async fn tts_maps_rate_and_instruction_without_forwarding_arbitrary_parameters() {
     for threshold in [usize::MAX, 1] {
         let (url, vendor) = mock(|mut ws| async move {
             let run = json(&mut ws).await;
@@ -220,6 +220,7 @@ async fn tts_unmapped_optional_controls_are_dropped_before_ws_dispatch() {
                 run["payload"]["parameters"],
                 json!({
                     "format":"pcm","sample_rate":24000,"voice":"longanyang",
+                    "rate":1.5,"instruction":"Speak cheerfully",
                     "text_type":"PlainText","enable_ssml":false
                 })
             );
@@ -235,11 +236,16 @@ async fn tts_unmapped_optional_controls_are_dropped_before_ws_dispatch() {
         .await;
         let mut c = config(&url, false);
         c.json_offload_threshold_bytes = threshold;
+        c.operation_defaults
+            .entry("/speech".into())
+            .or_default()
+            .voices
+            .insert("alloy".into(), "longanyang".into());
         let g = build(c).await;
         let r = request().map(|_| {
             Full::new(Bytes::from_static(
                 br#"{
-                    "model":"alias","input":"hello","voice":"longanyang","response_format":"wav",
+                    "model":"alias","input":"hello","voice":"alloy","response_format":"wav",
                     "instructions":"Speak cheerfully","speed":1.5,
                     "metadata":{"nested":[true,null]},"parameters":{"format":"mp3"}
                 }"#,
@@ -262,7 +268,7 @@ fn gemini_request() -> Request<Full<Bytes>> {
             br#"{
             "model":"public/alias",
             "contents":[{"role":"user","parts":[{"text":"hello"}]}],
-            "generationConfig":{"responseModalities":["AUDIO"],"temperature":0.7,"speechConfig":{
+            "generationConfig":{"responseModalities":["AUDIO"],"speechConfig":{
                 "voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"longanyang"}}
             }}
         }"#,
@@ -460,7 +466,7 @@ async fn invalid_input_is_rejected_before_upstream_connection() {
     let r = Request::post("/speech")
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from_static(
-            br#"{"input":"hello","voice":"v","response_format":"mp3"}"#,
+            br#"{"input":"hello","voice":"v","response_format":"aac"}"#,
         )))
         .unwrap();
     assert_eq!(g.handle(r).await.status(), 400);
@@ -907,3 +913,55 @@ async fn wav_header_does_not_count_toward_pcm_duration_but_does_count_toward_htt
     }
 }
 mod billing_tests;
+
+#[tokio::test]
+async fn tts_preview_prices_terminal_tokens_and_characters_separately() {
+    let (url, vendor) = mock(|mut ws| async move {
+        let id = start(&mut ws, false).await;
+        tts_input(&mut ws, &id).await;
+        ws.send(Message::Binary(Bytes::from_static(&[1, 2, 3, 4])))
+            .await
+            .unwrap();
+        let mut terminal = event(&id, "task-finished");
+        terminal["payload"]["usage"] =
+            json!({"characters":5,"input_tokens":180,"output_tokens":24,"total_tokens":204});
+        send(&mut ws, terminal).await;
+        let _ = ws.next().await;
+    })
+    .await;
+    let mut c = config(&url, false);
+    c.observability.enabled = true;
+    c.observability.usage = true;
+    let component = |meter: &str, unit: &str, amount: &str, per: &str| {
+        json!({"id":meter,"meter":meter,"unit":unit,"scope":"request",
+        "maxAssets":1,"maximum":"10000","minimum":"0","quantum":"1","rates":[{"when":{},"amount":amount,"per":per}]})
+    };
+    c.observability.billing=serde_json::from_value(json!([{
+        "protocol":"dashscope-tts-ws","model":"fixed-vendor-model","origin":url,
+        "cost":{"profile":"speech-tokens","currency":"CNY","version":1,"components":[
+            component("usage.input.tokens","token","4","1000000"),component("usage.output.tokens","token","8","1000000")]},
+        "sale":{"profile":"tts-characters","currency":"CNY","version":2,"components":[
+            component("text.input.characters","character","2","10000")]}
+    }])).unwrap();
+    let q = Arc::new(crate::telemetry::ReportQueue::new(8).unwrap());
+    let g = EmbeddedGateway::builder(c)
+        .registry(Registry::builtins())
+        .auth(AuthPolicy::HostManaged)
+        .secrets(Arc::new(MapSecrets(HashMap::from([(
+            "PROVIDER_KEY".into(),
+            "vendor-secret".into(),
+        )]))))
+        .observer(q.clone())
+        .build()
+        .await
+        .unwrap();
+    let bytes = body(g.handle(request()).await).await;
+    assert_eq!(&bytes[44..], &[1, 2, 3, 4]);
+    vendor.await.unwrap();
+    let report = serde_json::to_value(q.pop().unwrap()).unwrap();
+    assert_eq!(
+        report["billing_preview"]["cost"]["amount"], "0.000912",
+        "{report}"
+    );
+    assert_eq!(report["billing_preview"]["sale"]["amount"], "0.001");
+}

@@ -360,11 +360,31 @@ pub(super) fn install(ctx: &Ctx<'_>, limit: usize) -> rquickjs::Result<()> {
                   input: Js<'_>,
                   path: String|
                   -> rquickjs::Result<Output<Value>> {
-                let r = request(&protocol(&from)?, input, &path, limit)?;
-                Ok(Output(
-                    protocol(&to)?.encode_request(&r).map_err(err)?,
-                    limit,
-                ))
+                use crate::protocol::{builtin_adapter, compatibility::Conversion};
+                if !Conversion::supports(&from, &to) {
+                    let request = request(&protocol(&from)?, input, &path, limit)?;
+                    return Ok(Output(protocol(&to)?.encode_request(&request).map_err(err)?, limit));
+                }
+                let client = builtin_adapter(&from).map_err(err)?;
+                let upstream = builtin_adapter(&to).map_err(err)?;
+                let mut input = if input.is_string()
+                    || input.as_object().is_some_and(|o| o.is_typed_array::<u8>())
+                {
+                    let raw = Input::new(input, limit)?;
+                    crate::json::from_slice(raw.bytes()?).map_err(err)?
+                } else {
+                    owned(input, limit)?
+                };
+                if !path.is_empty() && let Some(metadata) = client.path_metadata(&path).map_err(err)? {
+                    let body = input.as_object_mut().ok_or_else(|| err("expected request object"))?;
+                    body.insert("model".into(), Value::String(metadata.model));
+                    body.insert("stream".into(), Value::Bool(metadata.stream));
+                }
+                let plan = Conversion::prepare(&from, Some(&to), &mut input).map_err(err)?;
+                let mut request = client.decode_request(input).map_err(err)?;
+                Conversion::adapt_request(&to, &mut request, false);
+                let output = upstream.encode_request(&request).map_err(err)?;
+                Ok(Output(plan.finish(output).map_err(err)?, limit))
             },
         ),
     )?;

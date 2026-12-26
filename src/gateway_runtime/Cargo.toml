@@ -8,6 +8,7 @@ description = "Shared native request execution for standalone and embedded resta
 readme = "README.md"
 
 [features]
+postgres-ledger = ["dep:sqlx"]
 default = []
 otel = ["dep:parking_lot", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-proto", "dep:prost", "reqwest/blocking"]
 tower = ["dep:tower-service"]
@@ -22,6 +23,7 @@ javascript-profile = ["javascript"]
 javascript = ["dep:rquickjs", "dep:subtle", "dep:flate2", "dep:encoding_rs", "dep:percent-encoding"]
 
 [dependencies]
+sqlx = { version = "=0.9.1", optional = true, default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }
 opentelemetry = { version = "=0.32.0", default-features = false, features = ["trace", "metrics"], optional = true }
 opentelemetry_sdk = { version = "=0.32.0", default-features = false, features = ["trace", "metrics", "spec_unstable_metrics_views", "experimental_metrics_bound_instruments"], optional = true }
 opentelemetry-proto = { version = "=0.32.0", default-features = false, features = ["gen-tonic-messages", "trace", "metrics"], optional = true }

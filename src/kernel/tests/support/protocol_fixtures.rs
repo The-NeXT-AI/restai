@@ -123,12 +123,20 @@ pub fn snapshot(deltas: Vec<Delta>) -> Snapshot {
     out
 }
 pub fn assert_snapshot(actual: &Snapshot, tools: bool) {
+    assert_projected_snapshot(actual, tools, false);
+}
+pub fn fixture_usage(responses_wire: bool) -> Usage {
+    let mut expected = Usage::new(11, 7);
+    if responses_wire {
+        expected.cached_input = Some(0);
+        expected.reasoning_output = Some(0);
+    }
+    expected
+}
+pub fn assert_projected_snapshot(actual: &Snapshot, tools: bool, responses_wire: bool) {
     let f = fixture("openai");
     assert_eq!(actual.text, f["expected"]["text"].as_str().unwrap());
-    assert_eq!(
-        actual.usage,
-        Usage::new(11, 7)
-    );
+    assert_eq!(actual.usage, fixture_usage(responses_wire));
     assert_eq!(
         actual.reason,
         Some(if tools {

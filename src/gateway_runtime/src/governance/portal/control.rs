@@ -251,30 +251,38 @@ pub struct Channel {
     pub state: String,
     pub disabled_until_ms: Option<u64>,
     pub capabilities: Vec<ModelCapabilities>,
+    pub key_pool: Option<crate::config::ChannelKeys>,
+    pub report_channel: bool,
+    unavailable: bool,
 }
 impl Channel {
     pub fn available(&self) -> bool {
-        self.state == "active"
-            || (self.state == "disabled" && self.disabled_until_ms.is_some_and(|v| v <= millis()))
+        !self.unavailable
+            && self.key_pool.as_ref().is_none_or(|keys| keys.available())
+            && (self.state == "active"
+                || (self.state == "disabled"
+                    && self.disabled_until_ms.is_some_and(|v| v <= millis())))
     }
 }
 impl crate::config::Catalog {
     pub(crate) fn control_channel(&self, model: &str, anchor: &str) -> Option<Arc<Channel>> {
-        let control = self.control.as_ref()?;
+        let control = self.control.as_ref();
         let model_entry = self.models.iter().find(|m| m.id == model)?;
-        let p = control
+        let provider = self
             .providers
             .iter()
-            .find(|p| p.code == model_entry.provider);
+            .find(|p| p.code == model_entry.provider)?;
+        let p = control.and_then(|c| c.providers.iter().find(|p| p.code == model_entry.provider));
         let limits = control
-            .channels
-            .iter()
-            .find(|c| c.model == model)
+            .and_then(|ctl| ctl.channels.iter().find(|c| c.model == model))
             .map(|c| c.limits.clone())
             .unwrap_or_default();
         Some(Arc::new(Channel {
-            revision: control.revision,
+            revision: control.map_or(0, |c| c.revision),
             provider: model_entry.provider.clone(),
+            unavailable: provider.unavailable,
+            key_pool: provider.key_pool.clone(),
+            report_channel: provider.report_channel,
             model: model.into(),
             provider_limits: p.map(|p| p.limits.clone()).unwrap_or_default(),
             limits,
@@ -282,8 +290,8 @@ impl crate::config::Catalog {
             state: p.map(|p| p.state.clone()).unwrap_or_else(active),
             disabled_until_ms: p.and_then(|p| p.disabled_until_ms),
             capabilities: control
-                .models
-                .iter()
+                .into_iter()
+                .flat_map(|c| c.models.iter())
                 .filter(|m| m.model == model || m.model == anchor)
                 .map(|m| m.capabilities.clone())
                 .collect(),

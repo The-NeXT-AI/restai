@@ -33,6 +33,11 @@ pub struct CatalogProvider {
     /// providers. Never logged: it parks under a synthetic reference in the
     /// secret snapshot.
     pub api_key: Option<String>,
+    pub key_pool: Option<super::ChannelKeys>,
+    #[serde(default)]
+    pub unavailable: bool,
+    #[serde(default)]
+    pub report_channel: bool,
     /// Caller-supplied key channels: no static credential, no portal billing.
     pub byok: bool,
 }
@@ -44,7 +49,9 @@ pub(crate) const CATALOG_CLIENT_PROTOCOLS: &[&str] = super::catalog_protocols::C
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogModel {
-    /// Public id `<provider code>/<upstream model>` as routed by clients.
+    /// Public ID is bound to its provider/model unless an explicit alias is supplied.
+    #[serde(default)]
+    pub public_alias: bool,
     pub id: String,
     pub provider: String,
     pub upstream_model: String,
@@ -130,6 +137,7 @@ impl Catalog {
                         || k.contains(',')
                 })
                 || (provider.byok && provider.api_key.is_some())
+                || (provider.key_pool.is_some() && (provider.api_key.is_some() || provider.byok))
             {
                 return Err(invalid("invalid catalog provider channel"));
             }
@@ -163,7 +171,11 @@ impl Catalog {
                 || model.id.len() > 256
                 || model.upstream_model.is_empty()
                 || model.upstream_model.len() > 256
-                || model.id != composed
+                || (!model.public_alias && model.id != composed)
+                || (model.public_alias
+                    && (model.id == "*"
+                        || !model.id.bytes().all(|b| b.is_ascii_graphic())
+                        || model.upstream_model.chars().any(char::is_control)))
                 || !ids.insert(model.id.as_str())
             {
                 return Err(invalid("invalid/duplicate catalog model id"));
@@ -322,6 +334,17 @@ impl Catalog {
                 ));
             }
         };
+        if !provider.byok
+            && (protocol.starts_with("mj-")
+                || matches!(
+                    protocol.as_str(),
+                    "openai-response-compact" | "deepseek-search" | "deepseek-fetch"
+                ))
+        {
+            return Err(invalid(
+                "compact, proxy tasks and web tools require a BYOK provider",
+            ));
+        }
         template_endpoint(&endpoint, &protocol)?;
         Ok((protocol, endpoint))
     }
@@ -419,12 +442,16 @@ impl Config {
         let mut portal_secrets = std::mem::take(&mut self.portal_secrets.0);
         let mut credential_refs: HashMap<&str, Option<String>> = HashMap::new();
         for provider in &catalog.providers {
-            let reference = match &provider.api_key {
+            let reference = match provider
+                .api_key
+                .as_deref()
+                .or_else(|| provider.key_pool.as_ref()?.values().next())
+            {
                 None => None,
                 Some(key) => {
                     let reference = portal_credential_reference(&provider.code);
                     if portal_secrets
-                        .insert(reference.clone(), key.clone())
+                        .insert(reference.clone(), key.to_owned())
                         .is_some()
                     {
                         return Err(invalid("duplicate catalog provider credential"));
@@ -835,9 +862,13 @@ mod tests {
                 protocol: "anthropic".into(),
                 base_url: "https://api.byoklab.example/v1/messages".into(),
                 api_key: None,
+                key_pool: None,
+                unavailable: false,
+                report_channel: false,
                 byok: true,
             }],
             models: vec![CatalogModel {
+                public_alias: false,
                 id: "byoklab/claude-x".into(),
                 provider: "byoklab".into(),
                 upstream_model: "claude-x".into(),
@@ -848,6 +879,29 @@ mod tests {
                 routing: None,
             }],
         }
+    }
+
+    #[test]
+    fn explicit_alias_preserves_the_upstream_and_identity() {
+        let mut source = catalog();
+        source.models[0].id = "assistant".into();
+        assert!(source.validate().is_err());
+        source.models[0].public_alias = true;
+        let mut config = config_with_portal_entry();
+        config.apply_portal_catalog(&source).unwrap();
+        assert_eq!(config.routing.models[0].model, "assistant");
+        let channel = source.control_channel("assistant", "assistant").unwrap();
+        assert_eq!(channel.provider, "byoklab");
+        assert!(channel.available());
+        source.providers[0].unavailable = true;
+        assert!(
+            !source
+                .control_channel("assistant", "assistant")
+                .unwrap()
+                .available()
+        );
+        source.models[0].id = "*".into();
+        assert!(source.validate().is_err());
     }
 
     #[test]
@@ -912,7 +966,9 @@ mod tests {
         source.providers[0].api_key = Some("mock-static-key".into());
         raw.apply_portal_catalog(&source).unwrap();
         assert!(raw.routing.models.is_empty());
-        assert!(super::super::catalog_protocols::is_pending(&raw.routes[0].upstream_url));
+        assert!(super::super::catalog_protocols::is_pending(
+            &raw.routes[0].upstream_url
+        ));
     }
 
     #[test]
@@ -925,6 +981,7 @@ mod tests {
                     "https://api.byoklab.example/v1beta/models/{model}:generateContent".into();
             }
             source.models.push(CatalogModel {
+                public_alias: false,
                 id: "byoklab/model-b".into(),
                 provider: "byoklab".into(),
                 upstream_model: "model-b".into(),
@@ -1088,6 +1145,7 @@ mod tests {
         source.providers[0].api_key = Some("sk-upstream-secret".into());
         source.models[0].client_protocols = vec!["openai-responses".into()];
         source.models.push(CatalogModel {
+            public_alias: false,
             id: "byoklab/claude-y".into(),
             provider: "byoklab".into(),
             upstream_model: "claude-y".into(),

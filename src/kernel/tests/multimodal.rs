@@ -328,6 +328,8 @@ fn responses_text_function_proof_is_explicit_but_images_rejected() {
 #[test]
 fn can_construct_media_requests_without_wire_json() {
     let _ = GenerateRequest {
+        openai_options: None,
+        generation_options: Default::default(),
         reasoning: None,
         model: "test".into(),
         messages: vec![Message {
@@ -385,6 +387,7 @@ fn text_documents_remain_documents_and_refusals_remain_refusals() {
             .any(|d| matches!(d,Delta::Refusal(t) if t=="cannot do that"))
     );
     let c = protocol::Completion {
+        openai_metadata: None,
         id: "r".into(),
         model: "test".into(),
         content: vec![Content::Refusal("no".into())],

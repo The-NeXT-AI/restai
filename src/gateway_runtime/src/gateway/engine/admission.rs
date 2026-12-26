@@ -32,12 +32,15 @@ impl RequestTicket {
                 let name = metering.unwrap_or(model);
                 t.admit_transport_runtime(protocol, name, true)?;
                 if byok {
-                    Ok(())
+                    t.byok_sales_permit(name).await
                 } else {
                     t.admit_operation(name, protocol).await
                 }
             }
         }
+    }
+    pub(super) fn portal_speech_tokens(&self) -> bool {
+        matches!(self,Self::Portal(t) if t.speech_tokens())
     }
     pub(super) fn speech_coverage(&mut self, units: u64) -> Result<()> {
         match self {
@@ -84,6 +87,7 @@ impl RequestTicket {
                 }
                 t.admit_transport_runtime(protocol.name(), name, true)?;
                 if byok {
+                    t.byok_sales_permit(name).await?;
                     Ok(None)
                 } else {
                     let mut policy = t.admit_websocket(name, protocol).await?;
@@ -122,7 +126,7 @@ impl RequestTicket {
     pub(super) fn correlation(&self) -> Option<String> {
         match self {
             Self::Portal(t) => t.correlation(),
-            _ => None,
+            Self::Local(t) => t.correlation(),
         }
     }
     pub(super) fn upstream_headers(&mut self, headers: &http::HeaderMap) {
@@ -157,6 +161,16 @@ impl RequestTicket {
                 Self::Local(_) => true,
                 Self::Portal(t) => t.allows_channel(model, byok),
             }
+    }
+    pub(super) fn allows_provider(
+        &self,
+        model: &str,
+        channel: Option<&crate::portal::control::Channel>,
+    ) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::Portal(t) => t.allows_provider(model, channel.map(|c| c.provider.as_str())),
+        }
     }
     fn authorize_channel(&self, model: &str, byok: bool) -> Result<()> {
         if self.allows_channel(model, byok) {
@@ -264,7 +278,7 @@ impl RequestTicket {
                     ));
                 }
                 return if byok {
-                    Ok(())
+                    t.byok_sales_permit(name).await
                 } else {
                     t.admit_operation(name, adapter.name()).await
                 };
@@ -275,7 +289,7 @@ impl RequestTicket {
             Self::Local(t) => t
                 .admit_with_adapter(chain, model, metering, adapter, stream)
                 .map_err(crate::access::Rejection::error),
-            Self::Portal(_) if byok => Ok(()),
+            Self::Portal(t) if byok => t.byok_sales_permit(metering.unwrap_or(model)).await,
             Self::Portal(t) => {
                 t.admit(chain, model, metering, adapter, client, stream)
                     .await
@@ -299,7 +313,7 @@ impl RequestTicket {
             Self::Local(t) => t
                 .admit_tool_attempt(chain, model, metering, adapter)
                 .map_err(crate::access::Rejection::error),
-            Self::Portal(_) if byok => Ok(()),
+            Self::Portal(t) if byok => t.byok_sales_permit(metering.unwrap_or(model)).await,
             Self::Portal(t) => {
                 t.admit(chain, model, metering, adapter, client, false)
                     .await

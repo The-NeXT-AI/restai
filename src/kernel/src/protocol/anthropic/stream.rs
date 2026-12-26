@@ -20,6 +20,7 @@ pub struct Decoder {
     observe_content: bool,
     billing: Option<crate::billing::BillingRecord>,
     billing_final: bool,
+    billing_invalid: bool,
     observed_usage: Option<Box<ParsedStreamUsage>>,
     started: bool,
     ended: bool,
@@ -38,6 +39,7 @@ impl Decoder {
             observe_content: false,
             billing: None,
             billing_final: false,
+            billing_invalid: false,
             observed_usage: None,
             started: false,
             ended: false,
@@ -82,7 +84,12 @@ impl Decoder {
             return Err(Error::Limit("stream tool state"));
         }
         self.tools.insert(index, true);
-        out.push(Delta::ToolStart { index, id, name, thought_signature: None });
+        out.push(Delta::ToolStart {
+            index,
+            id,
+            name,
+            thought_signature: None,
+        });
         Ok(())
     }
 }
@@ -106,7 +113,28 @@ impl Decoder {
                     .is_some_and(|t| !t.is_empty());
         }
         if let Some(billing) = &mut self.billing {
+            // Messages reports cumulative snapshots. Preserve omitted counters
+            // from message_start, including cache reads and writes. An explicit
+            // null, a regression or usage in a different event is ambiguous.
+            let start = v.at("message").get("usage");
+            let delta = v.get("usage");
+            if let Some(u) = start.or(delta) {
+                self.billing_invalid |= self.finished
+                    || (start.is_some() && v.at("type") != "message_start")
+                    || (delta.is_some() && v.at("type") != "message_delta")
+                    || crate::json::validate_unique(v).is_err()
+                    || u.as_object().is_none()
+                    || [
+                        "input_tokens",
+                        "output_tokens",
+                        "cache_read_input_tokens",
+                        "cache_creation_input_tokens",
+                    ]
+                    .iter()
+                    .any(|k| u.get(k).is_some_and(|n| n.as_u64().is_none()));
+            }
             billing.observe_ref("anthropic", v)?;
+            self.billing_invalid |= billing.provider_details.as_ref().is_some_and(|d| d.invalid);
         }
         if v.get("error").is_some() || v.at("type") == "error" {
             return Err(protocol("upstream emitted an error event"));
@@ -124,6 +152,18 @@ impl Decoder {
             && name != kind
         {
             return Err(protocol("SSE event/type mismatch"));
+        }
+        if v.at("replayed").as_bool() == Some(true)
+            || v.at("incomplete").as_bool() == Some(true)
+            || v.at("delta")
+                .at("stop_details")
+                .at("resumption")
+                .get("token")
+                .is_some()
+        {
+            return Err(Error::Unsupported(
+                "resumable output requires native Anthropic Messages".into(),
+            ));
         }
         match kind {
             "ping" => out.push(Delta::Heartbeat),
@@ -179,6 +219,10 @@ impl Decoder {
                         if let Some(t) = b.at("text").as_str().filter(|s| !s.is_empty()) {
                             out.text(t);
                         }
+                        let citations = super::request::citations(b.at("citations"))?;
+                        if !citations.is_empty() {
+                            out.push(Delta::Annotations(citations));
+                        }
                     }
                     Some("tool_use") => {
                         let ti = self.tools.len();
@@ -214,6 +258,11 @@ impl Decoder {
                         self.blocks.insert(i, Block::Thinking { signed: true });
                         self.content_seen = true;
                         out.push(Delta::ReasoningSignature(string(d, "signature")?));
+                    }
+                    (Some(Block::Text), Some("citations_delta")) => {
+                        out.push(Delta::Annotations(vec![super::request::citation(
+                            d.at("citation"),
+                        )?]));
                     }
                     (Some(Block::Text), Some("text_delta")) => out.text(
                         d.at("text")
@@ -319,7 +368,7 @@ impl StreamDecoder for Decoder {
         self.content_seen
     }
     fn billing_complete(&self) -> bool {
-        self.ended && self.billing_final
+        self.ended && self.billing_final && !self.billing_invalid
     }
     fn enable_billing(&mut self) -> bool {
         self.billing = Some(Default::default());
@@ -537,7 +586,32 @@ impl StreamEncoder for Encoder {
         }
         let mut out = Vec::new();
         match delta {
-            Delta::Annotations(_) => {}
+            Delta::OpenaiMetadata(metadata) => {
+                if metadata.moderation.is_some() {
+                    return Err(Error::Unsupported(
+                        "moderation results require an OpenAI client".into(),
+                    ));
+                }
+            }
+            Delta::TextWithLogprobs { .. } => {
+                return Err(Error::Unsupported(
+                    "target cannot preserve token log probabilities".into(),
+                ));
+            }
+            Delta::Annotations(items) => {
+                for item in items {
+                    if item["type"]
+                        .as_str()
+                        .is_some_and(|s| s.ends_with("_location"))
+                    {
+                        let index = self
+                            .text_block
+                            .ok_or_else(|| protocol("citation outside text block"))?;
+                        let citation = super::request::citation(Ref::Compat(&item))?;
+                        out.push(Self::anthropic("content_block_delta",json!({"index":index,"delta":{"type":"citations_delta","citation":citation}}))?);
+                    }
+                }
+            }
             Delta::Start { id, model, usage } => {
                 if self.started {
                     return Err(protocol("duplicate Start"));
@@ -630,7 +704,9 @@ impl StreamEncoder for Encoder {
                 self.refused = true;
                 return self.encode_text(&text);
             }
-            Delta::ToolStart { index, id, name, .. } => {
+            Delta::ToolStart {
+                index, id, name, ..
+            } => {
                 if !self.started
                     || self.reason.is_some()
                     || self.tools.contains_key(&index)

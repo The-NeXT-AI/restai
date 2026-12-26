@@ -58,6 +58,7 @@ async fn prepare(p: &AccessConfig) -> Arc<PreparedAccess> {
     .unwrap();
     PreparedAccess::prepare(
         p,
+        None,
         &secrets,
         &Mutex::new(None),
         0,
@@ -166,8 +167,10 @@ async fn hot_path_benchmark() {
     let mut p = policy();
     p.tenants[0].account_id = Some(1);
     p.accounting = Some(AccountingConfig {
+        reconciliation_file: None,
         speech_models: vec![],
         video_models: vec![],
+        tariffs: Vec::new(),
         max_video_tasks: 100_000,
         prewarm_accounts: vec![1],
         journal: std::env::temp_dir().join(format!(
@@ -254,13 +257,14 @@ async fn hot_path_benchmark() {
     }
 }
 
-#[tokio::test]
-async fn warmed_funded_admit_and_enqueue_have_zero_allocations() {
+fn funded_policy() -> AccessConfig {
     let mut p = policy();
     p.tenants[0].account_id = Some(1);
     p.accounting = Some(AccountingConfig {
+        reconciliation_file: None,
         speech_models: vec![],
         video_models: vec![],
+        tariffs: Vec::new(),
         max_video_tasks: 100_000,
         prewarm_accounts: vec![1],
         journal: std::env::temp_dir().join(format!(
@@ -301,6 +305,47 @@ async fn warmed_funded_admit_and_enqueue_have_zero_allocations() {
         flush_interval_ms: 2,
         credit_block_requests: 8,
     });
+    p
+}
+
+#[tokio::test]
+async fn verified_text_funding_fits_small_daily_budget_and_detects_input_overrun() {
+    for input in [5, 6] {
+        let mut policy = funded_policy();
+        let account = &mut policy.accounting.as_mut().unwrap().accounts[0];
+        account.daily_spend_quanta = Some(70_000);
+        account.daily_tokens = Some(21);
+        let plan = prepare(&policy).await;
+        let key = plan
+            .authenticate(&headers(), "/v1/chat/completions")
+            .unwrap();
+        let mut ticket = plan.begin(key).unwrap();
+        ticket.end_reading();
+        ticket.verified_input = Some(5);
+        ticket
+            .admit_execution(&chain(), "text", "openai", false)
+            .unwrap();
+        ticket.dispatched();
+        let usage = BillingRecord {
+            input_tokens: Some(input),
+            output_tokens: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(ticket.observe(&usage, true).is_ok(), input == 5);
+        let r = ticket.reservation.as_mut().unwrap().record_mut();
+        assert_eq!(r.reserved_quanta, 69_000);
+        assert_eq!(r.reserved_tokens, 21);
+        assert_eq!(r.funded_input.unwrap().get(), 5);
+        assert_eq!(r.charge_peta, (input == 5).then_some(13_000_000_000));
+        if input > 5 {
+            assert_eq!(r.outcome, accounting::Outcome::Unknown)
+        }
+    }
+}
+
+#[tokio::test]
+async fn warmed_funded_admit_and_enqueue_have_zero_allocations() {
+    let p = funded_policy();
     let plan = prepare(&p).await;
     let headers = headers();
     let body = chain();
@@ -354,8 +399,8 @@ async fn identical_worker_snapshots_share_compiled_credentials_and_permissions()
         filters: vec![],
         portal_models: false,
     }];
-    let a = PreparedAccess::prepare(&p, &secrets, &state, 0, &routes).unwrap();
-    let b = PreparedAccess::prepare(&p, &secrets, &state, 1, &routes).unwrap();
+    let a = PreparedAccess::prepare(&p, None, &secrets, &state, 0, &routes).unwrap();
+    let b = PreparedAccess::prepare(&p, None, &secrets, &state, 1, &routes).unwrap();
     assert!(Arc::ptr_eq(&a.data, &b.data));
     assert!(Arc::ptr_eq(&a.shared, &b.shared));
     let clone = config.clone();
@@ -420,7 +465,10 @@ fn client_credentials_follow_the_entry_protocol_dialect() {
     let mut headers = http::HeaderMap::new();
     headers.insert("x-goog-api-key", http::HeaderValue::from_str(key).unwrap());
     assert_eq!(client_credential(&headers, "gemini"), Some(key));
-    assert_eq!(client_credential(&headers, "gemini-interactions"), Some(key));
+    assert_eq!(
+        client_credential(&headers, "gemini-interactions"),
+        Some(key)
+    );
     assert_eq!(client_credential(&headers, "openai"), None);
     assert_eq!(client_credential(&headers, "anthropic"), None);
     let mut headers = http::HeaderMap::new();
@@ -436,7 +484,10 @@ fn client_credentials_follow_the_entry_protocol_dialect() {
     );
     headers.insert("x-goog-api-key", http::HeaderValue::from_str(key).unwrap());
     assert_eq!(client_credential(&headers, "gemini"), Some(key));
-    assert_eq!(client_credential(&headers, "gemini-interactions"), Some(key));
+    assert_eq!(
+        client_credential(&headers, "gemini-interactions"),
+        Some(key)
+    );
     let mut headers = http::HeaderMap::new();
     headers.insert("x-goog-api-key", http::HeaderValue::from_str(key).unwrap());
     headers.append("x-goog-api-key", http::HeaderValue::from_str(key).unwrap());
@@ -446,7 +497,10 @@ fn client_credentials_follow_the_entry_protocol_dialect() {
     // native Interactions header.
     headers.clear();
     headers.insert("x-goog-api-key", http::HeaderValue::from_str(key).unwrap());
-    headers.insert(http::header::AUTHORIZATION, http::HeaderValue::from_static("Basic bad"));
+    headers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_static("Basic bad"),
+    );
     assert_eq!(client_credential(&headers, "gemini-interactions"), None);
     headers.insert(
         http::header::AUTHORIZATION,
@@ -457,4 +511,162 @@ fn client_credentials_follow_the_entry_protocol_dialect() {
         http::HeaderValue::from_str(&format!("Bearer {key}")).unwrap(),
     );
     assert_eq!(client_credential(&headers, "gemini-interactions"), None);
+}
+
+#[tokio::test]
+async fn a_ticket_can_only_spend_once_and_conflicting_finals_are_sticky() {
+    let plan = prepare(&funded_policy()).await;
+    let key = plan
+        .authenticate(&headers(), "/v1/chat/completions")
+        .unwrap();
+    let mut ticket = plan.begin(key).unwrap();
+    ticket.end_reading();
+    ticket
+        .admit_execution(&chain(), "text", "openai", false)
+        .unwrap();
+    assert!(
+        ticket
+            .admit_execution(&chain(), "text", "openai", false)
+            .is_err()
+    );
+    ticket.dispatched();
+    let usage = BillingRecord {
+        input_tokens: Some(3),
+        output_tokens: Some(2),
+        ..Default::default()
+    };
+    ticket.observe(&usage, true).unwrap();
+    ticket.dispatched();
+    ticket.observe(&usage, true).unwrap();
+    let reservation = ticket.reservation.as_mut().unwrap();
+    assert_eq!(reservation.record_mut().charge_peta, Some(11_000_000_000));
+    assert!(
+        reservation
+            .final_usage(TokenCounts::from_record(&usage), 0)
+            .is_err()
+    );
+    let conflicting = BillingRecord {
+        output_tokens: Some(3),
+        ..usage.clone()
+    };
+    assert!(ticket.observe(&conflicting, true).is_err());
+    ticket.observe(&usage, true).unwrap();
+    assert!(!ticket.final_usage);
+    let record = ticket.reservation.as_mut().unwrap().record_mut();
+    assert_eq!(record.outcome, Outcome::Unknown);
+    assert_eq!(record.charge_peta, None);
+}
+
+#[tokio::test]
+async fn interrupted_local_stream_reconciles_once_after_restart_at_original_price() {
+    let mut p = funded_policy();
+    let cfg = p.accounting.as_mut().unwrap();
+    let journal = cfg.journal.clone();
+    let path = journal.with_extension("receipts.json");
+    cfg.reconciliation_file = Some(path.clone());
+    cfg.accounts[0].daily_tokens = Some(1000);
+    let funded = prepare(&p).await;
+    let submit = |partial: bool| {
+        let key = funded
+            .authenticate(&headers(), "/v1/chat/completions")
+            .unwrap();
+        let mut ticket = funded.begin(key).unwrap();
+        ticket.end_reading();
+        ticket
+            .admit_execution(&chain(), "text", "openai", false)
+            .unwrap();
+        let id = ticket.correlation().unwrap();
+        ticket.dispatched();
+        if partial {
+            ticket
+                .observe(
+                    &BillingRecord {
+                        input_tokens: Some(5),
+                        output_tokens: Some(1),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            // A later conflicting chunk must not erase the trusted floor.
+            assert!(
+                ticket
+                    .observe(
+                        &BillingRecord {
+                            input_tokens: Some(2),
+                            output_tokens: Some(1),
+                            ..Default::default()
+                        },
+                        true
+                    )
+                    .is_err()
+            );
+        }
+        id
+    };
+    let first = submit(true);
+    let free = submit(false);
+    let conflict = submit(true);
+    let overflow = submit(false);
+    let stale = submit(false);
+    let wait_for = |funded: Arc<PreparedAccess>, unknown| async move {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let s = funded.accounting_status().unwrap();
+                assert!(s.healthy);
+                if s.pending == 0 && s.unknown == unknown {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_for(funded.clone(), 5).await;
+    let unlocked = || async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while journal.with_extension("accounting.lock").exists() {
+                tokio::time::sleep(Duration::from_millis(2)).await
+            }
+        })
+        .await
+        .unwrap();
+    };
+    drop(funded);
+    unlocked().await;
+    let proof = |id: &str, receipt: &str, result: serde_json::Value| {
+        serde_json::json!({
+            "event_id":id,"grant_id":1,"account_id":1,"currency":"USD","model":"text","price_version":1,"receipt_id":receipt,"result":result
+        })
+    };
+    let usage = |input: u64, output: u64| serde_json::json!({"outcome":"FINAL","input":input,"output":output,"cached":0,"created":0,"total":input+output});
+    let mut wrong = proof(&stale, "wrong", usage(5, 2));
+    wrong["price_version"] = 2.into();
+    let records = vec![
+        proof(&first, "paid", usage(5, 2)),
+        proof(&free, "free", serde_json::json!({"outcome":"NO_CHARGE"})),
+        proof(&conflict, "regression", usage(2, 1)),
+        proof(&overflow, "above-request-cap", usage(1, 17)),
+        wrong,
+    ];
+    std::fs::write(&path, serde_json::to_vec(&records).unwrap()).unwrap();
+    let m = &mut p.accounting.as_mut().unwrap().models[0];
+    m.price_version = 2;
+    m.pricing.output_per_million = Some("5".into());
+    let restarted = prepare(&p).await;
+    wait_for(restarted.clone(), 3).await;
+    assert_eq!(restarted.accounting_status().unwrap().settled, 1);
+    drop(restarted);
+    unlocked().await;
+    let restarted = prepare(&p).await;
+    wait_for(restarted.clone(), 3).await;
+    drop(restarted);
+    unlocked().await;
+    let log = std::fs::read_to_string(&journal).unwrap();
+    assert_eq!(log.matches("\"event\":\"Resolution\"").count(), 2);
+    assert!(log.contains("\"charge_peta\":\"13000000000\""));
+    assert!(log.contains("\"charge_peta\":\"0\""));
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(journal).unwrap();
 }

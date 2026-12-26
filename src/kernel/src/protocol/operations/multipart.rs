@@ -167,3 +167,105 @@ pub fn rewrite_model(body: Bytes, boundary: &str, model: &str) -> Result<BufferC
     }
     Ok(out)
 }
+
+/// The Realtime calls endpoint embeds session JSON in a multipart field.
+/// Keep the SDP offer and part headers byte-exact, including the original line endings.
+pub fn realtime_call(body: Bytes, boundary: &str, model: &str) -> Result<BufferChain> {
+    let mut sdp = false;
+    let mut session = None;
+    for part in parse(&body, boundary)? {
+        match part.name {
+            "sdp" if !sdp && body[part.data.clone()].starts_with(b"v=0") => sdp = true,
+            "session" if session.is_none() && part.filename.is_none() => session = Some(part.data),
+            _ => {
+                return Err(Error::Invalid(
+                    "unexpected, duplicate or malformed Realtime call part".into(),
+                ));
+            }
+        }
+    }
+    if !sdp || model.is_empty() {
+        return Err(Error::Invalid(
+            "Realtime call requires an SDP offer and a pinned model".into(),
+        ));
+    }
+    let mut out = BufferChain::default();
+    if let Some(range) = session {
+        let mut config: serde_json::Value = crate::json::from_slice(&body[range.clone()])?;
+        if config["type"] != "realtime" {
+            return Err(Error::Invalid(
+                "Realtime call session.type must be realtime".into(),
+            ));
+        }
+        config["model"] = model.into();
+        out.push(body.slice(..range.start));
+        out.push(Bytes::from(crate::json::to_vec(&config)?));
+        out.push(body.slice(range.end..));
+    } else {
+        let offset = body.len() - boundary.len() - if body.ends_with(b"\r\n") { 6 } else { 4 };
+        let session = serde_json::json!({"type":"realtime","model":model});
+        out.push(body.slice(..offset));
+        out.push(Bytes::from(format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"session\"\r\nContent-Type: application/json\r\n\r\n{session}\r\n"
+        )));
+        out.push(body.slice(offset..));
+    }
+    Ok(out)
+}
+
+/// Normalize just the inline, unmasked edit subset. Never read filenames or fetch URLs.
+pub fn inline_edit(body: &[u8], boundary: &str) -> Result<serde_json::Value> {
+    inline_edit_with_policy(body, boundary, true)
+}
+
+pub fn inline_edit_with_policy(body: &[u8], boundary: &str, strict: bool) -> Result<serde_json::Value> {
+    use base64::Engine;
+    use serde_json::{Value, json};
+    let mut input = json!({});
+    let mut images = Vec::new();
+    for part in parse(body, boundary)? {
+        let data = &body[part.data];
+        if matches!(part.name, "image" | "image[]") {
+            let mime = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+                "image/png"
+            } else if data.starts_with(b"\xff\xd8\xff") {
+                "image/jpeg"
+            } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+                "image/webp"
+            } else {
+                return Err(Error::Unsupported(
+                    "image edits require PNG, JPEG or WebP uploads".into(),
+                ));
+            };
+            if images.len() == 16 {
+                return Err(Error::Limit("edit images"));
+            }
+            let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+            images.push(json!({"image_url":format!("data:{mime};base64,{encoded}")}));
+            continue;
+        }
+        if part.filename.is_some() || input.get(part.name).is_some() {
+            return Err(invalid());
+        }
+        input[part.name] = match part.name {
+            "prompt" | "model" | "size" | "response_format" | "output_format"
+            | "quality" | "moderation" | "background" => {
+                Value::String(std::str::from_utf8(data).map_err(|_| invalid())?.into())
+            }
+            "user" | "metadata" | "style" | "input_fidelity" | "complexity" | "reasoning"
+            | "output_compression" | "safety_identifier" | "seed" if !strict => {
+                // Reserve the field name for duplicate detection until adapt_options.
+                std::str::from_utf8(data).map_err(|_| invalid())?;
+                Value::Null
+            }
+            "n" | "stream" | "partial_images" | "store" => crate::json::from_slice(data)?,
+            _ => {
+                return Err(Error::Unsupported(
+                    "unmapped multipart image edit option".into(),
+                ));
+            }
+        };
+    }
+    input["images"] = Value::Array(images);
+    Ok(input)
+}

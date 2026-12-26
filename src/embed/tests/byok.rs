@@ -154,7 +154,7 @@ async fn matrix(streaming: bool) {
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             if streaming {
                 let decoded = decode(client, parse_chunks([bytes.as_ref()]).unwrap()).unwrap();
-                assert_snapshot(&snapshot(decoded), false);
+                assert_projected_snapshot(&snapshot(decoded), false,client=="openai-responses" && client!=upstream);
             } else {
                 let completion = protocol::builtin_adapter(client)
                     .unwrap()

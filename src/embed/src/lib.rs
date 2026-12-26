@@ -19,4 +19,4 @@ pub use restai_gateway_runtime::{
 };
 
 pub use restai_gateway_runtime::{SpeechBridgeConfig, websocket};
-pub use restai_gateway_runtime::config::LiveWebRtcConfig;
+pub use restai_gateway_runtime::config::{LiveWebRtcConfig, OperationDefaults, UpstreamProxy};

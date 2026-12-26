@@ -2,8 +2,9 @@
 use crate::{Error, Result, protocol::{Completion, Content, Delta, StopReason, StreamDecoder, StreamEncoder}, sse::Event};
 use serde_json::Value;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(super) struct Options {
+    pub context: crate::protocol::ResponseContext,
     pub legacy_chat: bool,
     pub serial_tools: bool,
     pub validate_json: bool,
@@ -22,7 +23,7 @@ fn json_object(text: &str) -> Result<&str> {
 }
 
 impl Options {
-    pub(super) fn complete(self, completion: &mut Completion) -> Result<()> {
+    pub(super) fn complete(&self, completion: &mut Completion) -> Result<()> {
         if self.serial_tools {
             let mut have_tool = false;
             completion.content.retain(|part| {

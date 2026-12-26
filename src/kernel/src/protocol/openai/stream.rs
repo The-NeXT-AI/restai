@@ -18,6 +18,7 @@ pub struct Decoder {
     observe_content: bool,
     billing: Option<crate::billing::BillingRecord>,
     billing_final: bool,
+    billing_invalid: bool,
     observed_usage: Option<Box<ParsedStreamUsage>>,
     started: bool,
     ended: bool,
@@ -37,6 +38,7 @@ impl Decoder {
             observe_content: false,
             billing: None,
             billing_final: false,
+            billing_invalid: false,
             observed_usage: None,
             started: false,
             ended: false,
@@ -67,19 +69,33 @@ impl Decoder {
             });
         }
     }
-    fn tool(&mut self, index: usize, id: String, name: String, thought_signature: Option<String>, out: &mut Output<'_>) -> Result<()> {
+    fn tool(
+        &mut self,
+        index: usize,
+        id: String,
+        name: String,
+        thought_signature: Option<String>,
+        out: &mut Output<'_>,
+    ) -> Result<()> {
         if id.is_empty() || name.is_empty() || id.len() > 512 || name.len() > 256 {
             return Err(Error::Limit("tool metadata"));
         }
         if self.tools.contains_key(&index) {
             return Err(protocol("duplicate tool start"));
         }
-        self.retained = self.retained.saturating_add(id.len() + name.len() + thought_signature.as_ref().map_or(0, String::len));
+        self.retained = self.retained.saturating_add(
+            id.len() + name.len() + thought_signature.as_ref().map_or(0, String::len),
+        );
         if self.tools.len() >= 128 || self.retained > self.max {
             return Err(Error::Limit("stream tool state"));
         }
         self.tools.insert(index, true);
-        out.push(Delta::ToolStart { index, id, name, thought_signature });
+        out.push(Delta::ToolStart {
+            index,
+            id,
+            name,
+            thought_signature,
+        });
         Ok(())
     }
 }
@@ -105,7 +121,23 @@ impl Decoder {
             });
         }
         if let Some(billing) = &mut self.billing {
+            // A second final snapshot may be replayed verbatim, never revised.
+            // Keep ambiguous evidence sticky even if a later chunk looks valid.
+            let previous = self.billing_final.then(|| billing.clone());
+            if let Some(u) = v.get("usage") {
+                let pair = u
+                    .at("prompt_tokens")
+                    .as_u64()
+                    .zip(u.at("completion_tokens").as_u64());
+                self.billing_invalid |= crate::json::validate_unique(v).is_err()
+                    || (u.is_null() && self.finished)
+                    || (!u.is_null() && pair.is_none());
+            } else if self.finished && v.at("choices").as_array().is_some_and(|a| a.is_empty()) {
+                self.billing_invalid = true;
+            }
             billing.observe_ref("openai", v)?;
+            self.billing_invalid |= previous.as_ref().is_some_and(|old| old != billing)
+                || billing.provider_details.as_ref().is_some_and(|d| d.invalid);
         }
         if v.get("error").is_some() || v.at("type") == "error" {
             return Err(protocol("upstream emitted an error event"));
@@ -116,6 +148,9 @@ impl Decoder {
             }
         }
         self.start(v, out);
+        if let Some(metadata) = super::super::serving::read(v, true)? {
+            out.push(Delta::OpenaiMetadata(metadata));
+        }
         let choices = array(v, "choices").map_err(|e| protocol(e.to_string()))?;
         if choices.len() > 1 {
             return Err(protocol("multiple streaming choices"));
@@ -189,17 +224,28 @@ impl Decoder {
                 self.content_seen |= !refusal.is_empty();
                 out.push(Delta::Refusal(refusal.into()));
             }
+            let logprobs = super::super::response_support::chat_probs(choice)?;
+            if !logprobs.is_empty() && d.at("content").as_str().is_none() {
+                return Err(protocol("token probabilities without Chat content"));
+            }
             if let Some(text) = d.at("content").as_str() {
                 if self.finished {
                     return Err(protocol("content after finish_reason"));
                 }
-                if !text.is_empty() {
+                if !logprobs.is_empty() {
+                    out.push(Delta::TextWithLogprobs {
+                        text: text.into(),
+                        logprobs,
+                    });
+                } else if !text.is_empty() {
                     out.text(text);
                 }
             }
             for field in ["annotations", "file_annotations"] {
                 let annotations = super::super::media::annotations(d.at(field))?;
-                if (self.finished && !annotations.is_empty()) || self.annotations.len() + annotations.len() > 128 {
+                if (self.finished && !annotations.is_empty())
+                    || self.annotations.len() + annotations.len() > 128
+                {
                     return Err(protocol("invalid streaming annotation position or count"));
                 }
                 for annotation in annotations {
@@ -333,7 +379,7 @@ impl StreamDecoder for Decoder {
         self.content_seen
     }
     fn billing_complete(&self) -> bool {
-        self.ended && self.billing_final
+        self.ended && self.billing_final && !self.billing_invalid
     }
     fn enable_billing(&mut self) -> bool {
         self.billing = Some(Default::default());
@@ -404,6 +450,8 @@ pub struct Encoder {
     retained: usize,
     created: u64,
     chat_prefix: Bytes,
+    context: super::super::ResponseContext,
+    service_tier: Option<String>,
 }
 impl Encoder {
     pub fn new(model: &str, include_usage: bool, max: usize) -> Self {
@@ -420,6 +468,8 @@ impl Encoder {
             retained: 0,
             created: super::super::now(),
             chat_prefix: Bytes::new(),
+            context: Default::default(),
+            service_tier: None,
         }
     }
     fn cache_chat_prefix(&mut self) -> Result<()> {
@@ -440,7 +490,7 @@ impl Encoder {
         data.extend_from_slice(br#"{"content":"#);
         simd_json::to_writer(&mut data, text)?;
         data.extend_from_slice(br#"},"finish_reason":null}]}"#);
-        Ok(Event::data(Bytes::from(data)))
+        Ok(self.context.pad_delta(Event::data(Bytes::from(data))))
     }
     fn chat_arguments(&self, index: usize, args: &str) -> Result<Event> {
         let mut data = Vec::with_capacity(self.chat_prefix.len() + args.len() + 104);
@@ -450,23 +500,30 @@ impl Encoder {
         data.extend_from_slice(br#", "function":{"arguments":"#);
         simd_json::to_writer(&mut data, args)?;
         data.extend_from_slice(br#"}}]},"finish_reason":null}]}"#);
-        Ok(Event::data(Bytes::from(data)))
+        Ok(self.context.pad_delta(Event::data(Bytes::from(data))))
     }
     fn chat<D: Serialize>(&self, delta: D, finish: Value) -> Result<Event> {
-        Event::serialized(
+        let active = finish.is_null();
+        let event = Event::serialized(
             None,
             &ChatChunk {
                 id: &self.id,
                 object: "chat.completion.chunk",
                 created: self.created,
                 model: &self.model,
+                service_tier: self.service_tier.as_deref(),
                 choices: [ChatChoice {
                     index: 0,
                     delta,
                     finish_reason: finish,
                 }],
             },
-        )
+        )?;
+        Ok(if active {
+            self.context.pad_delta(event)
+        } else {
+            event
+        })
     }
 
     fn retain(&mut self, n: usize) -> Result<()> {
@@ -478,6 +535,9 @@ impl Encoder {
     }
 }
 impl StreamEncoder for Encoder {
+    fn set_response_context(&mut self, context: super::super::ResponseContext) {
+        self.context = context;
+    }
     fn encode_text_into(&mut self, t: &str, out: &mut Vec<Event>) -> Result<()> {
         if self.ended {
             return Err(protocol("encode after End"));
@@ -554,6 +614,15 @@ impl StreamEncoder for Encoder {
                 });
             }
             Delta::Text(t) => return self.encode_text(&t),
+            Delta::TextWithLogprobs { text, logprobs } => {
+                if !self.started || self.reason.is_some() {
+                    return Err(protocol("text outside active stream"));
+                }
+                let chunk = json!({"id":self.id,"object":"chat.completion.chunk","created":self.created,
+                    "model":self.model,"choices":[{"index":0,"delta":{"content":text},
+                    "logprobs":{"content":logprobs,"refusal":null},"finish_reason":null}]});
+                out.push(self.context.pad_delta(Event::json(None, &chunk)?));
+            }
             Delta::Reasoning(t) => {
                 if !self.started || self.reason.is_some() {
                     return Err(protocol("reasoning outside active stream"));
@@ -593,7 +662,12 @@ impl StreamEncoder for Encoder {
                 }
                 out.push(self.chat(json!({"refusal":t}), Value::Null)?);
             }
-            Delta::ToolStart { index, id, name, thought_signature } => {
+            Delta::ToolStart {
+                index,
+                id,
+                name,
+                thought_signature,
+            } => {
                 if !self.started
                     || self.reason.is_some()
                     || self.tools.contains_key(&index)
@@ -601,7 +675,9 @@ impl StreamEncoder for Encoder {
                 {
                     return Err(protocol("invalid ToolStart"));
                 }
-                self.retain(id.len() + name.len() + thought_signature.as_ref().map_or(0, String::len))?;
+                self.retain(
+                    id.len() + name.len() + thought_signature.as_ref().map_or(0, String::len),
+                )?;
                 let mut call = json!({"index":index,"id":id,"type":"function","function":{"name":name,"arguments":""}});
                 super::attach_google_tool_signature(&mut call, thought_signature.as_deref());
                 out.push(self.chat(json!({"tool_calls":[call]}), Value::Null)?);
@@ -610,6 +686,20 @@ impl StreamEncoder for Encoder {
             }
             Delta::ToolArguments { index, json: args } => {
                 return self.encode_arguments(index, &args);
+            }
+            Delta::OpenaiMetadata(metadata) => {
+                if !self.started {
+                    return Err(protocol("serving metadata before start"));
+                }
+                if let Some(tier) = &metadata.service_tier {
+                    self.service_tier = Some(tier.clone());
+                }
+                if metadata.moderation.is_some() {
+                    let mut event = json!({"id":self.id, "object":"chat.completion.chunk",
+                        "model":self.model, "created":self.created, "choices":[]});
+                    super::super::serving::write(Some(&metadata), true, &mut event)?;
+                    out.push(Event::json(None, &event)?);
+                }
             }
             Delta::Usage(u) => self.usage = u,
             Delta::Finish(reason) => {
@@ -648,6 +738,8 @@ struct ChatChunk<'a, D> {
     object: &'static str,
     created: u64,
     model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_tier: Option<&'a str>,
     choices: [ChatChoice<D>; 1],
 }
 #[derive(Serialize)]

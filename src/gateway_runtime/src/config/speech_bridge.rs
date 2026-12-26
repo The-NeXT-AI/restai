@@ -52,6 +52,7 @@ impl SpeechBridgeConfig {
             if c.access
                 .as_ref()
                 .is_some_and(|a| a.tenants.iter().any(|t| t.tokens_per_minute.is_some()))
+                && !c.speech_model(&r.path).is_some_and(|(_, p)| p.token_priced())
             {
                 return Err(Error::Config(
                     "speech bridge uses seconds/characters and cannot enforce token TPM".into(),

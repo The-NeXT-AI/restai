@@ -6,13 +6,14 @@ pub(super) struct MetadataAuth {
     local: Option<usize>,
     pub(super) portal: Option<crate::portal::Ticket>,
 }
+type Candidate = (usize, Arc<str>, Option<Arc<str>>);
 pub(super) struct CatalogModel {
     id: String,
-    candidates: Vec<(usize, Arc<str>)>,
+    candidates: Vec<Candidate>,
 }
 impl CatalogModel {
     pub(super) fn prepare(config: &Config, registry: &Registry) -> Result<Vec<Self>> {
-        let mut models: BTreeMap<String, Vec<(usize, Arc<str>)>> = BTreeMap::new();
+        let mut models: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
         let effective =
             |protocol: &str, url: &str, model: Option<&str>| -> Result<Option<String>> {
                 if let Some(model) = model {
@@ -60,10 +61,14 @@ impl CatalogModel {
                 let identity = identities[id.as_str()]
                     .clone()
                     .unwrap_or_else(|| Arc::from(rule.model.as_str()));
-                models
-                    .entry(rule.model.clone())
-                    .or_default()
-                    .push((route, identity));
+                models.entry(rule.model.clone()).or_default().push((
+                    route,
+                    identity,
+                    config
+                        .portal_channels
+                        .get(id)
+                        .map(|c| Arc::from(c.provider.as_str())),
+                ));
             }
         }
         for (index, route) in config.routes.iter().enumerate() {
@@ -87,7 +92,7 @@ impl CatalogModel {
                 models
                     .entry(public)
                     .or_default()
-                    .push((index, authorization.into()));
+                    .push((index, authorization.into(), None));
             }
         }
         Ok(models
@@ -171,15 +176,18 @@ impl PreparedGateway {
                 .expect("static method"));
         }
         let authorization = self.metadata_auth(req).await?;
-        let mut visible = self
-            .model_catalog
-            .iter()
-            .filter(|model| {
-                model.candidates.iter().any(|(route, model)| {
-                    self.metadata_allows(&authorization, &self.routes[*route], model)
+        let mut visible =
+            self.model_catalog
+                .iter()
+                .filter(|model| {
+                    model.candidates.iter().any(|(route, model, provider)| {
+                        self.metadata_allows(&authorization, &self.routes[*route], model)
+                            && authorization.portal.as_ref().is_none_or(|ticket| {
+                                ticket.allows_provider(model, provider.as_deref())
+                            })
+                    })
                 })
-            })
-            .map(|model| model.id.as_str());
+                .map(|model| model.id.as_str());
         let mut merged;
         let mut merged_iter;
         let visible: &mut dyn Iterator<Item = &str> = if let Some(federation) = &self.federation {

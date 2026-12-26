@@ -11,6 +11,7 @@ enum Action {
     Reload,
     Help,
     Version,
+    PortalContract,
 }
 #[derive(Debug, PartialEq)]
 struct Options {
@@ -32,6 +33,7 @@ impl Options {
                         .ok_or_else(|| Error::Config("--config requires path".into()))?
                         .into();
                 }
+                "--portal-contract" => options.select(Action::PortalContract)?,
                 "--check" | "-t" => options.select(Action::Check)?,
                 "--signal" | "-s" => {
                     let signal = args
@@ -60,7 +62,7 @@ impl Options {
     fn select(&mut self, action: Action) -> restai::Result<()> {
         if self.action != Action::Run {
             return Err(Error::Config(
-                "--check and -s reload are mutually exclusive and cannot be repeated".into(),
+                "--check, --portal-contract and -s reload are mutually exclusive and cannot be repeated".into(),
             ));
         }
         self.action = action;
@@ -104,8 +106,9 @@ async fn run() -> restai::Result<()> {
     let options = Options::parse(std::env::args().skip(1))?;
     match options.action {
         Action::Help => println!(
-            "restai [-c CONFIG] [--check | -s reload]\n  Default configuration: ./restai.toml\n  --check, -t       validate configuration without requiring API keys\n  --signal, -s reload  reload a running instance and report the result\n  --config, -c PATH    use a different configuration (also for reload)"
+            "restai [-c CONFIG] [--check | -s reload]\n  Default configuration: ./restai.toml\n  --portal-contract    print the Portal release contract as JSON\n  --check, -t       validate configuration without requiring API keys\n  --signal, -s reload  reload a running instance and report the result\n  --config, -c PATH    use a different configuration (also for reload)"
         ),
+        Action::PortalContract => println!("{}", restai::portal::release_contract()),
         Action::Version => println!("restai {}", env!("CARGO_PKG_VERSION")),
         Action::Check => {
             runtime::load_config(&options.path).await?;
@@ -130,6 +133,7 @@ mod tests {
     fn default_configuration_for_start_check_and_reload() {
         for (args, action) in [
             (vec![], Action::Run),
+            (vec!["--portal-contract"], Action::PortalContract),
             (vec!["--check"], Action::Check),
             (vec!["-s", "reload"], Action::Reload),
         ] {

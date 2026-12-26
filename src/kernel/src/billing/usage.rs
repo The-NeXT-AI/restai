@@ -28,9 +28,23 @@ pub struct CacheWriteUse {
     pub tokens: u64,
 }
 
+/// Additional provider facts for opt-in rating. Keep the v2 aggregate counters
+/// and their serialized representation unchanged, including during SSE merges.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderDetails {
+    pub writes: Option<[CacheWriteUse; 2]>,
+    pub cache_hit: Option<u64>,
+    pub cache_miss: Option<u64>,
+    pub served_model: Option<String>,
+    pub invalid: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct BillingRecord {
+    #[serde(skip)]
+    pub provider_details: Option<Box<ProviderDetails>>,
     #[serde(skip)]
     pub modality_usage: Option<super::realtime::Usage>,
     pub input_tokens: Option<u64>,
@@ -50,14 +64,95 @@ pub struct BillingRecord {
     pub metadata: Map<String, Value>,
 }
 impl BillingRecord {
+    pub(crate) fn details(&mut self) -> &mut ProviderDetails {
+        self.provider_details.get_or_insert_with(Default::default)
+    }
+
+    /// Duplicate billing keys are ambiguous even if a legacy aggregate is usable.
+    #[cfg(any(
+        feature = "protocol-openai",
+        feature = "protocol-anthropic",
+        feature = "protocol-gemini"
+    ))]
+    pub(crate) fn check_keys(&mut self, node: crate::json::Ref<'_>, names: &[&str]) {
+        let Some(fields) = node.as_object() else {
+            return;
+        };
+        let mut seen = 0u32;
+        for (name, _) in fields.iter() {
+            if let Some(i) = names.iter().position(|s| *s == name) {
+                let bit = 1u32 << i;
+                if seen & bit != 0 {
+                    self.details().invalid = true;
+                    return;
+                }
+                seen |= bit;
+            }
+        }
+    }
+    /// Only the strict profiles consume this attribution. A malformed optional
+    /// breakdown must never change a legacy aggregate or corrupt a later frame.
+    #[cfg(any(feature = "protocol-openai", feature = "protocol-anthropic"))]
+    pub(crate) fn observe_write_details(
+        &mut self,
+        node: crate::json::Ref<'_>,
+        keys: [(&str, u64); 2],
+    ) {
+        let details = self.details();
+        let Some(fields) = node.as_object() else {
+            details.invalid = true;
+            return;
+        };
+        let mut writes = keys.map(|(_, ttl_seconds)| CacheWriteUse {
+            ttl_seconds,
+            tokens: 0,
+        });
+        let mut seen = [false; 2];
+        for (name, value) in fields.iter() {
+            let Some(i) = keys.iter().position(|(k, _)| *k == name) else {
+                details.invalid = true;
+                return;
+            };
+            let Some(tokens) = value.as_u64() else {
+                details.invalid = true;
+                return;
+            };
+            if seen[i] || details.writes.is_some_and(|old| old[i].tokens > tokens) {
+                details.invalid = true;
+                return;
+            }
+            seen[i] = true;
+            writes[i].tokens = tokens;
+        }
+        details.invalid |= !seen.into_iter().all(|b| b);
+        details.writes = Some(writes);
+    }
+
+    /// Compare only counters present in both cumulative snapshots.
+    pub fn regresses(&self, update: &Self) -> bool {
+        [
+            (self.input_tokens, update.input_tokens),
+            (self.output_tokens, update.output_tokens),
+            (self.cached_input_tokens, update.cached_input_tokens),
+            (
+                self.cache_creation_input_tokens,
+                update.cache_creation_input_tokens,
+            ),
+        ]
+        .into_iter()
+        .any(|(old, new)| old.zip(new).is_some_and(|(a, b)| b < a))
+    }
     pub fn total_tokens(&self) -> Option<u64> {
         self.input_tokens?.checked_add(self.output_tokens?)
     }
     /// Partial cumulative snapshot: absent fields retain their previous values.
     /// Repeated identical usage events do not double-count tokens.
     pub fn merge(&mut self, update: Self) {
+        let regressed = self.regresses(&update);
+        let was_invalid = self.provider_details.as_ref().is_some_and(|d| d.invalid);
         macro_rules! replace { ($($field:ident),*) => {$(if update.$field.is_some() { self.$field = update.$field; })*}; }
         replace!(
+            provider_details,
             modality_usage,
             input_tokens,
             output_tokens,
@@ -69,6 +164,9 @@ impl BillingRecord {
             amount,
             currency
         );
+        if regressed || was_invalid {
+            self.details().invalid = true;
+        }
         self.metadata.extend(update.metadata);
     }
     /// Observe an already parsed provider object; no second JSON parse for fused codecs.

@@ -486,3 +486,35 @@ async fn cancelling_while_reading_supplier_body_releases_request_without_a_cost(
     assert_eq!(r.phase, "cancelled");
     assert_eq!(g.control().status().tasks.requests, 0);
 }
+
+#[tokio::test]
+async fn jev_preview_is_cost_only_and_keeps_legacy_byok_estimate() {
+    let server = mock(|_| async {
+        Response::builder()
+            .header("content-type", "application/json")
+            .body(json_body(reply()))
+            .unwrap()
+    })
+    .await;
+    for (version, status) in [("jev-resolved-version", "estimated"), ("other", "unknown")] {
+        let mut c = byok_config(&server.url);
+        let price = json!({"profile":"jev","version":3,"served_model":version,"currency":"USD","components":[{
+            "id":"input","meter":"usage.input.tokens","unit":"token","scope":"request","quantum":"1","maxAssets":1,
+            "minimum":"0","maximum":"4096","rates":[{"when":{},"amount":"0.05","per":"1000000"}]
+        }]});
+        c.observability.billing=serde_json::from_value(json!([{
+            "protocol":"typesafe-systemone","origin":server.url,"model":"jev-latest","cost":price,"sale":price
+        }])).unwrap();
+        let (g, q) = build_byok(c).await;
+        assert_eq!(value(g.handle(call("customer-key")).await).await, reply());
+        let r = report(&q);
+        assert_eq!(r.estimated_cost.as_deref(), Some("0.000144"));
+        assert_no_key(&r, &["customer-key", "gateway-secret"]);
+        let preview = serde_json::to_value(r.billing_preview.unwrap()).unwrap();
+        assert_eq!(preview["cost"]["status"], status);
+        if status == "estimated" {
+            assert_eq!(preview["cost"]["amount"], "0.000006");
+        }
+        assert!(preview.get("sale").is_none());
+    }
+}

@@ -66,7 +66,113 @@ pub trait StreamDecoder: Send {
         false
     }
 }
+/// Request-scoped fields for reconstructed Responses objects. Keep no prompts or history.
+#[derive(Clone, Default)]
+pub struct ResponseContext {
+    fields: Option<std::sync::Arc<Value>>,
+    #[cfg(feature = "protocol-openai")]
+    obfuscate: bool,
+}
+impl ResponseContext {
+    pub fn new(client: &str, r: &GenerateRequest) -> Self {
+        #[cfg(feature = "protocol-openai")]
+        let obfuscate = r.stream
+            && matches!(client, "openai" | "openai-responses")
+            && r.openai_options
+                .as_ref()
+                .and_then(|v| v.pointer("/stream_options/include_obfuscation"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+        if client != "openai-responses" {
+            return Self {
+                fields: None,
+                #[cfg(feature = "protocol-openai")]
+                obfuscate,
+            };
+        }
+        let choice = match r.tool_choice.as_ref() {
+            Some(t) if t.is_object() => {
+                serde_json::json!({"type":"function","name":t["function"]["name"]})
+            }
+            Some(t) => t.clone(),
+            None => serde_json::json!("auto"),
+        };
+        let tools = r.tools.iter().map(|t| serde_json::json!({"type":"function","name":t.name,
+            "description":t.description,"parameters":t.parameters,"strict":t.strict.unwrap_or(false)})).collect::<Vec<_>>();
+        let mut fields = serde_json::json!({"tools":tools,"tool_choice":choice,
+            "parallel_tool_calls":r.parallel_tool_calls.unwrap_or(true),"store":false});
+        if let Some(options) = &r.openai_options {
+            // The actual serving tier can differ from the one requested.
+            for key in ["metadata", "prompt_cache_key", "prompt_cache_retention", "safety_identifier", "user"] {
+                if let Some(value) = options.get(key) {
+                    fields[key] = value.clone();
+                }
+            }
+        }
+        if let Some(n) = r.generation_options.top_logprobs {
+            fields["top_logprobs"] = serde_json::json!(n);
+        }
+        if let Some(t) = r.temperature {
+            fields["temperature"] = serde_json::json!(t);
+        }
+        if let Some(p) = r.top_p {
+            fields["top_p"] = serde_json::json!(p);
+        }
+        if let Some(format) = &r.output_format {
+            fields["text"]["format"] = super::request_support::encode_openai_format(format, false);
+        }
+        if let Some(verbosity) = &r.verbosity {
+            fields["text"]["verbosity"] = serde_json::json!(verbosity);
+        }
+        if let Some(n) = r.max_tokens {
+            fields["max_output_tokens"] = serde_json::json!(n);
+        }
+        Self {
+            fields: Some(std::sync::Arc::new(fields)),
+            #[cfg(feature = "protocol-openai")]
+            obfuscate,
+        }
+    }
+    /// Pad only synthetic OpenAI JSON delta events. Never change the provider's
+    /// native bytes, terminal marker, or usage-only chunks.
+    #[cfg(feature = "protocol-openai")]
+    pub(crate) fn pad_delta(&self, mut event: Event) -> Event {
+        use std::hash::BuildHasher;
+        if !self.obfuscate {
+            return event;
+        }
+        let bytes = event
+            .data
+            .strip_suffix(b"}")
+            .expect("serialized JSON object");
+        let tag = br#","obfuscation":""#;
+        let len = 32 - (bytes.len() + tag.len() + 2) % 32;
+        let random = std::collections::hash_map::RandomState::new();
+        let mut padded = Vec::with_capacity(bytes.len() + tag.len() + len + 2);
+        padded.extend_from_slice(bytes);
+        padded.extend_from_slice(tag);
+        for i in 0..len.div_ceil(16) {
+            let mut word = random.hash_one(i);
+            for _ in 0..16.min(len - i * 16) {
+                padded.push(b"0123456789abcdef"[(word & 15) as usize]);
+                word >>= 4;
+            }
+        }
+        padded.extend_from_slice(b"\"}");
+        event.data = padded.into();
+        event
+    }
+    pub fn apply(&self, response: &mut Value) {
+        if let Some(fields) = &self.fields
+            && let Some(object) = response.as_object_mut()
+        {
+            object.extend(fields.as_object().expect("response fields").clone());
+        }
+    }
+}
+
 pub trait StreamEncoder: Send {
+    fn set_response_context(&mut self, _context: ResponseContext) {}
     fn asynchronous(&self) -> bool {
         false
     }

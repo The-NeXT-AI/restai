@@ -28,6 +28,7 @@ fn funded_config(url: &str, asr: bool, path: &std::path::Path) -> GatewayConfig 
     let mut access = access_policy("fixed-vendor-model");
     access.tenants[0].account_id = Some(42);
     access.accounting = Some(AccountingConfig {
+        reconciliation_file: None,
         prewarm_accounts: vec![42],
         journal: path.into(),
         accounts: vec![AccountConfig {
@@ -43,6 +44,7 @@ fn funded_config(url: &str, asr: bool, path: &std::path::Path) -> GatewayConfig 
         models: vec![],
         video_models: vec![],
         speech_models: vec![SpeechModelConfig {
+            tariff: None,
             route: "/speech".into(),
             pricing: Pricing {
                 model: "fixed-vendor-model".into(),
@@ -55,6 +57,7 @@ fn funded_config(url: &str, asr: bool, path: &std::path::Path) -> GatewayConfig 
                 minimum_units: 0,
             },
         }],
+        tariffs: Vec::new(),
         max_video_tasks: 10,
         max_pending: 32,
         batch_records: 16,
@@ -911,4 +914,193 @@ async fn configured_minimum_increment_precision_and_zero_price_settle_exactly() 
         stop(&restarted).await;
         assert_eq!(frozen(&j), expected_quanta);
     }
+}
+
+fn itemized_config(url: &str, path: &std::path::Path, asr: bool, profile: &str) -> GatewayConfig {
+    let mut c = funded_config(url, asr, path);
+    let policy = &mut Arc::make_mut(c.access.as_mut().unwrap())
+        .accounting
+        .as_mut()
+        .unwrap()
+        .speech_models[0];
+    let lane = |meter: &str, unit: &str, maximum: u64, amount: &str, per: u64| {
+        json!({
+            "id":meter,"meter":meter,"unit":unit,"maximum":maximum.to_string(),"minimum":"0",
+            "quantum":"1","scope":"request","maxAssets":1,
+            "rates":[{"when":{},"amount":amount,"per":per.to_string()}]
+        })
+    };
+    let components = match profile {
+        "speech-tokens" => vec![
+            lane("usage.input.tokens", "token", 200, "4", 1000000),
+            lane("usage.output.tokens", "token", 40, "8", 1000000),
+        ],
+        "asr-duration" => vec![lane(
+            "audio.input.duration",
+            "millisecond",
+            100000,
+            "0.001",
+            1000,
+        )],
+        _ => vec![lane("text.input.characters", "character", 100, "2", 10000)],
+    };
+    policy.pricing.per_unit.clear();
+    policy.tariff = Some(
+        serde_json::from_value(json!({
+            "version":7,"currency":"CNY","profile":profile,"components":components
+        }))
+        .unwrap(),
+    );
+    c
+}
+
+#[tokio::test]
+async fn itemized_speech_terminal_selects_one_sale_and_replays_token_proof() {
+    for (profile, duration, tokens, expected) in [
+        ("asr-duration", true, true, Some("12000000000000")),
+        ("asr-duration", false, true, None),
+        ("speech-tokens", true, true, Some("912000000000")),
+        ("speech-tokens", false, true, Some("912000000000")),
+        ("speech-tokens", true, false, None),
+    ] {
+        let j = Journal::new();
+        let (url, vendor) = mock(move |mut ws| async move {
+            let id = start(&mut ws, true).await;
+            let _ = next(&mut ws).await;
+            assert_eq!(json(&mut ws).await["header"]["action"], "finish-task");
+            let mut v = event(&id, "result-generated");
+            v["payload"] =
+                json!({"output":{"sentence":{"begin_time":0,"text":"hello","sentence_end":true}}});
+            send(&mut ws, v).await;
+            let mut terminal = event(&id, "task-finished");
+            let mut usage = if tokens {
+                json!({"input_tokens":180,"output_tokens":24,"total_tokens":204})
+            } else {
+                json!({})
+            };
+            if duration {
+                usage["duration"] = json!(12);
+            }
+            terminal["payload"]["usage"] = usage;
+            send(&mut ws, terminal).await;
+            let _ = ws.next().await;
+        })
+        .await;
+        let config = itemized_config(&url, &j.0, true, profile);
+        let g = build_funded(config.clone()).await;
+        let reply = g.handle(asr_request()).await;
+        let status = reply.status();
+        drop(body(reply).await);
+        let r = record(&g, &j).await;
+        let token_price = profile == "speech-tokens";
+        assert_eq!(status.is_success(), expected.is_some(), "{profile} {r}");
+        assert_eq!(r["charge_peta"].as_str(), expected, "{profile} {r}");
+        assert_eq!(r["reserved_tokens"], if token_price { 240 } else { 0 });
+        if expected.is_some() {
+            let s = &r["speech"]["statement"];
+            assert_eq!(s["profile"], profile);
+            assert_eq!(
+                s["lines"].as_array().unwrap().len(),
+                if token_price { 2 } else { 1 }
+            );
+            if token_price {
+                assert_eq!(r["usage"]["input"], 180);
+                assert_eq!(r["usage"]["output"], 24);
+            } else {
+                assert!(r["usage"]["input"].is_null());
+            }
+        } else {
+            assert_eq!(r["outcome"], "unknown");
+            assert!(r["speech"]["statement"].is_null());
+        }
+        vendor.await.unwrap();
+        stop(&g).await;
+        stop(&build_funded(config).await).await;
+        let wal = std::fs::read_to_string(&j.0).unwrap();
+        assert_eq!(
+            wal.lines()
+                .filter(|l| l.contains("\"event\":\"Batch\""))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn itemized_tts_uses_supplier_characters_and_refuses_duplicate_price() {
+    let j = Journal::new();
+    let (url, vendor) = mock(|mut ws| async move {
+        let id = start(&mut ws, false).await;
+        tts_input(&mut ws, &id).await;
+        finish_tts(&mut ws, &id, json!(7)).await;
+    })
+    .await;
+    let c = itemized_config(&url, &j.0, false, "tts-characters");
+    let mut conflicting = c.clone();
+    Arc::make_mut(conflicting.access.as_mut().unwrap())
+        .accounting
+        .as_mut()
+        .unwrap()
+        .speech_models[0]
+        .pricing
+        .per_unit = "0.001".into();
+    assert!(try_build(conflicting).await.is_err());
+    let g = build_funded(c.clone()).await;
+    let r = g.handle(authorized()).await;
+    assert_eq!(r.status(), 200);
+    drop(body(r).await);
+    let r = record(&g, &j).await;
+    assert_eq!(r["speech"]["statement"]["lines"][0]["actualQuantity"], "7");
+    assert_eq!(r["charge_peta"], "1400000000000");
+    vendor.await.unwrap();
+    stop(&g).await;
+    let mut changed = c.clone();
+    let policy = &mut Arc::make_mut(changed.access.as_mut().unwrap())
+        .accounting
+        .as_mut()
+        .unwrap()
+        .speech_models[0];
+    policy.tariff.as_mut().unwrap().components[0].rates[0].amount = "3".into();
+    assert!(try_build(changed).await.is_err());
+    let wal = std::fs::read_to_string(&j.0).unwrap();
+    std::fs::write(
+        &j.0,
+        wal.replace("\"actualQuantity\":\"7\"", "\"actualQuantity\":\"6\""),
+    )
+    .unwrap();
+    assert!(try_build(c).await.is_err());
+}
+
+#[tokio::test]
+async fn itemized_tts_token_sale_does_not_add_character_fee() {
+    let j = Journal::new();
+    let (url, vendor) = mock(|mut ws| async move {
+        let id = start(&mut ws, false).await;
+        tts_input(&mut ws, &id).await;
+        ws.send(Message::Binary(Bytes::from_static(&[0, 1, 2, 3])))
+            .await
+            .unwrap();
+        let mut v = event(&id, "task-finished");
+        v["payload"]["usage"] =
+            json!({"characters":7,"input_tokens":10,"output_tokens":21,"total_tokens":31});
+        send(&mut ws, v).await;
+        let _ = ws.next().await;
+    })
+    .await;
+    let c = itemized_config(&url, &j.0, false, "speech-tokens");
+    let g = build_funded(c.clone()).await;
+    let reply = g.handle(authorized()).await;
+    assert_eq!(reply.status(), 200);
+    drop(body(reply).await);
+    let r = record(&g, &j).await;
+    assert_eq!(r["charge_peta"], "208000000000");
+    assert_eq!(r["usage"]["output"], 21);
+    assert_eq!(r["speech"]["usage"]["final_units"], 7);
+    assert_eq!(
+        r["speech"]["statement"]["lines"].as_array().unwrap().len(),
+        2
+    );
+    vendor.await.unwrap();
+    stop(&g).await;
+    stop(&build_funded(c).await).await;
 }

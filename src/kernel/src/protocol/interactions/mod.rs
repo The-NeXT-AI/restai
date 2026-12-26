@@ -147,10 +147,21 @@ pub fn stream_terminal(event: &Event) -> Result<bool> {
             }
             if !matches!(
                 v.at("interaction").at("status").as_str(),
-                Some("completed" | "requires_action" | "incomplete")
+                Some("completed" | "requires_action" | "requires_continuation" | "incomplete")
             ) {
                 return Err(Error::Protocol(
                     "Interactions terminal status mismatch".into(),
+                ));
+            }
+            let resource = v.at("interaction");
+            if resource.at("status") == "requires_continuation"
+                && resource
+                    .at("continuation_token")
+                    .as_str()
+                    .is_none_or(str::is_empty)
+            {
+                return Err(Error::Protocol(
+                    "Interactions continuation token missing".into(),
                 ));
             }
             return Ok(true);

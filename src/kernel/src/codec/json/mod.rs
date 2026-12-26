@@ -142,3 +142,27 @@ pub fn string_vec(value: Ref<'_>) -> Result<Vec<String>> {
         })
         .collect()
 }
+
+/// Check an unmaterialized JSON tree before any last-key-wins conversion.
+pub fn validate_unique(value: Ref<'_>) -> Result<()> {
+    fn check(v: crate::json::Ref<'_>, depth: usize) -> Result<()> {
+        if depth > 64 {
+            return Err(crate::Error::Invalid("JSON nesting limit".into()));
+        }
+        if let Some(object) = v.as_object() {
+            let mut seen = std::collections::HashSet::new();
+            for (key, value) in object.iter() {
+                if !seen.insert(key) {
+                    return Err(crate::Error::Invalid("duplicate JSON field".into()));
+                }
+                check(value, depth + 1)?;
+            }
+        } else if let Some(array) = v.as_array() {
+            for value in array.iter() {
+                check(value, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+    check(value, 0)
+}

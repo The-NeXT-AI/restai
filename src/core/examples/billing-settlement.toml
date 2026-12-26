@@ -1,0 +1,54 @@
+# Funded example for a local test upstream. Example rates and model caps only.
+listen = "127.0.0.1:8080"
+workers = 1
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:9090/v1/chat/completions"
+upstream_model = "client-model"
+
+[access]
+pepper_secret = "RESTAI_ACCESS_PEPPER"
+
+[[access.tenants]]
+id = 1
+account_id = 42
+max_reading = 32
+max_inflight = 16
+
+[[access.keys]]
+id = 7
+tenant_id = 1
+secret_ref = "RESTAI_CLIENT_SECRET"
+routes = ["/v1/chat/completions"]
+models = ["client-model"]
+
+[access.accounting]
+# For a migration keep the existing journal, account IDs and balances.
+journal = "billing-settlement.jsonl"
+prewarm_accounts = [42]
+
+[[access.accounting.accounts]]
+id = 42
+currency = "USD"
+initial_quanta = 1000000000
+grant_quanta = 100000000
+
+# Replaces the entry for this model in access.accounting.models.
+[[access.accounting.tariffs]]
+model = "client-model"
+protocol = "openai"
+max_input_tokens = 1024
+max_output_tokens = 32
+
+[access.accounting.tariffs.price]
+version = 2
+profile = "text-totals"
+currency = "USD"
+# Reserve 1,152,000 quanta. Input 3 and output 2 settle for 11,000 quanta.
+components = [
+  { id = "input", meter = "usage.input.tokens", unit = "token", minimum = "0", maximum = "1024", quantum = "1", scope = "request", maxAssets = 1, rates = [{ when = {}, amount = "1", per = "1000000" }] },
+  { id = "output", meter = "usage.output.tokens", unit = "token", minimum = "0", maximum = "32", quantum = "1", scope = "request", maxAssets = 1, rates = [{ when = {}, amount = "4", per = "1000000" }] }
+]

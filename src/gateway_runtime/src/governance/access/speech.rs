@@ -1,12 +1,17 @@
 //! Non-token speech holds use the same account/grant/completion WAL as HTTP tokens.
 use super::*;
-use crate::billing::speech::{Pricing, Unit, Usage};
+use crate::billing::{
+    rating::{Charge, Statement, Tariff, UsageFacts},
+    speech::{Pricing, Unit, Usage},
+};
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpeechModelConfig {
     pub route: String,
     pub pricing: Pricing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tariff: Option<Tariff>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,7 +19,97 @@ pub struct SpeechEvidence {
     pub policy: SpeechModelConfig,
     pub task_id: String,
     pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement: Option<Box<Statement>>,
 }
+impl SpeechModelConfig {
+    pub fn token_priced(&self) -> bool {
+        self.tariff
+            .as_ref()
+            .is_some_and(|t| t.profile == Profile::SpeechTokens)
+    }
+
+    pub(crate) fn has_terminal(&self, usage: &Usage) -> bool {
+        if self.token_priced() {
+            usage.terminal_tokens.is_some()
+        } else {
+            usage.complete
+        }
+    }
+
+    pub(super) fn token_bound(&self) -> Result<u64> {
+        let Some(t) = self.tariff.as_ref().filter(|_| self.token_priced()) else {
+            return Ok(0);
+        };
+        t.components.iter().try_fold(0u64, |sum, c| {
+            c.maximum
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| sum.checked_add(n))
+                .ok_or_else(|| Error::Config("speech token exposure overflow".into()))
+        })
+    }
+
+    pub(super) fn upper_bound(&self) -> Result<u128> {
+        let Some(t) = &self.tariff else {
+            return self.pricing.upper_bound();
+        };
+        let p = &self.pricing;
+        p.validate_limits()?;
+        let compiled = t.compile()?;
+        let invalid = || Error::Config("incompatible or duplicate speech price".into());
+        if !p.per_unit.is_empty()
+            || p.minimum_units != 0
+            || p.billing_increment != 1
+            || p.price_version != t.version
+            || p.currency != t.currency
+            || t.components
+                .iter()
+                .any(|c| c.max_assets != 1 || c.scope != "request")
+        {
+            return Err(invalid());
+        }
+        let exposure = match (t.profile, p.unit) {
+            (Profile::SpeechTokens, _) => {
+                self.token_bound()?;
+                return Ok(compiled.upper_bound_peta());
+            }
+            (Profile::AsrDuration, Unit::Seconds) => p.max_units * 1000,
+            (Profile::TtsCharacters, Unit::Characters) => p.max_units,
+            _ => return Err(invalid()),
+        };
+        if t.components[0]
+            .maximum
+            .parse::<u64>()
+            .map_err(|_| invalid())?
+            < exposure
+        {
+            return Err(invalid());
+        }
+        Ok(compiled.upper_bound_peta())
+    }
+
+    pub(super) fn settle(&self, usage: &Usage) -> Result<Charge> {
+        if usage
+            .observed_units
+            .is_some_and(|n| n > self.pricing.max_units)
+        {
+            return Err(Error::Protocol(
+                "supplier exceeded funded speech unit exposure".into(),
+            ));
+        }
+        match &self.tariff {
+            Some(t) => t
+                .compile()?
+                .settle(UsageFacts::Speech(self.pricing.unit, usage)),
+            None => Ok(Charge {
+                peta: usage.final_cost(&self.pricing)?,
+                statement: None,
+            }),
+        }
+    }
+}
+
 pub(crate) fn validate_models(a: &AccountingConfig) -> Result<()> {
     if a.speech_models.len() > 4096 || !a.speech_models.is_empty() && a.batch_records > 256 {
         return Err(Error::Config(
@@ -26,13 +121,13 @@ pub(crate) fn validate_models(a: &AccountingConfig) -> Result<()> {
     }
     let mut routes = std::collections::HashSet::new();
     for p in &a.speech_models {
-        p.pricing.validate()?;
+        let reserve = p.upper_bound()?;
         if !p.route.starts_with('/') || p.route.len() > 1024 || !routes.insert(&p.route) {
             return Err(Error::Config(
                 "invalid/duplicate speech billing route".into(),
             ));
         }
-        let reserve = p.pricing.upper_bound()?;
+
         if !a
             .accounts
             .iter()
@@ -95,11 +190,6 @@ impl Ticket {
             return Err(Rejection::Forbidden.error());
         }
         let key = &self.snapshot.keys[self.key];
-        if key.tenant.tokens.is_some() {
-            return Err(Error::Unsupported(
-                "speech units cannot use token TPM".into(),
-            ));
-        }
         if self.execution.is_none() {
             self.execution = Some(key.tenant.execution.acquire().map_err(Rejection::error)?);
         }
@@ -112,7 +202,13 @@ impl Ticket {
         task_id: &str,
         coverage_floor: u64,
     ) -> Result<()> {
+        if self.reservation.is_some() {
+            return Err(Rejection::InvalidRequest.error());
+        }
         self.admit_speech_connection(model)?;
+        if let Some((_, policy)) = policy {
+            self.hold_media_tokens(policy.token_bound()?)?;
+        }
         let key = &self.snapshot.keys[self.key];
         let Some(accounting) = &self.snapshot.shared.accounting else {
             return Ok(());
@@ -139,7 +235,7 @@ impl Ticket {
             return Err(Rejection::Forbidden.error());
         }
         let mut reservation = accounting
-            .reserve(account, policy.pricing.upper_bound()?, 0)
+            .reserve(account, policy.upper_bound()?, policy.token_bound()?)
             .map_err(Rejection::error)?;
         let record = reservation.record_mut();
         record.tenant_id = key.tenant.config.id;
@@ -149,6 +245,7 @@ impl Ticket {
         record.speech = Some(Box::new(SpeechEvidence {
             policy: policy.clone(),
             task_id: task_id.into(),
+            statement: None,
             usage: Usage {
                 coverage_floor,
                 ..Usage::default()
@@ -174,6 +271,21 @@ impl Ticket {
         Ok(())
     }
     pub(crate) fn speech_usage(&mut self, usage: &Usage) -> Result<()> {
+        if self.invalidated {
+            return Ok(());
+        }
+        if self.final_usage {
+            if self
+                .reservation
+                .as_mut()
+                .and_then(|r| r.record_mut().speech.as_deref())
+                .is_some_and(|e| &e.usage == usage)
+            {
+                return Ok(());
+            }
+            self.invalidate_usage();
+            return Err(Error::Protocol("conflicting terminal speech usage".into()));
+        }
         let result = self.speech_usage_inner(usage);
         if result.is_err() {
             self.invalidate_usage();
@@ -201,9 +313,25 @@ impl Ticket {
                 "supplier exceeded funded speech unit exposure".into(),
             ));
         }
-        if usage.complete {
-            let cost = usage.final_cost(&evidence.policy.pricing)?;
-            reservation.final_speech(cost).map_err(Rejection::error)?;
+        if evidence.policy.has_terminal(usage) {
+            let charge = evidence.policy.settle(usage)?;
+            let counts = if evidence.policy.token_priced() {
+                usage.terminal_tokens.map(|(i, o)| TokenCounts {
+                    input: Some(i),
+                    output: Some(o),
+                    ..TokenCounts::default()
+                })
+            } else {
+                None
+            };
+            if let Some(tokens) = counts {
+                self.usage.input_tokens = tokens.input;
+                self.usage.output_tokens = tokens.output;
+            }
+            evidence.statement = charge.statement;
+            reservation
+                .commit(counts, charge.peta)
+                .map_err(Rejection::error)?;
             self.final_usage = true;
         }
         Ok(())

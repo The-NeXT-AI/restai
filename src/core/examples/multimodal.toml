@@ -4,6 +4,33 @@ workers = 1
 max_request_bytes = 16777216
 max_response_bytes = 33554432
 
+[operation_defaults."/convert/speech"]
+voices = { alloy = "Kore" }
+
+[operation_defaults."/convert/embeddings"]
+input_type = "search_query"
+
+[[routes]]
+path = "/v1/responses/compact"
+client_protocol = "openai-response-compact"
+upstream_protocol = "openai-response-compact"
+upstream_url = "http://127.0.0.1:9090/v1/responses/compact"
+upstream_model = "mock-responses"
+
+[[routes]]
+path = "/convert/embeddings"
+client_protocol = "openai-embeddings"
+upstream_protocol = "cohere-embeddings"
+upstream_url = "http://127.0.0.1:9090/v2/embed"
+upstream_model = "mock-embed"
+
+[[routes]]
+path = "/convert/edits"
+client_protocol = "openai-image-edits"
+upstream_protocol = "gemini-images"
+upstream_url = "http://127.0.0.1:9090/v1beta/models/mock-image:generateContent"
+upstream_model = "mock-image"
+
 [[routes]]
 path = "/v1/responses"
 client_protocol = "openai-responses"
@@ -33,7 +60,7 @@ upstream_protocol = "openai-image-edits"
 upstream_url = "http://127.0.0.1:9090/v1/images/edits"
 upstream_model = "mock-images"
 
-# Requires explicit response_format=b64_json; parameters without exact mapping fail.
+# GPT Image defaults to base64. Imagen below is a local legacy mock.
 [[routes]]
 path = "/convert/images"
 client_protocol = "openai-images"
@@ -69,6 +96,7 @@ upstream_protocol = "openai-translations"
 upstream_url = "http://127.0.0.1:9090/v1/audio/translations"
 upstream_model = "mock-translation"
 
+# Legacy video mocks. The retired official endpoints must not be used here.
 # Resource authorization is the host's responsibility. Do not expose a shared
 # provider credential's IDs to unrelated tenants; Config.access fails closed.
 [[routes]]

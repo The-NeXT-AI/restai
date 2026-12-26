@@ -392,7 +392,14 @@ impl Decoder {
                 if let (Some(input), Some(output)) =
                     (self.billing.input_tokens, self.billing.output_tokens)
                 {
-                    out.push(Delta::Usage(Usage::new(input, output)));
+                    let mut usage = Usage::new(input, output);
+                    usage.cached_input = self.billing.cached_input_tokens;
+                    usage.reasoning_output = self
+                        .billing
+                        .metadata
+                        .get("interactions_usage")
+                        .and_then(|u| u["total_thought_tokens"].as_u64());
+                    out.push(Delta::Usage(usage));
                 }
                 out.extend([Delta::Finish(reason), Delta::End]);
                 Ok(out)
@@ -444,6 +451,7 @@ struct OutputStep {
     done: bool,
 }
 pub(super) struct Encoder {
+    created: u64,
     model: String,
     id: Option<String>,
     max: usize,
@@ -467,6 +475,7 @@ impl Encoder {
             tool_ids: BTreeSet::new(),
             text: None,
             thought: None,
+            created: crate::clock::now(),
             usage: None,
             reason: None,
             ended: false,
@@ -521,6 +530,14 @@ impl StreamEncoder for Encoder {
         }
         let mut out = Vec::new();
         match delta {
+            Delta::OpenaiMetadata(metadata) => {
+                if metadata.moderation.is_some() {
+                    return Err(Error::Unsupported("moderation results require an OpenAI client".into()));
+                }
+            }
+            Delta::TextWithLogprobs { .. } => {
+                return Err(Error::Unsupported("target cannot preserve token log probabilities".into()));
+            }
             Delta::Annotations(_) => {}
             Delta::ReasoningSignature(_)
             | Delta::RedactedThinking(_)
@@ -550,7 +567,8 @@ impl StreamEncoder for Encoder {
                 }
                 self.id = Some(id);
                 self.usage = Some(usage);
-                out.push(self.emit(json!({"event_type":"interaction.created","interaction":{"id":self.id,"model":self.model,"status":"in_progress"}}))?);
+                let timestamp = super::response::timestamp(self.created)?;
+                out.push(self.emit(json!({"event_type":"interaction.created","interaction":{"id":self.id,"model":self.model,"status":"in_progress","created":timestamp,"updated":timestamp}}))?);
             }
             Delta::Text(t) => {
                 self.close_thought(&mut out)?;
@@ -643,12 +661,10 @@ impl StreamEncoder for Encoder {
                     .reason
                     .ok_or_else(|| invalid("output end before finish"))?;
                 let mut resource = json!({"id":self.id,"model":self.model,"status":if reason == StopReason::ToolCalls { "requires_action" } else { "completed" }});
+                resource["created"] = json!(super::response::timestamp(self.created)?);
+                resource["updated"] = resource["created"].clone();
                 if let Some(u) = self.usage {
-                    let total = u
-                        .input
-                        .checked_add(u.output)
-                        .ok_or(Error::Limit("Interactions usage overflow"))?;
-                    resource["usage"] = json!({"total_input_tokens":u.input,"total_output_tokens":u.output,"total_tokens":total});
+                    resource["usage"] = super::response::wire_usage(u)?;
                 }
                 out.push(
                     self.emit(

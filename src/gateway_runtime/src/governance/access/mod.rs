@@ -1,6 +1,11 @@
 //! Immutable API-key snapshots, shared atomic admission and funded local escrow.
 pub(crate) mod accounting;
 mod config;
+mod decision;
+mod tariff;
+use crate::billing::rating::{Contract, Profile};
+pub use decision::DecisionLimits;
+pub use tariff::{FundedTariff, RatingEvidence};
 pub(crate) mod limits;
 mod realtime;
 pub(crate) mod speech;
@@ -142,6 +147,7 @@ pub(crate) struct SharedState {
     keys: Mutex<HashMap<u64, Arc<KeyState>>>,
     accounting: Option<Arc<Accounting>>,
     accounting_config: Option<AccountingConfig>,
+    root: Option<(PostgresLedger, [u8; 32])>,
     token_models: Vec<TokenModelConfig>,
 }
 struct Key {
@@ -159,8 +165,20 @@ struct ModelBinding {
     priced: Option<usize>,
 }
 struct Model {
-    config: ModelConfig,
-    price: Option<crate::kernel::CompiledPricing>,
+    config: TokenModelConfig,
+    price: Option<Contract>,
+    version: u64,
+    currency: String,
+    binding: Option<(String, String)>,
+    decision: Option<DecisionLimits>,
+}
+impl Model {
+    fn profile(&self) -> Option<Profile> {
+        match &self.price {
+            Some(Contract::Local(t)) => Some(t.profile()),
+            _ => None,
+        }
+    }
 }
 pub(crate) struct PreparedAccess {
     lane: usize,
@@ -185,12 +203,26 @@ impl std::ops::Deref for PreparedAccess {
 impl PreparedAccess {
     pub(crate) fn prepare(
         config: &AccessConfig,
+        backend: Option<&BillingBackend>,
         secrets: &ResolvedSecrets,
         slot: &Mutex<Option<Arc<SharedState>>>,
         lane: usize,
         routes: &[crate::config::Route],
     ) -> Result<Arc<Self>> {
         config.validate()?;
+        let database = match backend {
+            Some(BillingBackend::Postgres(db)) => Some((db.clone(), secrets.get(&db.url_secret)?)),
+            _ => None,
+        };
+        let root = database.as_ref().map(|(db, url)| {
+            (
+                db.clone(),
+                ring::digest::digest(&ring::digest::SHA256, url.as_bytes())
+                    .as_ref()
+                    .try_into()
+                    .expect("sha256"),
+            )
+        });
         let mut slot = slot
             .lock()
             .map_err(|_| Error::Config("access state poisoned".into()))?;
@@ -203,6 +235,7 @@ impl PreparedAccess {
                     .iter()
                     .any(|t| s.tenants.get(&t.id).is_none_or(|old| old.config != *t))
                 || s.accounting_config != config.accounting
+                || s.root != root
                 || s.token_models != config.token_models
             {
                 return Err(Error::Config("tenant limits/accounting root changes require a new instance; reload never resets debt".into()));
@@ -225,7 +258,7 @@ impl PreparedAccess {
             let accounting = config
                 .accounting
                 .as_ref()
-                .map(Accounting::start)
+                .map(|c| Accounting::start_with(c, database))
                 .transpose()?;
             Arc::new(SharedState {
                 compiled: Mutex::new(None),
@@ -248,6 +281,7 @@ impl PreparedAccess {
                 keys: Mutex::new(HashMap::new()),
                 accounting,
                 accounting_config: config.accounting.clone(),
+                root,
                 token_models: config.token_models.clone(),
             })
         };
@@ -397,8 +431,33 @@ impl PreparedAccess {
                     binding.priced = Some(models.len());
                 }
                 models.push(Model {
-                    config: c.clone(),
+                    config: TokenModelConfig {
+                        model: c.model.clone(),
+                        max_input_tokens: c.max_input_tokens,
+                        max_output_tokens: c.max_output_tokens,
+                    },
                     price: Some(c.pricing.compile()?),
+                    currency: c.pricing.currency.clone(),
+                    version: c.price_version,
+                    decision: None,
+                    binding: None,
+                });
+            }
+            for c in &a.tariffs {
+                if let Some(binding) = model_bindings.get_mut(&c.model) {
+                    binding.priced = Some(models.len());
+                }
+                models.push(Model {
+                    config: TokenModelConfig {
+                        model: c.model.clone(),
+                        max_input_tokens: c.max_input_tokens,
+                        max_output_tokens: c.max_output_tokens,
+                    },
+                    price: Some(c.compile()?),
+                    currency: c.price.currency.clone(),
+                    version: c.price.version,
+                    decision: c.decision.clone(),
+                    binding: Some((c.protocol.clone(), c.upstream().into())),
                 });
             }
         }
@@ -415,24 +474,11 @@ impl PreparedAccess {
                 binding.priced = Some(models.len());
             }
             models.push(Model {
-                config: ModelConfig {
-                    model: c.model.clone(),
-                    price_version: 0,
-                    max_input_tokens: c.max_input_tokens,
-                    max_output_tokens: c.max_output_tokens,
-                    pricing: crate::kernel::Pricing {
-                        currency: "QUOTA".into(),
-                        input_per_million: Some("0".into()),
-                        output_per_million: Some("0".into()),
-                        cached_input_per_million: None,
-                        cache_creation_per_million: None,
-                        cache_writes: None,
-                        context_tiers: None,
-                        media_tiers: None,
-                        max_units: None,
-                        minimum_units: None,
-                    },
-                },
+                config: c.clone(),
+                version: 0,
+                currency: String::new(),
+                decision: None,
+                binding: None,
                 price: None,
             });
         }
@@ -447,6 +493,9 @@ impl PreparedAccess {
                                 b.priced.is_none()
                                     && !config.accounting.as_ref().is_some_and(|a| {
                                         a.video_models.iter().any(|m| m.pricing.model == *name)
+                                            || a.speech_models.iter().any(|m| {
+                                                m.token_priced() && m.pricing.model == *name
+                                            })
                                     })
                             })
                     })
@@ -568,7 +617,9 @@ impl PreparedAccess {
             model: None,
             usage: BillingRecord::default(),
             final_usage: false,
+            invalidated: false,
             output_cap: 0,
+            verified_input: None,
             dispatched: false,
         })
     }
@@ -593,7 +644,9 @@ pub(crate) struct Ticket {
     model: Option<usize>,
     usage: BillingRecord,
     final_usage: bool,
+    invalidated: bool,
     output_cap: u64,
+    pub(crate) verified_input: Option<u64>,
     dispatched: bool,
 }
 impl Ticket {
@@ -601,6 +654,23 @@ impl Ticket {
         self.snapshot.key_allows_model(self.key, model)
     }
 
+    /// Only verified token contracts participate in TPM. Asynchronous video
+    /// spends its maximum at dispatch and never reserves on a poll or replay.
+    pub(crate) fn hold_media_tokens(&mut self, tokens: u64) -> Result<()> {
+        if tokens == 0 {
+            return Ok(());
+        }
+        if self.token_hold.is_some() || self.dispatched {
+            return Err(Rejection::InvalidRequest.error());
+        }
+        if let Some(window) = &self.snapshot.keys[self.key].tenant.tokens {
+            let epoch = window
+                .reserve(self.snapshot.now(), tokens)
+                .map_err(Rejection::error)?;
+            self.token_hold = Some((epoch, tokens));
+        }
+        Ok(())
+    }
     pub(crate) fn admit_video(&mut self, model: &str) -> Result<(Arc<Accounting>, usize, u64)> {
         if !self.allows_model(model) {
             return Err(Rejection::Forbidden.error());
@@ -653,8 +723,10 @@ impl Ticket {
         protocol: &str,
         stream: bool,
     ) -> std::result::Result<(), Rejection> {
-        self.admit_inner(chain, model, None, stream, true, |v| {
-            crate::protocol::inspect_metered(protocol, v, stream, model)
+        self.admit_inner(model, None, protocol, true, |_| {
+            inspect_chain(chain, |v| {
+                crate::protocol::inspect_metered(protocol, v, stream, model)
+            })
         })
     }
     pub(crate) fn admit_with_adapter(
@@ -665,19 +737,36 @@ impl Ticket {
         adapter: &dyn crate::protocol::ProtocolAdapter,
         stream: bool,
     ) -> std::result::Result<(), Rejection> {
-        self.admit_inner(chain, model, metering_model, stream, true, |v| {
-            adapter.inspect_metered_request(v, stream, model)
+        let protocol = adapter.name();
+        self.admit_inner(model, metering_model, protocol, true, |m| {
+            inspect_chain(chain, |v| match m.profile() {
+                Some(Profile::Embedding) => tariff::embedding(protocol, v, stream, model),
+                Some(Profile::ModalityTokens) => {
+                    crate::protocol::inspect_modalities(protocol, v, stream, model)
+                }
+                Some(Profile::Jev | Profile::Clairic) => {
+                    Err(Error::Unsupported("decision request required".into()))
+                }
+                _ => adapter.inspect_metered_request(v, stream, model),
+            })
         })
     }
+
     fn admit_inner(
         &mut self,
-        chain: &crate::buffer::BufferChain,
         effective_model: &str,
         metering_model: Option<&str>,
-        _stream: bool,
+        protocol: &str,
         acquire_execution: bool,
-        inspect: impl Fn(crate::json::Ref<'_>) -> Result<crate::protocol::MeteredRequest>,
+        inspect: impl FnOnce(&Model) -> Result<crate::protocol::MeteredRequest>,
     ) -> std::result::Result<(), Rejection> {
+        if self.model.is_some()
+            || self.reservation.is_some()
+            || self.token_hold.is_some()
+            || self.dispatched
+        {
+            return Err(Rejection::InvalidRequest);
+        }
         let key = &self.snapshot.keys[self.key];
         let binding = *self
             .snapshot
@@ -695,7 +784,14 @@ impl Ticket {
         }
         let i = binding.priced.ok_or(Rejection::Forbidden)?;
         let m = &self.snapshot.models[i];
-        let facts = inspect_chain(chain, inspect).map_err(|_| Rejection::InvalidRequest)?;
+        if m.binding
+            .as_ref()
+            .is_some_and(|(p, up)| p != protocol || up != effective_model)
+        {
+            return Err(Rejection::Forbidden);
+        }
+        let profile = m.profile();
+        let facts = inspect(m).map_err(|_| Rejection::InvalidRequest)?;
         if !facts.model_matches {
             return Err(Rejection::InvalidRequest);
         }
@@ -704,12 +800,29 @@ impl Ticket {
         let output_cap = match facts.output_cap {
             Some(cap) if cap > 0 && cap <= m.config.max_output_tokens => cap,
             Some(_) => return Err(Rejection::InvalidRequest),
+            None if profile == Some(Profile::Embedding) => 0,
             None if m.config.max_output_tokens > 0 => m.config.max_output_tokens,
             None => return Err(Rejection::InvalidRequest),
         };
-        let tokens = m
-            .config
-            .max_input_tokens
+        let input = if matches!(
+            profile,
+            None | Some(
+                Profile::Text
+                    | Profile::TextTotals
+                    | Profile::TextCached
+                    | Profile::AnthropicTtl
+                    | Profile::ResponsesTtl
+                    | Profile::Deepseek
+            )
+        ) {
+            self.verified_input
+                .filter(|&n| n > 0 && n < m.config.max_input_tokens)
+        } else {
+            None
+        };
+        self.verified_input = input;
+        let input_cap = input.unwrap_or(m.config.max_input_tokens);
+        let tokens = input_cap
             .checked_add(output_cap)
             .ok_or(Rejection::InvalidRequest)?;
         if let Some(window) = &key.tenant.tokens {
@@ -726,19 +839,34 @@ impl Ticket {
                 .as_ref()
                 .and_then(|a| a.accounts.get(account))
                 .map(|a| a.currency.as_str())
-                != Some(m.config.pricing.currency.as_str())
+                != Some(m.currency.as_str())
             {
                 return Err(Rejection::Forbidden);
             }
-            let cost = price
-                .upper_bound(m.config.max_input_tokens, output_cap)
-                .map_err(|_| Rejection::Unavailable)?;
+            let cost = if input.is_some() {
+                price.text_upper_bound(input_cap, output_cap)
+            } else {
+                price.upper_bound(input_cap, output_cap)
+            }
+            .map_err(|_| Rejection::Unavailable)?;
             let mut reservation = accounting.reserve(account, cost, tokens)?;
             let record = reservation.record_mut();
             record.tenant_id = key.tenant.config.id;
             record.credential_id = key.id;
             record.model_index = i as u32;
-            record.price_version = m.config.price_version;
+            record.price_version = m.version;
+            record.funded_input = input.and_then(std::num::NonZeroU64::new);
+            if accounting.reconciliation_enabled() {
+                record.reconcile_output_cap = Some(output_cap);
+            }
+            if m.binding.is_some() {
+                record.rating = Some(Box::new(RatingEvidence {
+                    output_cap,
+                    details: None,
+                    modalities: None,
+                    statement: None,
+                }));
+            }
             self.reservation = Some(reservation);
         }
         self.model = Some(i);
@@ -760,7 +888,9 @@ impl Ticket {
             model: None,
             usage: BillingRecord::default(),
             final_usage: false,
+            invalidated: false,
             output_cap: 0,
+            verified_input: None,
             dispatched: false,
         }
     }
@@ -771,18 +901,30 @@ impl Ticket {
         metering_model: Option<&str>,
         adapter: &dyn crate::protocol::ProtocolAdapter,
     ) -> std::result::Result<(), Rejection> {
-        self.admit_inner(chain, model, metering_model, false, false, |v| {
-            adapter.inspect_metered_request(v, false, model)
+        self.admit_inner(model, metering_model, adapter.name(), false, |m| {
+            if m.decision.is_some() {
+                return Err(Error::Unsupported(
+                    "decision models cannot run chat tools".into(),
+                ));
+            }
+            inspect_chain(chain, |v| adapter.inspect_metered_request(v, false, model))
         })
     }
     pub(crate) fn dispatched(&mut self) {
+        if self.dispatched {
+            return;
+        }
         self.dispatched = true;
         if let Some(r) = &mut self.reservation {
             r.dispatched();
         }
     }
+    pub(crate) fn correlation(&self) -> Option<String> {
+        self.reservation.as_ref()?.correlation()
+    }
     pub(crate) fn invalidate_usage(&mut self) {
         self.final_usage = false;
+        self.invalidated = true;
         if let Some(r) = &mut self.reservation {
             let record = r.record_mut();
             record.outcome = if self.dispatched {
@@ -791,7 +933,15 @@ impl Ticket {
                 Outcome::Unsent
             };
             record.charge_peta = None;
+            if let Some(e) = &mut record.rating {
+                e.statement = None;
+            }
+            if let Some(e) = &mut record.realtime {
+                e.complete = false;
+            }
             if let Some(e) = &mut record.speech {
+                record.usage = TokenCounts::default();
+                e.statement = None;
                 e.usage.complete = false;
                 e.usage.final_units = None;
             }
@@ -805,45 +955,74 @@ impl Ticket {
         result
     }
     fn observe_inner(&mut self, r: &BillingRecord, complete: bool) -> Result<()> {
+        if self.invalidated {
+            return Ok(());
+        }
         if let Some(i) = self.model {
             let m = &self.snapshot.models[i];
-            if [
-                (self.usage.input_tokens, r.input_tokens),
-                (self.usage.output_tokens, r.output_tokens),
-                (self.usage.cached_input_tokens, r.cached_input_tokens),
-                (
-                    self.usage.cache_creation_input_tokens,
-                    r.cache_creation_input_tokens,
-                ),
-            ]
-            .iter()
-            .any(|(a, b)| matches!((a,b),(Some(a),Some(b))if b<a))
-            {
+            if self.final_usage {
+                if &self.usage == r {
+                    return Ok(());
+                }
+                return Err(Error::Protocol("conflicting terminal usage".into()));
+            }
+            if self.usage.regresses(r) {
                 return Err(Error::Protocol("upstream usage regressed".into()));
             }
-            self.usage = r.clone();
-            if let Some(reservation) = &mut self.reservation {
-                reservation.record_mut().usage = TokenCounts::from_record(r);
-            }
             if r.input_tokens
-                .is_some_and(|n| n > m.config.max_input_tokens)
+                .is_some_and(|n| n > self.verified_input.unwrap_or(m.config.max_input_tokens))
                 || r.output_tokens.is_some_and(|n| n > self.output_cap)
             {
                 return Err(Error::Protocol(
                     "provider violated funded token upper bound".into(),
                 ));
             }
+            if r.provider_details.as_ref().is_some_and(|d| d.invalid)
+                && self
+                    .reservation
+                    .as_ref()
+                    .is_some_and(Reservation::reconciliation_bound)
+            {
+                // Invalid progress cannot raise the lower bound of a later receipt.
+                self.invalidate_usage();
+                return Ok(());
+            }
+            self.usage = r.clone();
+            if let Some(reservation) = &mut self.reservation {
+                let record = reservation.record_mut();
+                record.usage = TokenCounts::from_record(r);
+                if let Some(e) = &mut record.rating {
+                    e.details = r.provider_details.clone();
+                    e.modalities = r.modality_usage.clone();
+                }
+            }
             if complete && r.input_tokens.is_some() && r.output_tokens.is_some() {
-                if let Some(price) = &m.price
-                    && let Some(cost) = price.cost(r)?
-                {
-                    self.reservation
+                if let Some(price) = &m.price {
+                    let reservation = self
+                        .reservation
                         .as_mut()
-                        .expect("funded reservation")
-                        .final_usage(TokenCounts::from_record(r), cost)
+                        .ok_or_else(|| Error::Protocol("missing funded reservation".into()))?;
+                    let ceiling = reservation.ceiling();
+                    let charge = price.settle(r, None, ceiling);
+                    // Insufficient strict evidence after dispatch is UNKNOWN.
+                    // Never try a legacy price or lose the accepted response.
+                    let charge = match charge {
+                        Ok(Some(c)) => c,
+                        _ if matches!(price, Contract::Local(_)) => {
+                            self.invalidated = true;
+                            return Ok(());
+                        }
+                        Ok(None) => return Ok(()),
+                        Err(e) => return Err(e),
+                    };
+                    reservation
+                        .final_usage(TokenCounts::from_record(r), charge.peta)
                         .map_err(|_| {
                             Error::Protocol("provider exceeded funded reservation".into())
                         })?;
+                    if let Some(e) = &mut reservation.record_mut().rating {
+                        e.statement = charge.statement;
+                    }
                 }
                 self.final_usage = true;
             }

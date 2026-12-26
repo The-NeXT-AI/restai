@@ -132,6 +132,13 @@ impl PreparedGateway {
                 secrets.push(key.as_str());
             }
             secrets.extend(authentication_secrets(&route.headers));
+            if let Some(keys) = route
+                .portal_channel
+                .as_ref()
+                .and_then(|c| c.key_pool.as_ref())
+            {
+                secrets.extend(keys.values());
+            }
             if relay && let Some(headers) = client_headers {
                 secrets.extend(authentication_secrets(headers));
             }

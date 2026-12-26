@@ -94,8 +94,13 @@ impl WebSocketConfig {
             {
                 return Err(fail("invalid/duplicate WebSocket model policy"));
             }
-            if p.protocol == Protocol::OpenaiLive {
-                return Err(fail("GPT-Live session duration cannot use a WebSocket token policy"));
+            if matches!(
+                p.protocol,
+                Protocol::OpenaiLive | Protocol::GeminiLiveInteractions
+            ) {
+                return Err(fail(
+                    "Live session duration cannot use a WebSocket token policy",
+                ));
             }
             if p.metered_plan.is_some() {
                 return Err(fail("v3 WebSocket plans require Portal funding"));
@@ -152,12 +157,17 @@ impl WebSocketConfig {
             }
             let mut url =
                 reqwest::Url::parse(&r.upstream_url).map_err(|_| fail("invalid WebSocket URL"))?;
-            if upstream_protocol == Protocol::OpenaiLive {
+            if matches!(
+                upstream_protocol,
+                Protocol::OpenaiLive | Protocol::GeminiLiveInteractions
+            ) {
                 if url.query().is_some() {
-                    return Err(fail("GPT-Live upstream WebSocket requires a URL without a query"));
+                    return Err(fail(
+                        "Live upstream WebSocket requires a URL without a query",
+                    ));
                 }
                 if c.portal.is_some() && !r.portal_models && !r.byok {
-                    return Err(fail("Portal GPT-Live routes require a BYOK channel"));
+                    return Err(fail("Portal Live routes require a BYOK channel"));
                 }
             }
             if dual {
@@ -200,8 +210,13 @@ impl WebSocketConfig {
                 let strict = access.accounting.is_some()
                     || access.tenants.iter().any(|t| t.tokens_per_minute.is_some());
                 if strict {
-                    if upstream_protocol == Protocol::OpenaiLive {
-                        return Err(fail("GPT-Live requires host-managed usage instead of local accounting or token TPM"));
+                    if matches!(
+                        upstream_protocol,
+                        Protocol::OpenaiLive | Protocol::GeminiLiveInteractions
+                    ) {
+                        return Err(fail(
+                            "Live requires host-managed usage instead of local accounting or token TPM",
+                        ));
                     }
                     let policy = self
                         .policy(

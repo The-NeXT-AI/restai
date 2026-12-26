@@ -10,6 +10,9 @@ pub struct ObservabilityConfig {
     pub trace_context: bool,
     /// Parse trusted usage even without accounting. Off preserves opaque paths.
     pub usage: bool,
+    /// Versioned itemized shadow prices. Never used for admission or settlement.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub billing: Vec<super::BillingBinding>,
     /// Supplier cost estimates for static JSON operation routes, never tenant charges.
     pub operation_prices: Vec<OperationPrice>,
     /// Opt-in; default readiness does not fail just because one model is down.
@@ -28,6 +31,7 @@ impl Default for ObservabilityConfig {
             enabled: false,
             trace_context: false,
             usage: false,
+            billing: Vec::new(),
             operation_prices: Vec::new(),
             readiness_requires_deployments: false,
             metrics_path: None,
@@ -49,6 +53,7 @@ pub struct OperationPrice {
 
 impl ObservabilityConfig {
     pub(crate) fn validate_prices(&self, registry: &crate::plugin::Registry) -> Result<()> {
+        self.prepare_billing(registry)?;
         if self.operation_prices.len() > 4096 || (!self.operation_prices.is_empty() && !self.usage)
         {
             return Err(Error::Config(
@@ -110,6 +115,7 @@ impl ObservabilityConfig {
         }
         if self.metrics_key_env.as_ref().is_some_and(|key| {
             c.gateway_api_key_env.as_ref() == Some(key)
+                || c.billing_backend.as_ref().and_then(|b| b.secret()) == Some(key)
                 || c.portal
                     .as_ref()
                     .is_some_and(|p| &p.service_token_env == key)

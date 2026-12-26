@@ -117,7 +117,13 @@ impl ResolvedSecrets {
             .iter()
             .filter_map(|d| d.api_key_env.as_ref())
             .chain(config.observability.metrics_key_env.iter())
-            .chain(config.live_webrtc.iter().flat_map(|live| live.secret_refs()))
+            .chain(config.billing_backend.as_ref().and_then(|b| b.secret()))
+            .chain(
+                config
+                    .live_webrtc
+                    .iter()
+                    .flat_map(|live| live.secret_refs()),
+            )
             .chain(config.federation.iter().flat_map(|f| f.secret_refs()))
             .chain(
                 config
@@ -174,7 +180,13 @@ impl ResolvedSecrets {
                     .filter_map(|d| d.api_key_env.as_ref()),
             )
             .chain(config.observability.metrics_key_env.iter())
-            .chain(config.live_webrtc.iter().flat_map(|live| live.secret_refs()))
+            .chain(config.billing_backend.as_ref().and_then(|b| b.secret()))
+            .chain(
+                config
+                    .live_webrtc
+                    .iter()
+                    .flat_map(|live| live.secret_refs()),
+            )
             .chain(config.federation.iter().flat_map(|f| f.secret_refs()))
             .chain(
                 config

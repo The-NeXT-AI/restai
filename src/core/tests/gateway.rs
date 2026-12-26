@@ -263,15 +263,18 @@ async fn request_fields_forward_and_drop_only_configured_fields() {
         "chat_template_kwargs":{"enable_thinking":false}
     });
     let http = client();
-    for (threshold, enabled, hook) in [
-        (1, false, false),
-        (1, true, false),
-        (8192, true, false),
-        (8192, true, true),
+    for (threshold, enabled, hook, strict) in [
+        (1, false, false, true),
+        (1, true, false, true),
+        (8192, true, false, true),
+        (8192, true, true, true),
+        (1, true, false, false),
+        (8192, true, true, false),
     ] {
         let mut config = config(&upstream.url, "anthropic", "openai");
         config.routes[0].path = "/v1/messages".into();
         config.json_offload_threshold_bytes = threshold;
+        config.strict_protocol_conversion = strict;
         if enabled {
             let parsed = restai_embed::GatewayConfig::from_toml(r#"
                 [request_fields."/v1/messages"]
@@ -320,14 +323,15 @@ async fn request_fields_forward_and_drop_only_configured_fields() {
         let mut unknown = payload.clone();
         unknown["not_configured"] = json!(42);
         let response = http.post(&url).json(&unknown).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(
-            response
-                .text()
-                .await
-                .unwrap()
-                .contains("field not_configured")
-        );
+        if strict {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(response.text().await.unwrap().contains("field not_configured"));
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            let out = observed.lock().unwrap().pop().unwrap();
+            assert!(out.get("not_configured").is_none());
+            assert_eq!(out["chat_template_kwargs"], payload["chat_template_kwargs"]);
+        }
 
         let mut collision = payload.clone();
         collision["output_config"] = json!({"effort":"high"});
@@ -929,7 +933,8 @@ async fn chat_cache_usage_survives_messages_and_responses_conversion() {
         let mut messages_usage = json!({
             "input_tokens":43 - cached.unwrap_or(0) - written.unwrap_or(0), "output_tokens":8
         });
-        let mut responses_usage = json!({"input_tokens":43,"output_tokens":8,"total_tokens":51});
+        let mut responses_usage = json!({"input_tokens":43,"output_tokens":8,"total_tokens":51,
+            "input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}});
         if let Some(cached) = cached {
             messages_usage["cache_read_input_tokens"] = json!(cached);
             responses_usage["input_tokens_details"]["cached_tokens"] = json!(cached);

@@ -30,8 +30,13 @@ impl PreparedGateway {
                     }
                     keyed
                         && r.portal_channel.as_ref().is_none_or(|c| c.available())
-                        && ticket
-                            .is_none_or(|t| t.allows_channel(r.authorization_model(model), r.byok))
+                        && ticket.is_none_or(|t| {
+                            t.allows_channel(r.authorization_model(model), r.byok)
+                                && t.allows_provider(
+                                    r.authorization_model(model),
+                                    r.portal_channel.as_deref(),
+                                )
+                        })
                 },
                 |target| match self.routes[target]
                     .upstream_admission

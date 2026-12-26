@@ -1,0 +1,1790 @@
+{
+  "date": "2026-12-23",
+  "base_commit": "e4b658016f5acae0078ccb8619880b5c6b83421e",
+  "scope": "工作树内置适配器及相关公开规范。包含官方 SDK 类型定义。仅文档下载与离线测试，未访问模型服务。",
+  "archive": "protocol-audit-2026-12-23.zip",
+  "files": 159,
+  "bytes": 158882011,
+  "adapters": {
+    "openai": [
+      "openai-chat",
+      "oa-chat-chunk",
+      "oa-chat-obj",
+      "oa-chat-chunk-obj",
+      "oa-cg",
+      "oa-errors",
+      "oa-caching"
+    ],
+    "openai-responses": [
+      "responses-create",
+      "openai-responses",
+      "oa-resp-obj",
+      "oa-resp-usage",
+      "oa-text-delta",
+      "oa-text-done",
+      "oa-compact",
+      "oa-compaction-guide",
+      "oa-steer",
+      "oa-caching"
+    ],
+    "anthropic": [
+      "anthropic-messages",
+      "anthropic-stream",
+      "a-version",
+      "a-change",
+      "a-updates",
+      "a-deprecations",
+      "a-56",
+      "a-migrate",
+      "a-thinking",
+      "a-cache",
+      "a-tool",
+      "a-stop",
+      "a-resume",
+      "a-citations",
+      "a-errors",
+      "a-batch",
+      "a-overview"
+    ],
+    "gemini": [
+      "gemini",
+      "google-discovery",
+      "g-thinking",
+      "g-thinking-x",
+      "g-sig-gc",
+      "g-function-calling",
+      "g-thought-signatures",
+      "g-errors",
+      "g-changelog"
+    ],
+    "gemini-interactions": [
+      "interactions",
+      "g-interactions",
+      "g-in-guide",
+      "g-omni"
+    ],
+    "openai-realtime": [
+      "oa-rtclient",
+      "oa-rtserver",
+      "oa-realtime-conversations-guide",
+      "oa-realtime-websocket-guide",
+      "oa-rt-usage",
+      "oa-rt-migration",
+      "oa-calls",
+      "oa-translating",
+      "oa-rt-asr"
+    ],
+    "openai-responses-ws": [
+      "oa-websocket-mode-guide",
+      "oa-resp-ws",
+      "oa-steer",
+      "openai-responses"
+    ],
+    "openai-live": [
+      "oa-live-ws",
+      "oa-live",
+      "oa-live-conv",
+      "oa-live-guide",
+      "oa-live-side",
+      "oa-live-rtc",
+      "oa-record",
+      "oa-fork",
+      "oa-live-model",
+      "oa-deprecations"
+    ],
+    "gemini-live": [
+      "g-live",
+      "g-live-guide",
+      "g-live-1",
+      "g-livex",
+      "g-changelog"
+    ],
+    "openai-response-get": [
+      "oa-get"
+    ],
+    "openai-response-delete": [
+      "oa-delete"
+    ],
+    "openai-response-cancel": [
+      "oa-cancel"
+    ],
+    "openai-response-input-items": [
+      "oa-items"
+    ],
+    "gemini-interaction-get": [
+      "interactions",
+      "g-interactions"
+    ],
+    "gemini-interaction-delete": [
+      "interactions",
+      "g-interactions"
+    ],
+    "gemini-interaction-cancel": [
+      "interactions",
+      "g-interactions"
+    ],
+    "openai-images": [
+      "openai-images",
+      "oa-image-generation-guide"
+    ],
+    "openai-image-edits": [
+      "oa-edits",
+      "oa-image-generation-guide",
+      "rfc7578"
+    ],
+    "gemini-images": [
+      "g-image-generation",
+      "g-image-gc",
+      "gemini"
+    ],
+    "imagen-images": [
+      "imagen",
+      "g-deprecations",
+      "g-image-gc"
+    ],
+    "openai-speech": [
+      "openai-speech",
+      "oa-saying",
+      "oa-voice",
+      "oa-deprecations"
+    ],
+    "gemini-speech": [
+      "speech",
+      "g-speech-gc",
+      "gemini"
+    ],
+    "openai-transcriptions": [
+      "oa-transcriptions",
+      "oa-speech-to-text-guide",
+      "oa-deprecations",
+      "rfc7578"
+    ],
+    "openai-translations": [
+      "oa-translations",
+      "oa-translating",
+      "oa-deprecations",
+      "rfc7578"
+    ],
+    "openai-videos": [
+      "openai-videos",
+      "oa-deprecations"
+    ],
+    "openai-video-get": [
+      "oa-vget",
+      "oa-deprecations"
+    ],
+    "openai-video-delete": [
+      "oa-vdelete",
+      "oa-deprecations"
+    ],
+    "openai-video-list": [
+      "oa-vlist",
+      "oa-deprecations"
+    ],
+    "openai-video-content": [
+      "oa-vcontent",
+      "oa-deprecations"
+    ],
+    "openai-video-remix": [
+      "oa-vremix",
+      "oa-deprecations"
+    ],
+    "veo-videos": [
+      "g-video",
+      "g-deprecations",
+      "google-discovery",
+      "g-omni"
+    ],
+    "veo-video-get": [
+      "g-video",
+      "g-deprecations",
+      "google-discovery",
+      "g-omni"
+    ],
+    "openai-embeddings": [
+      "openai-embeddings"
+    ],
+    "cohere-embeddings": [
+      "cohere-embed"
+    ],
+    "cohere-rerank": [
+      "cohere-rerank"
+    ],
+    "dashscope-embeddings": [
+      "ds-mm",
+      "ds-embed"
+    ],
+    "dashscope-rerank": [
+      "ds-rerank"
+    ],
+    "dashscope-asr-ws": [
+      "ds-asr",
+      "ds-asr-client",
+      "ds-asr-server",
+      "ds-message-client",
+      "ds-message-server"
+    ],
+    "dashscope-tts-ws": [
+      "ds-tts",
+      "ds-tts-client",
+      "ds-tts-server"
+    ],
+    "typesafe-systemone": [
+      "ts",
+      "ts-models"
+    ],
+    "cloudflare-clairic": [
+      "cf",
+      "cf-flash"
+    ],
+    "s3-audio-upload": [
+      "aws-put",
+      "aws-get",
+      "aws-mpu",
+      "aws-v4",
+      "aws-presign"
+    ]
+  },
+  "related": {
+    "model_catalog": [
+      "oa-models",
+      "oa-model",
+      "a-models",
+      "g-models",
+      "ts-models"
+    ],
+    "token_counting": [
+      "oa-count",
+      "a-count",
+      "g-count",
+      "interactions"
+    ],
+    "version_tracking": [
+      "oa-updates",
+      "oa-deprecations",
+      "g-index",
+      "g-deprecations",
+      "a-updates",
+      "g-decide",
+      "g-embedding"
+    ],
+    "provider_examples": [
+      "deepseek",
+      "kimi",
+      "glm",
+      "minimax",
+      "ds-resp",
+      "ds-reasoning",
+      "ds-openai",
+      "or-chat",
+      "or-sse",
+      "or-reasoning",
+      "or-usage"
+    ],
+    "mcp": [
+      "mcp-index",
+      "mcp-life",
+      "mcp-schema",
+      "mcp-tools",
+      "mcp-http",
+      "mcp-stream",
+      "mcp-legacy"
+    ],
+    "transport": [
+      "sse",
+      "rfc6455",
+      "rfc7578",
+      "rfc9110",
+      "rfc1928",
+      "rfc1929"
+    ],
+    "observability": [
+      "otel",
+      "prometheus",
+      "tracecontext",
+      "rfc5424"
+    ]
+  },
+  "sources": [
+    {
+      "id": "a-56",
+      "url": "https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:44:42+00:00",
+      "bytes": 1587094,
+      "sha256": "7ab272e72596d9bd9f7d2c2ee9b9bce547d13fdbd384c07a06c3df90f315fb57",
+      "file": "sources/a-56.html"
+    },
+    {
+      "id": "a-batch",
+      "url": "https://platform.claude.com/docs/en/api/messages/batches/create",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:38:28+00:00",
+      "bytes": 1382830,
+      "sha256": "7c0dbe277309d06356cc6d07de6722454feab94ec55b8e067c60b23ec117b6b7",
+      "file": "sources/a-batch.html"
+    },
+    {
+      "id": "a-cache",
+      "url": "https://platform.claude.com/docs/en/build-with-claude/prompt-caching",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:41:59+00:00",
+      "bytes": 2250440,
+      "sha256": "f62b1da61e48180107c93fea2c7afe0779da11c8f33c325e4f4bad8e209628d2",
+      "file": "sources/a-cache.html"
+    },
+    {
+      "id": "a-change",
+      "url": "https://platform.claude.com/docs/en/api/migration-2026-10-21",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:44:44+00:00",
+      "bytes": 1527432,
+      "sha256": "e219f4fd01ccc6f4f4f62f5e4628a693a5394903eb5fd119dac4b5fa71577a0c",
+      "file": "sources/a-change.html"
+    },
+    {
+      "id": "a-citations",
+      "url": "https://platform.claude.com/docs/en/build-with-claude/citations",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:39:21+00:00",
+      "bytes": 1713173,
+      "sha256": "3af62af0003c6ec3620314f26e2387594708cb7ec239e2c2361f722bf6dd5bbf",
+      "file": "sources/a-citations.html"
+    },
+    {
+      "id": "a-count",
+      "url": "https://platform.claude.com/docs/en/api/messages/count_tokens",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:59+00:00",
+      "bytes": 1365461,
+      "sha256": "c1de73448ccccd8360d60c17d2593fef8047b85da1eabbaff72c51210006862d",
+      "file": "sources/a-count.html"
+    },
+    {
+      "id": "a-deprecations",
+      "url": "https://platform.claude.com/docs/en/about-claude/model-deprecations",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:44:06+00:00",
+      "bytes": 674018,
+      "sha256": "d4bcf374d82b96461d978a3704853df59f6e5dfbfda50f9887a481d769d9ecec",
+      "file": "sources/a-deprecations.html"
+    },
+    {
+      "id": "a-errors",
+      "url": "https://platform.claude.com/docs/en/api/errors",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:39:27+00:00",
+      "bytes": 1269781,
+      "sha256": "31f951e27dd3efdadbd539ec41665393ab3058e7df57d9dc47d8ce1f8f33fa95",
+      "file": "sources/a-errors.html"
+    },
+    {
+      "id": "a-migrate",
+      "url": "https://platform.claude.com/docs/en/about-claude/models/migration-guide",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:44:42+00:00",
+      "bytes": 528482,
+      "sha256": "260f788c59d018d1b07b7e2437111c638d452f2e8246e752b6b2e61cfccf4889",
+      "file": "sources/a-migrate.html"
+    },
+    {
+      "id": "a-models",
+      "url": "https://platform.claude.com/docs/en/api/models/list",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:39:27+00:00",
+      "bytes": 930124,
+      "sha256": "ad3ae2bab975a02920bbb2ae0fdf3eb13023d7b01e8784796862d55e9436f5db",
+      "file": "sources/a-models.html"
+    },
+    {
+      "id": "a-overview",
+      "url": "https://platform.claude.com/docs/en/api/overview",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:44:45+00:00",
+      "bytes": 879803,
+      "sha256": "0ef9f63b4ec31a257dcc50d6061850a80d83ebf069df14b931d027c08fc10549",
+      "file": "sources/a-overview.html"
+    },
+    {
+      "id": "a-resume",
+      "url": "https://platform.claude.com/docs/en/build-with-claude/resumption-responses",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:36:59+00:00",
+      "bytes": 634935,
+      "sha256": "368bab91dec042d2a152ac5fc753fe7ca64f66683bdb14c8621075b16131e3bb",
+      "file": "sources/a-resume.html"
+    },
+    {
+      "id": "a-stop",
+      "url": "https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:36:50+00:00",
+      "bytes": 2497730,
+      "sha256": "b0860732c4a73341f9f9f6fd5483f65178bf3c99affe2ad7bf3c04ebeea38397",
+      "file": "sources/a-stop.html"
+    },
+    {
+      "id": "a-thinking",
+      "url": "https://platform.claude.com/docs/en/build-with-claude/extended-thinking",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:35:00+00:00",
+      "bytes": 795131,
+      "sha256": "e3f2b55728f05a24db79d962bb076008fa04066c4a854676ccf08a38f9f8a3bf",
+      "file": "sources/a-thinking.html"
+    },
+    {
+      "id": "a-tool",
+      "url": "https://platform.claude.com/docs/en/agents-and-tools/tool-use/implement-tool-use",
+      "final_url": "https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:35:00+00:00",
+      "bytes": 1069045,
+      "sha256": "e98bb5604bf2343d4e67f185cfdfd904aca50f005fab22a0bb1353d604dd092d",
+      "file": "sources/a-tool.html"
+    },
+    {
+      "id": "a-updates",
+      "url": "https://platform.claude.com/docs/en/release-notes/api",
+      "final_url": "https://platform.claude.com/docs/en/release-notes/overview",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:55+00:00",
+      "bytes": 1410723,
+      "sha256": "e55e96e3e59c7c94e7f9633ef9c2abf7e94c7df704c3c77a8009e957096cd775",
+      "file": "sources/a-updates.html"
+    },
+    {
+      "id": "a-version",
+      "url": "https://platform.claude.com/docs/en/api/versioning",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:44:44+00:00",
+      "bytes": 795994,
+      "sha256": "ee7344158839e4e2bb57a6745bb30f14b9e26d3649e6126aff47c126cd23a2e6",
+      "file": "sources/a-version.html"
+    },
+    {
+      "id": "anthropic-messages",
+      "url": "https://platform.claude.com/docs/en/api/messages/create",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:21+00:00",
+      "bytes": 1649228,
+      "sha256": "f6a72e4843a7a43dad223047fbb5c94e60b88a5fdbc29c3da55ce82463e33364",
+      "file": "sources/anthropic-messages.html"
+    },
+    {
+      "id": "anthropic-stream",
+      "url": "https://platform.claude.com/docs/en/build-with-claude/streaming",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:21+00:00",
+      "bytes": 1386569,
+      "sha256": "bde85829f997d40782f5e4827b88d5af0ef4184016a554182aa9acda5da3cd34",
+      "file": "sources/anthropic-stream.html"
+    },
+    {
+      "id": "aws-get",
+      "url": "https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:55+00:00",
+      "bytes": 106034,
+      "sha256": "6882a89fc9670141873d898504709aefcf375e4800e299a27b53748d44dafcb4",
+      "file": "sources/aws-get.html"
+    },
+    {
+      "id": "aws-mpu",
+      "url": "https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:35:00+00:00",
+      "bytes": 81313,
+      "sha256": "0c579e63a3b80d70c3c311a2b891ca4b4dc161fd78cb0fa1460deb8b721b1ab8",
+      "file": "sources/aws-mpu.html"
+    },
+    {
+      "id": "aws-presign",
+      "url": "https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:36:59+00:00",
+      "bytes": 38206,
+      "sha256": "b825600438ea2868355871773d296f12cbd498b825ee5ddaa332901d6e67849f",
+      "file": "sources/aws-presign.html"
+    },
+    {
+      "id": "aws-put",
+      "url": "https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:59+00:00",
+      "bytes": 132207,
+      "sha256": "c571449dfc138195ac8d49dc43e46314de707dc7a61d4ee2cd8fe6a2215747f1",
+      "file": "sources/aws-put.html"
+    },
+    {
+      "id": "aws-v4",
+      "url": "https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-query-string-auth.html",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:36:59+00:00",
+      "bytes": 34333,
+      "sha256": "5dfa3493a16aaab8fd972a9feb49ec90df55ddc763f939d8bbac30213a776f46",
+      "file": "sources/aws-v4.html"
+    },
+    {
+      "id": "cf",
+      "url": "https://developers.cloudflare.com/workers-ai/models/clairic/",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:58+00:00",
+      "bytes": 222380,
+      "sha256": "0a370f8366dd793176c2775f760a062d17aca1663cb63a40066516c47db7b7bd",
+      "file": "sources/cf.html"
+    },
+    {
+      "id": "cf-flash",
+      "url": "https://developers.cloudflare.com/workers-ai/models/clairic-flash/",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:58+00:00",
+      "bytes": 213744,
+      "sha256": "99589175d29fa0e796199e993532855582d4a018fb34b6ec07e538da4cae37f4",
+      "file": "sources/cf-flash.html"
+    },
+    {
+      "id": "cohere-embed",
+      "url": "https://docs.cohere.com/v2/reference/embed",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:34+00:00",
+      "bytes": 1440605,
+      "sha256": "a11b93b6bd31d2dad340b5b329842c63170cfe66663ad6965d260c8c240125e2",
+      "file": "sources/cohere-embed.html"
+    },
+    {
+      "id": "cohere-rerank",
+      "url": "https://docs.cohere.com/v2/reference/rerank",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:36+00:00",
+      "bytes": 598710,
+      "sha256": "9a87e94bf50a56ada409e87ea1fb0a67c761be9ae020912fea3eded575686aef",
+      "file": "sources/cohere-rerank.html"
+    },
+    {
+      "id": "deepseek",
+      "url": "https://api-docs.deepseek.com/guides/thinking_mode/",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:50:34+00:00",
+      "bytes": 120818,
+      "sha256": "34b8c895e37e84b55fad7e13564ed6a32099d441f7c9ee022887389eee5321b3",
+      "file": "sources/deepseek.html"
+    },
+    {
+      "id": "ds-asr",
+      "url": "https://help.aliyun.com/zh/model-studio/websocket-for-paraformer-real-time-service",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:59+00:00",
+      "bytes": 78959,
+      "sha256": "84621f9311eb657b744b6a823e399455202c9c5230b4b8f8b160535e62b1766e",
+      "file": "sources/ds-asr.html"
+    },
+    {
+      "id": "ds-asr-client",
+      "url": "https://help.aliyun.com/zh/model-studio/paraformer-client-events",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:38:19+00:00",
+      "bytes": 65495,
+      "sha256": "d1497b615ed613bc2b69e2cacadbc70d3e4891e88af6a48ca7f56b456bd0b8e7",
+      "file": "sources/ds-asr-client.html"
+    },
+    {
+      "id": "ds-asr-server",
+      "url": "https://help.aliyun.com/zh/model-studio/paraformer-server-events",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:38:19+00:00",
+      "bytes": 64674,
+      "sha256": "73a5e07eded7afa6e4f11db5b940671b9a8d181d34422b800346fc0be014b561",
+      "file": "sources/ds-asr-server.html"
+    },
+    {
+      "id": "ds-embed",
+      "url": "https://help.aliyun.com/zh/model-studio/text-embedding-synchronous-api",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:50+00:00",
+      "bytes": 172071,
+      "sha256": "f7bf8c93b1a7d0cf68c29bebffec0485116122a58e69443c6e17ae057d6b82e8",
+      "file": "sources/ds-embed.html"
+    },
+    {
+      "id": "ds-message-client",
+      "url": "https://help.aliyun.com/zh/model-studio/qwen-asr-message-client-events",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:50:35+00:00",
+      "bytes": 124488,
+      "sha256": "37fa91e5fe9f5cc7970cec8a7e256e3147fbef6f676e3436bcdb5075cf7428fe",
+      "file": "sources/ds-message-client.html"
+    },
+    {
+      "id": "ds-message-server",
+      "url": "https://help.aliyun.com/zh/model-studio/qwen-asr-message-server-events",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:50:35+00:00",
+      "bytes": 103545,
+      "sha256": "301d8dc43f8ecb6b4fa21571a9ec2b9baf9ef176101f2389337c684c0eeb6655",
+      "file": "sources/ds-message-server.html"
+    },
+    {
+      "id": "ds-mm",
+      "url": "https://help.aliyun.com/zh/model-studio/multimodal-embedding-api-reference",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:36:42+00:00",
+      "bytes": 173672,
+      "sha256": "901d8d8ff181412618b8967dca8064a39c7b6771f5cb6385ae9ffe44645d0bc9",
+      "file": "sources/ds-mm.html"
+    },
+    {
+      "id": "ds-openai",
+      "url": "https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:38:19+00:00",
+      "bytes": 172768,
+      "sha256": "51d09d60d1e4430d9ae9567a2e693d74e2f7b05881a9464df7763006af73dbff",
+      "file": "sources/ds-openai.html"
+    },
+    {
+      "id": "ds-reasoning",
+      "url": "https://help.aliyun.com/zh/model-studio/deep-thinking",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:50:35+00:00",
+      "bytes": 267352,
+      "sha256": "df73533f8a71361206de9512a79c5253f85f8094f52c42505e7a9e2bcfc18854",
+      "file": "sources/ds-reasoning.html"
+    },
+    {
+      "id": "ds-rerank",
+      "url": "https://help.aliyun.com/zh/model-studio/text-rerank-api",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:50+00:00",
+      "bytes": 108920,
+      "sha256": "8f82e006abd8bba9fcf71aea112ad9dc741f6607c580015354717adf7529a28d",
+      "file": "sources/ds-rerank.html"
+    },
+    {
+      "id": "ds-resp",
+      "url": "https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-responses",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:50:35+00:00",
+      "bytes": 352149,
+      "sha256": "769a5dfba0a3d75870d419fdd07245e7c893af5d7462ff54a1bf05e711dffc94",
+      "file": "sources/ds-resp.html"
+    },
+    {
+      "id": "ds-tts",
+      "url": "https://help.aliyun.com/zh/model-studio/cosyvoice-websocket-api",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:50+00:00",
+      "bytes": 178249,
+      "sha256": "08f89508a70990ace66432ec7e869b75bc0ec273fe0dba0ed72466abef650dad",
+      "file": "sources/ds-tts.html"
+    },
+    {
+      "id": "ds-tts-client",
+      "url": "https://help.aliyun.com/zh/model-studio/cosyvoice-client-events",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:50+00:00",
+      "bytes": 108496,
+      "sha256": "eb7ab7f39a168bd675d1d2c54ff31bc2bf31fc59f6e6c390a27e6febaf1f840e",
+      "file": "sources/ds-tts-client.html"
+    },
+    {
+      "id": "ds-tts-server",
+      "url": "https://help.aliyun.com/zh/model-studio/cosyvoice-server-events",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:50+00:00",
+      "bytes": 99261,
+      "sha256": "01e2b0f9c6fbe62f2ee3d110df85e91d72a402f3a14eaaaae040c02465571385",
+      "file": "sources/ds-tts-server.html"
+    },
+    {
+      "id": "g-changelog",
+      "url": "https://ai.google.dev/gemini-api/docs/changelog",
+      "final_url": "https://aistudio.google.com/docs/changelog",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:57+00:00",
+      "bytes": 93237,
+      "sha256": "5c9741ca240d1b8fac160afef57e94edf4342760cbb11f14fd23e26d283d7d6c",
+      "file": "sources/g-changelog.md"
+    },
+    {
+      "id": "g-count",
+      "url": "https://aistudio.google.com/api-reference/tokens/count-tokens.md",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:36:47+00:00",
+      "bytes": 121845,
+      "sha256": "6565eb8947210cff7ac6fe269585d936707e956d229b1a896fc97961960c7aad",
+      "file": "sources/g-count.md"
+    },
+    {
+      "id": "g-decide",
+      "url": "https://aistudio.google.com/api-reference/decisions",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:44:03+00:00",
+      "bytes": 63349,
+      "sha256": "499fabadb3133e39654667461236932b0e5a87434a74b674448f452aa9143bb2",
+      "file": "sources/g-decide.md"
+    },
+    {
+      "id": "g-deprecations",
+      "url": "https://ai.google.dev/gemini-api/docs/deprecations",
+      "final_url": "https://aistudio.google.com/docs/deprecations",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:53+00:00",
+      "bytes": 28076,
+      "sha256": "0732d1dec76fa5ab8d81f130d71249c8fe61ac6932c09becc1700a19944f1d17",
+      "file": "sources/g-deprecations.md"
+    },
+    {
+      "id": "g-embedding",
+      "url": "https://ai.google.dev/api/embeddings",
+      "final_url": "https://aistudio.google.com/api-reference/embeddings",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:55+00:00",
+      "bytes": 31687,
+      "sha256": "69f87d6a4eeb15870a8fec206e879010b1d2ac7e495c5cb2657d5c1ee106fce0",
+      "file": "sources/g-embedding.md"
+    },
+    {
+      "id": "g-errors",
+      "url": "https://aistudio.google.com/docs/troubleshooting.md",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:42:00+00:00",
+      "bytes": 19423,
+      "sha256": "71b68cc6ad5b1e9a77106b15d79a458ac1aaa8b832bbf5ecdb3cbe2c6e715701",
+      "file": "sources/g-errors.md"
+    },
+    {
+      "id": "g-function-calling",
+      "url": "https://ai.google.dev/gemini-api/docs/function-calling",
+      "final_url": "https://aistudio.google.com/docs/function-calling",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:56+00:00",
+      "bytes": 159974,
+      "sha256": "d0c9e1ff1ca5f8ea92eb769789c2af8c75df646df7a2ef1e3be09bda1d4c1135",
+      "file": "sources/g-function-calling.md"
+    },
+    {
+      "id": "g-image-gc",
+      "url": "https://aistudio.google.com/docs/image-generation.md?generate-content=true",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:36:54+00:00",
+      "bytes": 198675,
+      "sha256": "bb35da51615f653c47d04b30fd3dd2d55bd3d1750bbbd87048cb962650453c98",
+      "file": "sources/g-image-gc.md"
+    },
+    {
+      "id": "g-image-generation",
+      "url": "https://ai.google.dev/gemini-api/docs/image-generation",
+      "final_url": "https://aistudio.google.com/docs/image-generation",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:52+00:00",
+      "bytes": 357116,
+      "sha256": "6f66299b0a5e11f7499fcc87f78f3becf86b4ba4d41cc25844733ab6d62c6911",
+      "file": "sources/g-image-generation.md"
+    },
+    {
+      "id": "g-in-guide",
+      "url": "https://aistudio.google.com/docs/interactions-overview.md",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:41:57+00:00",
+      "bytes": 21209,
+      "sha256": "988bbe2bd77b0b72700e31dd7b30f5f014b03c8232058a5888e18c38602fffcb",
+      "file": "sources/g-in-guide.md"
+    },
+    {
+      "id": "g-index",
+      "url": "https://aistudio.google.com/llms.txt",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:53+00:00",
+      "bytes": 93043,
+      "sha256": "8210c15927e8550f9b357de75c62f1c35c98c155365e80bd24dc3c1e1eee9c16",
+      "file": "sources/g-index.txt"
+    },
+    {
+      "id": "g-interactions",
+      "url": "https://ai.google.dev/api/interactions-api",
+      "final_url": "https://aistudio.google.com/api-reference/interactions-api",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:55+00:00",
+      "bytes": 171072,
+      "sha256": "ef200f46925a5eee990e485bad6e59190b6caec21b47c38a89f7c7f9c035231f",
+      "file": "sources/g-interactions.md"
+    },
+    {
+      "id": "g-live",
+      "url": "https://ai.google.dev/api/live",
+      "final_url": "https://aistudio.google.com/api-reference/live",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:57+00:00",
+      "bytes": 31774,
+      "sha256": "fd66ef6ddb6a059c67fa72ac8095a8bf81f469f5ef732c3f2ceb969c67cee39c",
+      "file": "sources/g-live.md"
+    },
+    {
+      "id": "g-live-1",
+      "url": "https://aistudio.google.com/docs/models/gemini-live-1.md",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:38:28+00:00",
+      "bytes": 8860,
+      "sha256": "b83e8ff28d262226b8be5d9fb9ffc21473c377b8e6390c9eeccde25ababd2cd9",
+      "file": "sources/g-live-1.md"
+    },
+    {
+      "id": "g-live-guide",
+      "url": "https://ai.google.dev/gemini-api/docs/live-guide",
+      "final_url": "https://aistudio.google.com/docs/live-api/capabilities",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:57+00:00",
+      "bytes": 57516,
+      "sha256": "d2d7f7e92115a0e74170a7ed9abe32925a08c23fc5fcf3901b9dde5eb6d2feeb",
+      "file": "sources/g-live-guide.md"
+    },
+    {
+      "id": "g-livex",
+      "url": "https://aistudio.google.com/docs/live-api/live-interactions.md",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:36:45+00:00",
+      "bytes": 50782,
+      "sha256": "4e47e31dc7cd2528724dcccd9219d64c0d352fd43c95684eeef63d181b6dd065",
+      "file": "sources/g-livex.md"
+    },
+    {
+      "id": "g-models",
+      "url": "https://ai.google.dev/api/models",
+      "final_url": "https://aistudio.google.com/api-reference/models",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:39:32+00:00",
+      "bytes": 3654,
+      "sha256": "8c55cc1a77f77cce947b43cdfd4ed7d3d7bfb84951bfe98f8f3f7250cd91c1d7",
+      "file": "sources/g-models.md"
+    },
+    {
+      "id": "g-omni",
+      "url": "https://aistudio.google.com/docs/omni.md",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:36:50+00:00",
+      "bytes": 111869,
+      "sha256": "e7e534fd673ee29e0d81385bae290024561fea4437f23717a842dfb571620e81",
+      "file": "sources/g-omni.md"
+    },
+    {
+      "id": "g-sig-gc",
+      "url": "https://aistudio.google.com/docs/thought-signatures.md?generate-content=true",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:36:59+00:00",
+      "bytes": 24128,
+      "sha256": "9a61d4910a5702c26f7b4c9c54c1cba7d878a45bde10ec53b4143b0ec07ed20f",
+      "file": "sources/g-sig-gc.md"
+    },
+    {
+      "id": "g-speech-gc",
+      "url": "https://aistudio.google.com/docs/speech-generation.md?generate-content=true",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:36:58+00:00",
+      "bytes": 43085,
+      "sha256": "42be85ad1c1940cba760687a871cb8ccd9f4a3c08b451d53db008f48cd74b39e",
+      "file": "sources/g-speech-gc.md"
+    },
+    {
+      "id": "g-thinking",
+      "url": "https://aistudio.google.com/docs/thinking.md?generate-content=true",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:36:53+00:00",
+      "bytes": 39070,
+      "sha256": "ede535d7351d9e834fabae015b22ed7f2e3cf562fc0b5242d6db256f5a3f835f",
+      "file": "sources/g-thinking.md"
+    },
+    {
+      "id": "g-thinking-x",
+      "url": "https://aistudio.google.com/docs/whats-new-gemini-helium.md?generate-content=true",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:38:28+00:00",
+      "bytes": 24288,
+      "sha256": "ceaf7b4db13f7622efeea685fe4b84b1044e1c2b50105ef136539d3789360254",
+      "file": "sources/g-thinking-x.md"
+    },
+    {
+      "id": "g-thought-signatures",
+      "url": "https://ai.google.dev/gemini-api/docs/thought-signatures",
+      "final_url": "https://aistudio.google.com/docs/thought-signatures",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:55+00:00",
+      "bytes": 1314,
+      "sha256": "5e64a49359ea035da2416a2e3d5749d7e4c1a515fe98964b588e020ffd2f04ad",
+      "file": "sources/g-thought-signatures.md"
+    },
+    {
+      "id": "g-video",
+      "url": "https://ai.google.dev/gemini-api/docs/video",
+      "final_url": "https://aistudio.google.com/docs/video",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:51+00:00",
+      "bytes": 2270,
+      "sha256": "284d4d7fd52b2446a32e53187b6b9a1708476b2d7afd4031c56ef7d65153a125",
+      "file": "sources/g-video.md"
+    },
+    {
+      "id": "gemini",
+      "url": "https://ai.google.dev/api/generate-content",
+      "final_url": "https://aistudio.google.com/api-reference/generate-content",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:29+00:00",
+      "bytes": 90501,
+      "sha256": "05084ccd51ba3212bf3212652cfbc727305cfe021860b8ae52dd7bb42c06dafe",
+      "file": "sources/gemini.md"
+    },
+    {
+      "id": "glm",
+      "url": "https://docs.z.ai/guides/llm/glm-5.4",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:50:36+00:00",
+      "bytes": 155991,
+      "sha256": "70f36ab88acbd3896ff249298a281ce0b638214aeb19e046b84fd13686d2a9a3",
+      "file": "sources/glm.html"
+    },
+    {
+      "id": "google-discovery",
+      "url": "https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:29+00:00",
+      "bytes": 429878,
+      "sha256": "52da09cb5be7be2f57b3053a8a800952fbfd4f935eb6d2fcd6524cc07065a2a1",
+      "file": "sources/google-discovery.json"
+    },
+    {
+      "id": "imagen",
+      "url": "https://ai.google.dev/gemini-api/docs/imagen",
+      "final_url": "https://aistudio.google.com/docs/imagen",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:40+00:00",
+      "bytes": 1138,
+      "sha256": "7ee44cb8dcfce30976441ec28987382e6c72847229a6f7d25e415781b6dc2214",
+      "file": "sources/imagen.md"
+    },
+    {
+      "id": "interactions",
+      "url": "https://ai.google.dev/static/api/interactions.openapi.json",
+      "final_url": "https://aistudio.google.com/api-reference/interactions.openapi.json",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:35+00:00",
+      "bytes": 629554,
+      "sha256": "587623a2c6d1e84489a1aa2f435adc9ec0e2f6633f87e6b693d6a7a701b96328",
+      "file": "sources/interactions.json"
+    },
+    {
+      "id": "kimi",
+      "url": "https://platform.kimi.com/docs/api/chat",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:50:35+00:00",
+      "bytes": 795623,
+      "sha256": "19dde99d2c7fc5f796ea5815de550145d471c75808028f6324682838db2a78fc",
+      "file": "sources/kimi.html"
+    },
+    {
+      "id": "mcp-http",
+      "url": "https://modelcontextprotocol.io/specification/2026-07-28/basic/transports",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:09+00:00",
+      "bytes": 155423,
+      "sha256": "8d21b4a6722d1ac744639852313371fa316683d7fb0e412ebf99259671e809b8",
+      "file": "sources/mcp-http.html"
+    },
+    {
+      "id": "mcp-index",
+      "url": "https://modelcontextprotocol.io/specification/latest",
+      "final_url": "https://modelcontextprotocol.io/specification/2026-07-28",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:10+00:00",
+      "bytes": 168993,
+      "sha256": "767f5db07d8c17def860c5f26c95ff339c7f95bce64f9f17c680b6fae4776f25",
+      "file": "sources/mcp-index.html"
+    },
+    {
+      "id": "mcp-legacy",
+      "url": "https://modelcontextprotocol.io/specification/2025-11-25/basic/transports",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:09+00:00",
+      "bytes": 190378,
+      "sha256": "db054681814a3f8df95500b09a2bb12616e85f6117a9e62cb2c2b96149fb730d",
+      "file": "sources/mcp-legacy.html"
+    },
+    {
+      "id": "mcp-life",
+      "url": "https://modelcontextprotocol.io/specification/2026-07-28/basic/lifecycle",
+      "final_url": "https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:10+00:00",
+      "bytes": 196703,
+      "sha256": "1168351df778ad21e12d95a1a379c40ef8266c75d3bd208da95fc0f108d431d5",
+      "file": "sources/mcp-life.html"
+    },
+    {
+      "id": "mcp-schema",
+      "url": "https://modelcontextprotocol.io/specification/2026-07-28/schema",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:09+00:00",
+      "bytes": 1919240,
+      "sha256": "86adf8994d8260b08e2e790de7bc2884d151dad7347ecdb24cc0bb18f4d0db06",
+      "file": "sources/mcp-schema.html"
+    },
+    {
+      "id": "mcp-stream",
+      "url": "https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:44:39+00:00",
+      "bytes": 339488,
+      "sha256": "9cc91e961245464431868ebd2d2a75a4674ff2bb575aca5fb2757608b20cc7f9",
+      "file": "sources/mcp-stream.html"
+    },
+    {
+      "id": "mcp-tools",
+      "url": "https://modelcontextprotocol.io/specification/2026-07-28/server/tools",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:09+00:00",
+      "bytes": 513298,
+      "sha256": "21f9ebe4447e39822584a2cd2dea7d15443bbfeccadf7bb28d4ff825ec615efa",
+      "file": "sources/mcp-tools.html"
+    },
+    {
+      "id": "minimax",
+      "url": "https://platform.minimax.io/docs/guides/text-generation",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:50:37+00:00",
+      "bytes": 455278,
+      "sha256": "97f59cb08eaf1c7c9fcff516a7effaf343eb970fc2f53bc0fad57cc3d9d337f9",
+      "file": "sources/minimax.html"
+    },
+    {
+      "id": "oa-caching",
+      "url": "https://developers.openai.com/api/docs/guides/prompt-caching",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:41:59+00:00",
+      "bytes": 865630,
+      "sha256": "15be8da2c1ea0b376d42db04a44cb93cdb6bee8a739ea2d7d5d91c2c7960e381",
+      "file": "sources/oa-caching.html"
+    },
+    {
+      "id": "oa-calls",
+      "url": "https://developers.openai.com/api/reference/resources/realtime/subresources/calls/methods/create",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:37:08+00:00",
+      "bytes": 927654,
+      "sha256": "947d5e5d0bce71318b95ca8350f6e613528ae07fca340a27454d3d274f0b6360",
+      "file": "sources/oa-calls.html"
+    },
+    {
+      "id": "oa-cancel",
+      "url": "https://developers.openai.com/api/reference/resources/responses/methods/cancel",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:41+00:00",
+      "bytes": 9240400,
+      "sha256": "d9def36d6edd350c5dc6f96426131596187c3eeb5192964b68dc2436e800ea5c",
+      "file": "sources/oa-cancel.html"
+    },
+    {
+      "id": "oa-cg",
+      "url": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/retrieve",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:41:57+00:00",
+      "bytes": 766346,
+      "sha256": "6336bcfbf2ea7a7d7c58eca2b0c0f94560a09236e262cb6ce80a89f6396ea3c5",
+      "file": "sources/oa-cg.html"
+    },
+    {
+      "id": "oa-chat-chunk",
+      "url": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:38:24+00:00",
+      "bytes": 732527,
+      "sha256": "43607fe04aa46281f69234f4f7362e79a0c3cf71678be175376947d3e6162ecd",
+      "file": "sources/oa-chat-chunk.html"
+    },
+    {
+      "id": "oa-chat-chunk-obj",
+      "url": "https://raw.githubusercontent.com/openai/openai-python/main/src/openai/types/chat/chat_completion_chunk.py",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:37:07+00:00",
+      "bytes": 12822,
+      "sha256": "6a7cf5c38f379433d05f175ef0601ad0c94bacf5c64168e7ebd44b14d41f22b3",
+      "file": "sources/oa-chat-chunk-obj.py"
+    },
+    {
+      "id": "oa-chat-obj",
+      "url": "https://raw.githubusercontent.com/openai/openai-python/main/src/openai/types/chat/chat_completion.py",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:37:04+00:00",
+      "bytes": 8719,
+      "sha256": "c801b224200466b162fe896ca23801253625e97b63b030746a81e98da7b32de1",
+      "file": "sources/oa-chat-obj.py"
+    },
+    {
+      "id": "oa-compact",
+      "url": "https://developers.openai.com/api/reference/resources/responses/methods/compact",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:44+00:00",
+      "bytes": 13310639,
+      "sha256": "7f2043bd321eb6e9e50eb63842667aed8da3cfe080356d67e825edf8ac3f0f37",
+      "file": "sources/oa-compact.html"
+    },
+    {
+      "id": "oa-compaction-guide",
+      "url": "https://developers.openai.com/api/docs/guides/compaction",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:41:59+00:00",
+      "bytes": 700907,
+      "sha256": "da5c1de19ddb11afc53561820cf3132aa2444a8e6fd671cf3283b0399db452f1",
+      "file": "sources/oa-compaction-guide.html"
+    },
+    {
+      "id": "oa-count",
+      "url": "https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:42+00:00",
+      "bytes": 5554346,
+      "sha256": "325e3df5f2a14c4351089c0342544442817f3a3cc12e907019dee3215158498a",
+      "file": "sources/oa-count.html"
+    },
+    {
+      "id": "oa-delete",
+      "url": "https://developers.openai.com/api/reference/resources/responses/methods/delete",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:38+00:00",
+      "bytes": 574809,
+      "sha256": "99ba0d12f5b18ca97227faf5c1121b94fa1acbeb96a849590705d4e9a88d09b4",
+      "file": "sources/oa-delete.html"
+    },
+    {
+      "id": "oa-deprecations",
+      "url": "https://developers.openai.com/api/docs/deprecations",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:48+00:00",
+      "bytes": 461986,
+      "sha256": "ec63317d7e324a541a9f07faa4b3069d305426d9c56a6e05cbeb2b01bb9695ee",
+      "file": "sources/oa-deprecations.html"
+    },
+    {
+      "id": "oa-edits",
+      "url": "https://developers.openai.com/api/reference/resources/images/methods/edit",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:36+00:00",
+      "bytes": 774412,
+      "sha256": "7937c77cd8477d4616842bc48d9d81e274c3846d66cfdd3fe101e9b676d3da2c",
+      "file": "sources/oa-edits.html"
+    },
+    {
+      "id": "oa-errors",
+      "url": "https://developers.openai.com/api/docs/guides/error-codes",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:39:25+00:00",
+      "bytes": 512397,
+      "sha256": "e87f9ff544f1a28acef93630d0ee9bb4a65a52b690327b4de13ff37057847d3c",
+      "file": "sources/oa-errors.html"
+    },
+    {
+      "id": "oa-fork",
+      "url": "https://developers.openai.com/api/reference/resources/live/fork-websocket",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:41:59+00:00",
+      "bytes": 3679359,
+      "sha256": "6d71363a7afb78cba29bea81caaecd7b8c25187238a7f5a1d173e18014c1f32d",
+      "file": "sources/oa-fork.html"
+    },
+    {
+      "id": "oa-get",
+      "url": "https://developers.openai.com/api/reference/resources/responses/methods/retrieve",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:41+00:00",
+      "bytes": 9257417,
+      "sha256": "22d32db3fb1d8066eb07624d8c25cc620138db493d953fd21168aa7fd88b2106",
+      "file": "sources/oa-get.html"
+    },
+    {
+      "id": "oa-image-generation-guide",
+      "url": "https://developers.openai.com/api/docs/guides/image-generation",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:51+00:00",
+      "bytes": 1474428,
+      "sha256": "0bce83f61f69721229eac36e7f44f87d59ed825c64188c4809773dfdb2165ee2",
+      "file": "sources/oa-image-generation-guide.html"
+    },
+    {
+      "id": "oa-items",
+      "url": "https://developers.openai.com/api/reference/resources/responses/subresources/input_items/methods/list",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:42+00:00",
+      "bytes": 4463878,
+      "sha256": "f167746c3e1db1dfc774808a640529b04c32ed4a7540665af48baf4a014c6eb0",
+      "file": "sources/oa-items.html"
+    },
+    {
+      "id": "oa-live",
+      "url": "https://developers.openai.com/api/reference/resources/live/subresources/sessions/methods/create",
+      "final_url": "https://developers.openai.com/api/reference/resources/live/methods/create",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:47+00:00",
+      "bytes": 1523268,
+      "sha256": "621106d778c2f0575f1f20feecd3751dff9ff3a0a363afd4f31aeebebf68cffd",
+      "file": "sources/oa-live.html"
+    },
+    {
+      "id": "oa-live-conv",
+      "url": "https://developers.openai.com/api/docs/guides/live-conversations",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:51+00:00",
+      "bytes": 717807,
+      "sha256": "4ff2d92559a692f9a7d664e1d1ce2616c86aed7d0cffb56e34ba2bb6c9d11fee",
+      "file": "sources/oa-live-conv.html"
+    },
+    {
+      "id": "oa-live-guide",
+      "url": "https://developers.openai.com/api/docs/guides/live",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:49+00:00",
+      "bytes": 414823,
+      "sha256": "dee6d9143ea417805d98a29c9b15e23e8f273c7b181da37c3413b3c4507164a3",
+      "file": "sources/oa-live-guide.html"
+    },
+    {
+      "id": "oa-live-model",
+      "url": "https://developers.openai.com/api/docs/models/gpt-live-1",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:41:59+00:00",
+      "bytes": 473480,
+      "sha256": "040d78bae367d9603db67fd1de414a72dc61a8c8a6e2afcad7f2dfeefaae5718",
+      "file": "sources/oa-live-model.html"
+    },
+    {
+      "id": "oa-live-rtc",
+      "url": "https://developers.openai.com/api/docs/guides/voice-webrtc",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:53+00:00",
+      "bytes": 1013815,
+      "sha256": "60be84a470a443fe6427852f7e1d345ce198479831f75528410d0e4b20ff6797",
+      "file": "sources/oa-live-rtc.html"
+    },
+    {
+      "id": "oa-live-side",
+      "url": "https://developers.openai.com/api/reference/resources/live/sideband-websocket",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:37:08+00:00",
+      "bytes": 3668801,
+      "sha256": "02323ff22e1ceec4f65fcbefe028920de75aef3461b9188ef8b99ac0f37811d0",
+      "file": "sources/oa-live-side.html"
+    },
+    {
+      "id": "oa-live-ws",
+      "url": "https://developers.openai.com/api/reference/resources/live/primary-websocket",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:52+00:00",
+      "bytes": 3681198,
+      "sha256": "891166f4b75f3cbff77d97280a2b38d45197ddc6dc39d8835da9b34d6c0aa397",
+      "file": "sources/oa-live-ws.html"
+    },
+    {
+      "id": "oa-model",
+      "url": "https://developers.openai.com/api/reference/resources/models/methods/retrieve",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:39:25+00:00",
+      "bytes": 591190,
+      "sha256": "3dcfffb671030b196f0e36362de5de58f3147a32ebd9e4be951d3fd337e2e1be",
+      "file": "sources/oa-model.html"
+    },
+    {
+      "id": "oa-models",
+      "url": "https://developers.openai.com/api/reference/resources/models/methods/list",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:41:56+00:00",
+      "bytes": 594449,
+      "sha256": "c3c91e1e58d89388f6a05fc7da06fff0e2d3cc88305c47df9e04b322c639a2ac",
+      "file": "sources/oa-models.html"
+    },
+    {
+      "id": "oa-realtime-conversations-guide",
+      "url": "https://developers.openai.com/api/docs/guides/realtime-conversations",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:47+00:00",
+      "bytes": 1162636,
+      "sha256": "3d2b35c88d0eb211a5a2fc91de0518e1aa3a3f1826876e88cabdac9b8396dfee",
+      "file": "sources/oa-realtime-conversations-guide.html"
+    },
+    {
+      "id": "oa-realtime-websocket-guide",
+      "url": "https://developers.openai.com/api/docs/guides/realtime-websocket",
+      "final_url": "https://developers.openai.com/api/docs/guides/voice-websockets?voice-api=realtime",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:49+00:00",
+      "bytes": 747300,
+      "sha256": "15b12a4253990cf47ba21d36944a49b50a7bb1165ecd52f70a0d72b852940e33",
+      "file": "sources/oa-realtime-websocket-guide.html"
+    },
+    {
+      "id": "oa-record",
+      "url": "https://developers.openai.com/api/reference/resources/live/subresources/sessions/methods/download_recording",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:41:58+00:00",
+      "bytes": 570171,
+      "sha256": "fad2760fb66cc12047bb4ea2bbbe981746a2a4a7f73bbc7b89e6e85739652cb6",
+      "file": "sources/oa-record.html"
+    },
+    {
+      "id": "oa-resp-obj",
+      "url": "https://raw.githubusercontent.com/openai/openai-python/main/src/openai/types/responses/response.py",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:37:04+00:00",
+      "bytes": 25357,
+      "sha256": "b3796a75f1af2725c18409f81a06e3a040e46f63a23c7c5acbe4a758044f5ff5",
+      "file": "sources/oa-resp-obj.py"
+    },
+    {
+      "id": "oa-resp-usage",
+      "url": "https://raw.githubusercontent.com/openai/openai-python/main/src/openai/types/responses/response_usage.py",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:37:04+00:00",
+      "bytes": 1728,
+      "sha256": "202f0ed5af03395319f28db230665599b294457bb9e8f9d6c6181da5b6bb3923",
+      "file": "sources/oa-resp-usage.py"
+    },
+    {
+      "id": "oa-resp-ws",
+      "url": "https://developers.openai.com/api/reference/resources/responses/websocket-events",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:39:24+00:00",
+      "bytes": 7336249,
+      "sha256": "0bf2f79cc919997e1ecdb190d6d3cc4c4f01c64836139f1be395a03534280c09",
+      "file": "sources/oa-resp-ws.html"
+    },
+    {
+      "id": "oa-rt-asr",
+      "url": "https://developers.openai.com/api/docs/guides/realtime-transcription",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:41:56+00:00",
+      "bytes": 904874,
+      "sha256": "31b8f736145cb082aba859f2edeffe1a51c8341ce55b54abcd7efdf6d40d5606",
+      "file": "sources/oa-rt-asr.html"
+    },
+    {
+      "id": "oa-rt-migration",
+      "url": "https://developers.openai.com/api/docs/guides/realtime",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:44:39+00:00",
+      "bytes": 434116,
+      "sha256": "15eaaa989e33f2cf24a9dafd77a7421d939e455f8197681b4b738cfbb65f45bd",
+      "file": "sources/oa-rt-migration.html"
+    },
+    {
+      "id": "oa-rt-usage",
+      "url": "https://developers.openai.com/api/docs/guides/realtime-costs",
+      "final_url": "https://developers.openai.com/api/docs/guides/voice-latency-cost?voice-api=realtime",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:39:26+00:00",
+      "bytes": 478018,
+      "sha256": "48c8bb0f7dbe058ecbef404cc890858b6adc2ca906aba14f0e8d80839046b6fe",
+      "file": "sources/oa-rt-usage.html"
+    },
+    {
+      "id": "oa-rtclient",
+      "url": "https://developers.openai.com/api/reference/resources/realtime/client-events",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:46+00:00",
+      "bytes": 1769714,
+      "sha256": "aec0a357e228dddf78c7e520aa0874be32da527053fd3c85ddb0b29389a51b64",
+      "file": "sources/oa-rtclient.html"
+    },
+    {
+      "id": "oa-rtserver",
+      "url": "https://developers.openai.com/api/reference/resources/realtime/server-events",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:47+00:00",
+      "bytes": 3857708,
+      "sha256": "5201321f273d0fb34ce3732bfbef505b65aeb8a11e7f0804a250ec7c3a7a21cf",
+      "file": "sources/oa-rtserver.html"
+    },
+    {
+      "id": "oa-saying",
+      "url": "https://developers.openai.com/api/docs/guides/text-to-speech",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:41:57+00:00",
+      "bytes": 493713,
+      "sha256": "8b22356795fd8b8922c55772ea883ece1a749174ea3b25f0e8105322b96abf88",
+      "file": "sources/oa-saying.html"
+    },
+    {
+      "id": "oa-speech-to-text-guide",
+      "url": "https://developers.openai.com/api/docs/guides/speech-to-text",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:48+00:00",
+      "bytes": 787775,
+      "sha256": "364ae67361443d49e1a62794e295609f2f571c30b04ae0b7f33383385d6695a4",
+      "file": "sources/oa-speech-to-text-guide.html"
+    },
+    {
+      "id": "oa-steer",
+      "url": "https://developers.openai.com/api/docs/guides/steering",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:39:20+00:00",
+      "bytes": 508051,
+      "sha256": "98bf282f9a58111cb31d888c36081803d1818e1b038a52398ae8e384220bcb2d",
+      "file": "sources/oa-steer.html"
+    },
+    {
+      "id": "oa-text-delta",
+      "url": "https://raw.githubusercontent.com/openai/openai-python/main/src/openai/types/responses/response_text_delta_event.py",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:37:04+00:00",
+      "bytes": 1695,
+      "sha256": "0156cf6ca22989f9e60cc450190bd39d7a7510d13d66430b31075a8aadff6a4a",
+      "file": "sources/oa-text-delta.py"
+    },
+    {
+      "id": "oa-text-done",
+      "url": "https://raw.githubusercontent.com/openai/openai-python/main/src/openai/types/responses/response_text_done_event.py",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:37:04+00:00",
+      "bytes": 1693,
+      "sha256": "71b4081ab6e339931b92aab9a91c8ebaf1520ab948ab2796a8ca5e256b71d3dd",
+      "file": "sources/oa-text-done.py"
+    },
+    {
+      "id": "oa-transcriptions",
+      "url": "https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:40+00:00",
+      "bytes": 791202,
+      "sha256": "ea45fa6946253eaf0c88279036ff1a31b359f1f3ed1aecb5606976dd1c57dcb5",
+      "file": "sources/oa-transcriptions.html"
+    },
+    {
+      "id": "oa-translating",
+      "url": "https://developers.openai.com/api/docs/guides/realtime-translation",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:41:56+00:00",
+      "bytes": 641011,
+      "sha256": "b83cb3fa68d96894c4bfd145c4394b568e25fd2056e53eeb0c0daed83880e740",
+      "file": "sources/oa-translating.html"
+    },
+    {
+      "id": "oa-translations",
+      "url": "https://developers.openai.com/api/reference/resources/audio/subresources/translations/methods/create",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:40+00:00",
+      "bytes": 609004,
+      "sha256": "e08e520584d930a89383afa10134b541dbe35f560ea0fd413a95424fbf5078ab",
+      "file": "sources/oa-translations.html"
+    },
+    {
+      "id": "oa-updates",
+      "url": "https://developers.openai.com/api/docs/changelog",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:53+00:00",
+      "bytes": 723352,
+      "sha256": "947b6925c73fd2825ab1e523f91870954afa8c08d10fd03d79f4489dce93cdcd",
+      "file": "sources/oa-updates.html"
+    },
+    {
+      "id": "oa-vcontent",
+      "url": "https://developers.openai.com/api/reference/resources/videos/methods/download_content",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:44+00:00",
+      "bytes": 570692,
+      "sha256": "ae6516d4a214ed7a93f669186363f34cdf90f158e0f7dd87b8ae65af968b2862",
+      "file": "sources/oa-vcontent.html"
+    },
+    {
+      "id": "oa-vdelete",
+      "url": "https://developers.openai.com/api/reference/resources/videos/methods/delete",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:44+00:00",
+      "bytes": 568725,
+      "sha256": "fcf2521264f403d43e9029a7f2c074c2bee05b868f660970c7bbec193044a8d9",
+      "file": "sources/oa-vdelete.html"
+    },
+    {
+      "id": "oa-vget",
+      "url": "https://developers.openai.com/api/reference/resources/videos/methods/retrieve",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:43+00:00",
+      "bytes": 626979,
+      "sha256": "a03bbd68c93856b82d5c0f833aba28a715a683e04842fcc78d083a2826d74def",
+      "file": "sources/oa-vget.html"
+    },
+    {
+      "id": "oa-vlist",
+      "url": "https://developers.openai.com/api/reference/resources/videos/methods/list",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:44+00:00",
+      "bytes": 636876,
+      "sha256": "98212169e6a6e8f527bf70948e2bee022025dec0b16fceca9f31231346173eda",
+      "file": "sources/oa-vlist.html"
+    },
+    {
+      "id": "oa-voice",
+      "url": "https://developers.openai.com/api/reference/resources/audio/subresources/voices/methods/create",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:44:03+00:00",
+      "bytes": 597217,
+      "sha256": "a0712edcc2becbdb82c5cc53f47895213c39042f6694fd2dabf331c4b95f01f3",
+      "file": "sources/oa-voice.html"
+    },
+    {
+      "id": "oa-vremix",
+      "url": "https://developers.openai.com/api/reference/resources/videos/methods/remix",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:45+00:00",
+      "bytes": 630491,
+      "sha256": "872f73d6cce3d1a075ba07d99fd8de3db8d4d473786d2a52626e3b047e8bb1e8",
+      "file": "sources/oa-vremix.html"
+    },
+    {
+      "id": "oa-websocket-mode-guide",
+      "url": "https://developers.openai.com/api/docs/guides/websocket-mode",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:46+00:00",
+      "bytes": 817537,
+      "sha256": "3e069bfc362fb5d626d27405e5958e374d71758135fa73720b7a6956a79270af",
+      "file": "sources/oa-websocket-mode-guide.html"
+    },
+    {
+      "id": "openai-chat",
+      "url": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:20+00:00",
+      "bytes": 1455281,
+      "sha256": "9c0b4d485febdd7f51898728d38c85e05f9e3b4de3cfaea5c214606c3ddbee1b",
+      "file": "sources/openai-chat.html"
+    },
+    {
+      "id": "openai-embeddings",
+      "url": "https://developers.openai.com/api/reference/resources/embeddings/methods/create",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:29+00:00",
+      "bytes": 611946,
+      "sha256": "eff88c2b321362b22727e05de811c872db0cb1fcba74b72bbaf26b290489592e",
+      "file": "sources/openai-embeddings.html"
+    },
+    {
+      "id": "openai-images",
+      "url": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:27+00:00",
+      "bytes": 734836,
+      "sha256": "e46507f6b89c7fc8290b9133d2193b700544f4121ef56d82eb610c53616bc3ee",
+      "file": "sources/openai-images.html"
+    },
+    {
+      "id": "openai-responses",
+      "url": "https://developers.openai.com/api/reference/resources/responses/streaming-events",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:20+00:00",
+      "bytes": 1575090,
+      "sha256": "94dc5d16508bec99079a390d4961d321f6a9bcbbcb562b980c3d8cbedaf69b5c",
+      "file": "sources/openai-responses.html"
+    },
+    {
+      "id": "openai-speech",
+      "url": "https://developers.openai.com/api/reference/resources/audio/subresources/speech/methods/create",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:27+00:00",
+      "bytes": 624245,
+      "sha256": "c716d8fe986e3cd262e34797b6ee8e56020c641d50065bad2af39d018a3f5cc8",
+      "file": "sources/openai-speech.html"
+    },
+    {
+      "id": "openai-videos",
+      "url": "https://developers.openai.com/api/reference/resources/videos/methods/create",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:31+00:00",
+      "bytes": 653877,
+      "sha256": "d7aa11682cdf5449275e063a1e6cb66b14b6182830d6690de114cc1976bdeb67",
+      "file": "sources/openai-videos.html"
+    },
+    {
+      "id": "or-chat",
+      "url": "https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request",
+      "final_url": "https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:18+00:00",
+      "bytes": 798354,
+      "sha256": "62873f19f18c1fd62451302573e46b4386cecdd55586cd1d46f77d684a0290f2",
+      "file": "sources/or-chat.html"
+    },
+    {
+      "id": "or-reasoning",
+      "url": "https://openrouter.ai/docs/guides/best-practices/reasoning-tokens",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:15+00:00",
+      "bytes": 764100,
+      "sha256": "a8ba75cbb9307573384e69c97a1ae74e0bdba5457e37486178a6da9c3493646b",
+      "file": "sources/or-reasoning.html"
+    },
+    {
+      "id": "or-sse",
+      "url": "https://openrouter.ai/docs/api/reference/streaming",
+      "final_url": "https://openrouter.ai/docs/api_reference/streaming",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:44:05+00:00",
+      "bytes": 1162839,
+      "sha256": "534ecba0b8a0d3992de96f1e06037815f97bdcad5cb52ea95512f79da961aef5",
+      "file": "sources/or-sse.html"
+    },
+    {
+      "id": "or-usage",
+      "url": "https://openrouter.ai/docs/api/api-reference/generations/get-request-&-usage-metadata-for-a-generation",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:44:39+00:00",
+      "bytes": 448958,
+      "sha256": "dede03dcc1b934d145aea810acb308144d21c977e2a1c74d38e8da38ffca2db7",
+      "file": "sources/or-usage.html"
+    },
+    {
+      "id": "otel",
+      "url": "https://opentelemetry.io/docs/specs/otlp/",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:11+00:00",
+      "bytes": 470407,
+      "sha256": "2dc075aa23bb2f35343987ff5f254839f315ed16ada254cdfa0175a5745afb56",
+      "file": "sources/otel.html"
+    },
+    {
+      "id": "prometheus",
+      "url": "https://prometheus.io/docs/instrumenting/exposition_formats/",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:12+00:00",
+      "bytes": 326836,
+      "sha256": "8ba13effd3c4e35d27a753539d52392903037796fe6eb63d8a1faa2bd35ce559",
+      "file": "sources/prometheus.html"
+    },
+    {
+      "id": "responses-create",
+      "url": "https://developers.openai.com/api/reference/resources/responses/methods/create",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:23+00:00",
+      "bytes": 18691009,
+      "sha256": "fc1651ec053701a4b49932146775ff6a658ed5330569beba42f70dd559abc5a4",
+      "file": "sources/responses-create.html"
+    },
+    {
+      "id": "rfc1928",
+      "url": "https://www.rfc-editor.org/rfc/rfc1928.txt",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:13+00:00",
+      "bytes": 19741,
+      "sha256": "ddc2916419a52bedae0fc7d0c051ea513e88c2b930dda27128982fb0c1d6fe2a",
+      "file": "sources/rfc1928.txt"
+    },
+    {
+      "id": "rfc1929",
+      "url": "https://www.rfc-editor.org/rfc/rfc1929.txt",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:14+00:00",
+      "bytes": 3568,
+      "sha256": "b023357f33b42ba1f3ae10b45ebfcc6dd7b6b13eba0743052b08ae3f7ae3581b",
+      "file": "sources/rfc1929.txt"
+    },
+    {
+      "id": "rfc5424",
+      "url": "https://www.rfc-editor.org/rfc/rfc5424.txt",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:14+00:00",
+      "bytes": 85162,
+      "sha256": "24d91f90a05d2536730ada929c296f45ae9cd72226e22b6775ad8c04cae37a53",
+      "file": "sources/rfc5424.txt"
+    },
+    {
+      "id": "rfc6455",
+      "url": "https://www.rfc-editor.org/rfc/rfc6455.txt",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:13+00:00",
+      "bytes": 162067,
+      "sha256": "765775326aee0ecca9b04bde3fd1f52932d498e33e34e428bd61b8a24da0fa3b",
+      "file": "sources/rfc6455.txt"
+    },
+    {
+      "id": "rfc7578",
+      "url": "https://www.rfc-editor.org/rfc/rfc7578.txt",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:15+00:00",
+      "bytes": 30240,
+      "sha256": "813277f91c6c65c9047da9e9a8f1f0c19c1fb4bb1aaeea944bcf3bbdcc2eef49",
+      "file": "sources/rfc7578.txt"
+    },
+    {
+      "id": "rfc9110",
+      "url": "https://www.rfc-editor.org/rfc/rfc9110.txt",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:13+00:00",
+      "bytes": 502941,
+      "sha256": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+      "file": "sources/rfc9110.txt"
+    },
+    {
+      "id": "speech",
+      "url": "https://ai.google.dev/gemini-api/docs/speech-generation",
+      "final_url": "https://aistudio.google.com/docs/speech-generation",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:37+00:00",
+      "bytes": 49458,
+      "sha256": "b6de0ab00f6d1094e77f1312ae47787c23b0179eb36dd0723688b6265dc77879",
+      "file": "sources/speech.md"
+    },
+    {
+      "id": "sse",
+      "url": "https://html.spec.whatwg.org/multipage/server-sent-events.html",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:13+00:00",
+      "bytes": 77270,
+      "sha256": "d8134a818e6feda0ea6243091e81a9a83539f7aaa9a6e67fa725ebe8cf8c15e0",
+      "file": "sources/sse.html"
+    },
+    {
+      "id": "tracecontext",
+      "url": "https://www.w3.org/TR/trace-context/",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:43:15+00:00",
+      "bytes": 100612,
+      "sha256": "9e7228d2a91c5aa4bef6e7f610366a2000274ee51699053e10c8ac3f0b8965be",
+      "file": "sources/tracecontext.html"
+    },
+    {
+      "id": "ts",
+      "url": "https://docs.typesafe.ai/api.md",
+      "final_url": "https://docs.typesafe.ai/api/system-one.md",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:34:57+00:00",
+      "bytes": 30137,
+      "sha256": "966a4990ee38e08727b1c2ae2135a1905c690ac1e3bb084919ff82b3cab0c532",
+      "file": "sources/ts.md"
+    },
+    {
+      "id": "ts-models",
+      "url": "https://docs.typesafe.ai/api/list-models.md",
+      "http": 200,
+      "fetched_utc": "2026-12-23T10:39:28+00:00",
+      "bytes": 6402,
+      "sha256": "a83bb884462c34e1832497a0535fb9bccd64f7a9e1b4b6890705bf354cb00c65",
+      "file": "sources/ts-models.md"
+    }
+  ],
+  "prior_review": {
+    "date": "2026-10-18",
+    "source_manifest": "src/kernel/tests/fixtures/protocol-conformance-sources.json",
+    "matched_urls": 16,
+    "changed_sha256": [
+      "anthropic-messages",
+      "anthropic-stream",
+      "cohere-embed",
+      "cohere-rerank",
+      "gemini",
+      "google-discovery",
+      "imagen",
+      "interactions",
+      "openai-chat",
+      "openai-embeddings",
+      "openai-images",
+      "openai-responses",
+      "openai-speech",
+      "openai-videos",
+      "responses-create",
+      "speech"
+    ],
+    "note": "哈希变化包含页面结构和内容更新，不能单凭哈希判断接口发生变化。"
+  }
+}

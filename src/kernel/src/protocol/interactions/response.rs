@@ -12,6 +12,18 @@ pub(super) fn usage(b: &mut BillingRecord, v: Ref<'_>) -> Result<()> {
     if !u.is_object() {
         return Err(Error::Protocol("Interactions usage must be object".into()));
     }
+    b.check_keys(v, &["usage", "total_usage"]);
+    b.check_keys(
+        u,
+        &[
+            "total_input_tokens",
+            "total_tool_use_tokens",
+            "total_output_tokens",
+            "total_thought_tokens",
+            "total_cached_tokens",
+            "total_tokens",
+        ],
+    );
     let add = |base, extra| -> Result<Option<u64>> {
         let base = crate::billing::count(u, base)?;
         let extra = crate::billing::count(u, extra)?.unwrap_or(0);
@@ -192,6 +204,7 @@ pub(super) fn decode(v: Ref<'_>) -> Result<Completion> {
     let mut b = BillingRecord::default();
     usage(&mut b, v)?;
     Ok(Completion {
+        openai_metadata: None,
         id: v
             .at("id")
             .as_str()
@@ -205,12 +218,19 @@ pub(super) fn decode(v: Ref<'_>) -> Result<Completion> {
             input: b.input_tokens.unwrap_or(0),
             output: b.output_tokens.unwrap_or(0),
             cached_input: b.cached_input_tokens,
+            reasoning_output: b
+                .metadata
+                .get("interactions_usage")
+                .and_then(|u| u["total_thought_tokens"].as_u64()),
             cache_write_input: b.cache_creation_input_tokens,
             ..Usage::default()
         },
     })
 }
 pub(super) fn encode(c: &Completion) -> Result<Value> {
+    if c.openai_metadata.as_ref().is_some_and(|m| m.moderation.is_some()) {
+        return Err(Error::Unsupported("moderation results require an OpenAI client".into()));
+    }
     let tools = c
         .content
         .iter()
@@ -250,14 +270,50 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
             }
         });
     }
-    let total = c
-        .usage
-        .input
-        .checked_add(c.usage.output)
-        .ok_or(Error::Limit("Interactions usage overflow"))?;
-    // Timestamps are optional on the wire; do not fabricate ISO dates from a local clock.
+    let timestamp = timestamp(crate::clock::now())?;
     Ok(
         json!({"id":c.id,"object":"interaction","model":c.model,"status":status,"steps":steps,
-        "usage":{"total_input_tokens":c.usage.input,"total_output_tokens":c.usage.output,"total_tokens":total}}),
+        "created":timestamp,"updated":timestamp,"usage":wire_usage(c.usage)?}),
     )
+}
+
+pub(super) fn timestamp(seconds: u64) -> Result<String> {
+    let dt = time::OffsetDateTime::from_unix_timestamp(
+        seconds
+            .try_into()
+            .map_err(|_| Error::Limit("Interactions timestamp"))?,
+    )
+    .map_err(|_| Error::Limit("Interactions timestamp"))?;
+    Ok(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        dt.year(),
+        dt.month() as u8,
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    ))
+}
+
+pub(super) fn wire_usage(u: Usage) -> Result<Value> {
+    let total = u
+        .input
+        .checked_add(u.output)
+        .ok_or(Error::Limit("Interactions usage overflow"))?;
+    let visible = u
+        .output
+        .checked_sub(u.reasoning_output.unwrap_or_default())
+        .ok_or_else(|| Error::Protocol("thought tokens exceed output".into()))?;
+    let mut usage =
+        json!({"total_input_tokens":u.input,"total_output_tokens":visible,"total_tokens":total});
+    if let Some(n) = u.cached_input {
+        if n > u.input {
+            return Err(Error::Protocol("cached tokens exceed input".into()));
+        }
+        usage["total_cached_tokens"] = json!(n);
+    }
+    if let Some(n) = u.reasoning_output {
+        usage["total_thought_tokens"] = json!(n);
+    }
+    Ok(usage)
 }

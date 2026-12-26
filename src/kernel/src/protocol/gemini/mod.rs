@@ -109,7 +109,19 @@ impl ProtocolAdapter for Adapter {
         Ok(headers)
     }
     fn error_body(&self, status: http::StatusCode, message: &str) -> Value {
-        serde_json::json!({"error":{"code":status.as_u16(),"message":message,"status":"GATEWAY_ERROR"}})
+        let reason = match status.as_u16() {
+            400 | 422 => "INVALID_ARGUMENT",
+            401 => "UNAUTHENTICATED",
+            403 => "PERMISSION_DENIED",
+            404 => "NOT_FOUND",
+            408 | 504 => "DEADLINE_EXCEEDED",
+            409 => "ABORTED",
+            413 | 429 => "RESOURCE_EXHAUSTED",
+            501 => "UNIMPLEMENTED",
+            502 | 503 => "UNAVAILABLE",
+            _ => "INTERNAL",
+        };
+        serde_json::json!({"error":{"code":status.as_u16(),"message":message,"status":reason}})
     }
 
     fn builtin_protocol(&self) -> Option<WireProtocol> {

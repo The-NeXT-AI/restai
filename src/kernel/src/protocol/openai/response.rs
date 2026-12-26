@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
     let mut c = Completion {
+        openai_metadata: super::super::serving::read(v, true)?,
         id: v.at("id").as_str().unwrap_or("restai").into(),
         model: v.at("model").as_str().unwrap_or_default().into(),
         content: Vec::new(),
@@ -50,11 +51,12 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
                 .into(),
         ));
     }
+    let probs = super::super::response_support::chat_probs(choice)?;
     if let Some(t) = m.at("content").as_str() {
-        c.content.push(Content::Text(t.into()));
+        c.content.push(super::super::response_support::with_probs(Content::Text(t.into()), probs)?);
         super::super::media::push_annotations(&mut c.content, m.at("annotations"))?;
         super::super::media::push_annotations(&mut c.content, m.at("file_annotations"))?;
-    } else if !m.at("content").is_null() {
+    } else if !m.at("content").is_null() || !probs.is_empty() {
         return Err(Error::Unsupported("non-text completion content".into()));
     }
     if let Some(calls) = m.get("tool_calls").filter(|v| !v.is_null()) {
@@ -141,10 +143,15 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
         let mut tools = Vec::new();
         let mut refusal = None;
         let mut annotations = Vec::new();
+        let mut tokens = Vec::new();
         for part in &c.content {
             match part {
                 Content::Reasoning{..}|Content::RedactedThinking(_)|Content::ReasoningDetails(_)=>{},
                 Content::Text(t)=>text.push_str(t),
+                Content::TextWithLogprobs {text: t, logprobs} => {
+                    text.push_str(t);
+                    tokens.extend_from_slice(logprobs);
+                }
                 Content::Annotations(citations) => annotations.extend_from_slice(citations),
                 Content::Refusal(t)=>{if refusal.replace(t).is_some(){return Err(Error::Unsupported("multiple refusal blocks cannot become one Chat refusal".into()));}},
                 Content::ToolCall { id, name, arguments, thought_signature } => {
@@ -169,7 +176,12 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
         if !tools.is_empty() {
             m["tool_calls"] = json!(tools);
         }
-        json!({"id":c.id,"object":"chat.completion","created":super::super::now(),"model":c.model,"choices":[{"index":0,"message":m,"finish_reason":reason}],"usage":wire_usage(c.usage)})
+        let mut output = json!({"id":c.id,"object":"chat.completion","created":super::super::now(),"model":c.model,"choices":[{"index":0,"message":m,"finish_reason":reason}],"usage":wire_usage(c.usage)});
+        if !tokens.is_empty() {
+            output["choices"][0]["logprobs"] = json!({"content":tokens,"refusal":null});
+        }
+        super::super::serving::write(c.openai_metadata.as_deref(), true, &mut output)?;
+        output
     })
 }
 
@@ -199,6 +211,14 @@ pub(crate) fn wire_reason(reason: StopReason) -> Result<&'static str> {
     match reason {
         StopReason::Stop => Ok("stop"),
         StopReason::Length => Ok("length"),
+        StopReason::PauseTurn => Err(Error::Unsupported(
+            "pause_turn requires a resumable Messages client".into(),
+        )),
+        StopReason::MaxMessages | StopReason::Steered | StopReason::ReasoningDeadlineExceeded => {
+            Err(Error::Unsupported(
+                "incomplete reason requires a Responses client".into(),
+            ))
+        }
         StopReason::ToolCalls => Ok("tool_calls"),
         StopReason::ContentFilter => Ok("content_filter"),
     }

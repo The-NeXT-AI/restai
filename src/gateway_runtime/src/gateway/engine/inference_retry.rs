@@ -130,6 +130,7 @@ impl PreparedGateway {
                 schedule.dispatched();
             }
             let correlation = life.access.as_ref().and_then(|a| a.correlation());
+            let observer = exchange.and_then(|policy| policy.observer(&body));
             let outcome = self
                 .send_inference(
                     InferenceTarget {
@@ -146,7 +147,7 @@ impl PreparedGateway {
                 )
                 .await;
             drop(retry_permit.take());
-            let response = match outcome {
+            let mut response = match outcome {
                 Ok(response) => response,
                 Err(Error::Timeout(_)) if last_limit.is_some() => {
                     life.ctx.state.advance(Phase::Failed)?;
@@ -156,6 +157,10 @@ impl PreparedGateway {
                 }
                 Err(error) => return Err(error),
             };
+            if let Some(mut observer) = observer {
+                observer.headers(response.status(), response.headers());
+                response.observer = Some(observer);
+            }
             drop(last_limit.take());
             if retries >= max_retries {
                 drop(request_owner.take());
@@ -264,12 +269,30 @@ impl PreparedGateway {
             if let (Some(selected), Some(run)) = (routing, life.schedule.as_mut()) {
                 let eligible = |index: usize| {
                     let candidate = &self.routes[index];
-                    candidate
-                        .portal_channel
-                        .as_ref()
-                        .is_none_or(|channel| channel.available())
+                    // Only replay the already encoded request against the same native
+                    // model and provider. Sales permits and supplier correlation are
+                    // tied to the original channel until the attempt is finalized.
+                    candidate.config.upstream_protocol == route.config.upstream_protocol
+                        && candidate.effective_model == route.effective_model
+                        && candidate.byok == route.byok
+                        && candidate
+                            .portal_channel
+                            .as_ref()
+                            .map(|c| (&c.provider, &c.model))
+                            == route
+                                .portal_channel
+                                .as_ref()
+                                .map(|c| (&c.provider, &c.model))
+                        && candidate
+                            .portal_channel
+                            .as_ref()
+                            .is_none_or(|channel| channel.available())
                         && life.access.as_ref().is_none_or(|a| {
                             a.allows_channel(candidate.authorization_model(model), candidate.byok)
+                                && a.allows_provider(
+                                    candidate.authorization_model(model),
+                                    candidate.portal_channel.as_deref(),
+                                )
                         })
                 };
                 let origin = |index: usize| match self.routes[index]
@@ -328,6 +351,10 @@ impl PreparedGateway {
                         .is_none_or(|channel| channel.available())
                         && life.access.as_ref().is_none_or(|access| {
                             access.allows_channel(route.authorization_model(model), route.byok)
+                                && access.allows_provider(
+                                    route.authorization_model(model),
+                                    route.portal_channel.as_deref(),
+                                )
                         })
                 };
                 let admission = if Instant::now() >= deadline || !available() {

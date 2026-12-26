@@ -1,36 +1,16 @@
 //! Bounded native DashScope task state, shared by ASR and TTS; no model-name dispatch.
-use super::{Backend, Event, invalid, protocol};
+use super::{Backend, Event, OutputFormat, frames::Frames, invalid, protocol};
 use crate::{
     Result,
     billing::speech::{Meter, Unit, Usage},
 };
 use serde_json::Value;
-use std::collections::HashSet;
 
 /// Validate duplicates recursively before materializing/forwarding a JSON object.
 /// The wire frame is independently byte-bounded by the caller.
 pub fn parse_message(bytes: &[u8]) -> Result<Value> {
-    fn check(v: crate::json::Ref<'_>, depth: usize) -> Result<()> {
-        if depth > 64 {
-            return Err(invalid("speech JSON nesting limit"));
-        }
-        if let Some(object) = v.as_object() {
-            let mut seen = HashSet::new();
-            for (key, value) in object.iter() {
-                if !seen.insert(key) {
-                    return Err(invalid("duplicate speech JSON field"));
-                }
-                check(value, depth + 1)?;
-            }
-        } else if let Some(array) = v.as_array() {
-            for value in array.iter() {
-                check(value, depth + 1)?;
-            }
-        }
-        Ok(())
-    }
     crate::json::with_slice(bytes, |v| {
-        check(v, 0)?;
+        crate::json::validate_unique(v)?;
         if !v.is_object() {
             return Err(invalid("speech event must be an object"));
         }
@@ -43,6 +23,7 @@ enum Phase {
     Starting,
     Active,
     Finishing,
+    Cancelling,
     Done,
 }
 
@@ -53,6 +34,7 @@ pub struct StreamingSession {
     id: Option<String>,
     rate: u32,
     audio_bytes: u64,
+    frames: Option<Frames>,
     text_bytes: usize,
     max_audio_seconds: u64,
     max_text_bytes: usize,
@@ -74,6 +56,7 @@ impl StreamingSession {
             id: None,
             rate: 0,
             audio_bytes: 0,
+            frames: None,
             text_bytes: 0,
             max_audio_seconds,
             max_text_bytes,
@@ -148,13 +131,19 @@ impl StreamingSession {
                     return Err(invalid("speech task/function does not match route"));
                 }
                 let p = &v["payload"]["parameters"];
-                if p["format"].as_str() != Some("pcm") {
-                    return Err(invalid("live speech requires mono PCM16LE"));
-                }
-                let rate = p["sample_rate"]
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or_else(|| invalid("speech requires explicit sample_rate"))?;
+                let encoding = match (self.backend, p.get("format")) {
+                    (_, Some(f)) if f == "pcm" => None,
+                    (Backend::Cosyvoice, None) => Some(OutputFormat::Mp3),
+                    (Backend::Cosyvoice, Some(f)) if f == "mp3" => Some(OutputFormat::Mp3),
+                    (Backend::Cosyvoice, Some(f)) if f == "opus" => Some(OutputFormat::Opus),
+                    _ => return Err(invalid("unsupported live speech format")),
+                };
+                let rate = if self.backend == Backend::Cosyvoice && p.get("sample_rate").is_none() {
+                    22050
+                } else {
+                    p["sample_rate"].as_u64().and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| invalid("speech requires explicit sample_rate"))?
+                };
                 let rates: &[u32] = match self.backend {
                     Backend::Paraformer => &[8000, 16000, 24000, 48000],
                     Backend::Cosyvoice => &[8000, 16000, 22050, 24000, 44100, 48000],
@@ -189,6 +178,7 @@ impl StreamingSession {
                 }
                 self.id = Some(id.to_owned());
                 self.rate = rate;
+                self.frames = encoding.map(|f| Frames::new(f, rate, self.max_audio_seconds));
                 v["payload"]["model"] = Value::String(model.into());
                 if self.backend == Backend::Cosyvoice {
                     v["payload"]["parameters"]["text_type"] = Value::String("PlainText".into());
@@ -234,12 +224,18 @@ impl StreamingSession {
             }
             Some("finish-task") if self.phase == Phase::Active => {
                 self.header(v)?;
-                if !v["payload"]["input"]
-                    .as_object()
-                    .is_some_and(|o| o.is_empty())
-                    || v["payload"].as_object().is_none_or(|o| o.len() != 1)
+                let payload = &v["payload"];
+                let cancel = self.backend == Backend::Cosyvoice
+                    && payload["input"] == serde_json::json!({"directive":"cancel"});
+                if payload.as_object().is_none_or(|o| o.len() != 1)
+                    || (!cancel && !payload["input"].as_object().is_some_and(|o| o.is_empty()))
                 {
-                    return Err(invalid("finish-task requires empty input"));
+                    return Err(invalid("invalid finish-task input"));
+                }
+                if cancel {
+                    self.meter.require_coverage(self.coverage_floor());
+                    self.phase = Phase::Cancelling;
+                    return Ok(());
                 }
                 if self.backend == Backend::Paraformer
                     && (self.audio_bytes == 0 || !self.audio_bytes.is_multiple_of(2))
@@ -268,9 +264,9 @@ impl StreamingSession {
             .audio_bytes
             .checked_add(bytes.len() as u64)
             .filter(|n| {
-                *n <= duration
+                (self.frames.is_some() || *n <= duration
                     .saturating_mul(u64::from(self.rate))
-                    .saturating_mul(2)
+                    .saturating_mul(2))
                     && (self.backend == Backend::Paraformer || *n <= self.max_output_bytes as u64)
             })
             .ok_or(crate::Error::Limit("live speech audio"))?;
@@ -288,6 +284,7 @@ impl StreamingSession {
         {
             return Err(protocol("unexpected speech output audio"));
         }
+        if let Some(frames) = &mut self.frames { frames.push(bytes)?; }
         self.audio(bytes)
             .map_err(|_| protocol("speech output audio exceeds bounds"))
     }
@@ -297,7 +294,10 @@ impl StreamingSession {
         if event == Some("task-failed") {
             return Err(protocol("speech upstream task failed"));
         }
-        self.meter.observe(v, self.phase == Phase::Finishing)?;
+        self.meter.observe(
+            v,
+            matches!(self.phase, Phase::Finishing | Phase::Cancelling),
+        )?;
         match event {
             Some("task-started") if self.phase == Phase::Starting => {
                 self.phase = Phase::Active;
@@ -321,8 +321,14 @@ impl StreamingSession {
                 }
                 Ok(Event::Progress)
             }
+            Some("task-finished") if self.phase == Phase::Cancelling => {
+                self.phase = Phase::Done;
+                Ok(Event::Finished)
+            }
             Some("task-finished") if self.phase == Phase::Finishing => {
-                if self.backend == Backend::Cosyvoice
+                if let Some(frames) = &self.frames {
+                    frames.finish()?;
+                } else if self.backend == Backend::Cosyvoice
                     && (self.audio_bytes == 0 || !self.audio_bytes.is_multiple_of(2))
                 {
                     return Err(protocol("TTS output is empty or incomplete PCM16"));

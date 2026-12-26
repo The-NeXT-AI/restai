@@ -1,5 +1,13 @@
-//! Local durable escrow root + bounded asynchronous settlement. No IO in request admission.
-//! The journal is exclusive to ONE process. It is not a distributed ledger.
+//! Durable local or PostgreSQL escrow with a bounded asynchronous writer.
+//! Each node owns its journal. Only committed credit reaches request admission.
+mod backend;
+#[cfg(feature = "postgres-ledger")]
+mod postgres;
+#[cfg(all(test, feature = "postgres-ledger"))]
+mod postgres_ledger;
+mod reconciliation;
+use backend::Backend;
+type Database = Option<(super::PostgresLedger, String)>;
 pub(crate) mod video;
 #[cfg(test)]
 mod video_tests;
@@ -86,6 +94,13 @@ pub enum Outcome {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompletionRecord {
+    /// Only opted-in, correlated local text requests can be resolved by an audit feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile_output_cap: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funded_input: Option<std::num::NonZeroU64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<Box<super::RatingEvidence>>,
     /// Immutable modality price snapshot and observed usage, including unresolved sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realtime: Option<Box<crate::websocket::BillingEvidence>>,
@@ -149,6 +164,7 @@ struct Account {
     config: AccountConfig,
     current: ArcSwapOption<Grant>,
     needed: AtomicU64,
+    needed_tokens: AtomicU64,
     queued: AtomicBool,
     blocked: AtomicU8,
 }
@@ -159,6 +175,7 @@ struct Shared {
     boot: [u8; 16],
     sequence: AtomicU64,
     config: AccountingConfig,
+    shared_balance: bool,
     accounts: Vec<Account>,
     refills: ArrayQueue<usize>,
     queue: ArrayQueue<CompletionRecord>,
@@ -184,7 +201,11 @@ impl Drop for Accounting {
     }
 }
 impl Accounting {
+    #[cfg(test)]
     pub(crate) fn start(config: &AccountingConfig) -> Result<Arc<Self>> {
+        Self::start_with(config, None)
+    }
+    pub(crate) fn start_with(config: &AccountingConfig, database: Database) -> Result<Arc<Self>> {
         let mut boot = [0; 16];
         SystemRandom::new()
             .fill(&mut boot)
@@ -196,6 +217,7 @@ impl Accounting {
             boot,
             sequence: AtomicU64::new(1),
             config: config.clone(),
+            shared_balance: database.is_some(),
             accounts: config
                 .accounts
                 .iter()
@@ -204,6 +226,7 @@ impl Accounting {
                     config,
                     current: ArcSwapOption::empty(),
                     needed: AtomicU64::new(0),
+                    needed_tokens: AtomicU64::new(0),
                     queued: AtomicBool::new(false),
                     blocked: AtomicU8::new(0),
                 })
@@ -227,7 +250,7 @@ impl Accounting {
             .name("restai-accounting".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    writer(worker.clone(), tx)
+                    writer(worker.clone(), tx, database)
                 }));
                 if result.is_err() {
                     worker.healthy.store(false, Release);
@@ -280,6 +303,7 @@ impl Accounting {
                 LOCAL.with(|local| {
                     local.borrow_mut().remove(&(s.id, account_id));
                 });
+                account.needed_tokens.fetch_max(tokens, Relaxed);
                 request_refill(s, index, quanta(money_peta)?.max(1));
                 return Err(blocked(account));
             }
@@ -320,7 +344,11 @@ impl Accounting {
                 );
             }
             let local = table.get_mut(&key).expect("inserted local credit");
-            let block = u64::from(s.config.credit_block_requests);
+            let block = if s.shared_balance {
+                1
+            } else {
+                u64::from(s.config.credit_block_requests)
+            };
             if local.money < money {
                 let need = money - local.money;
                 let amount = take_block(&grant.money, need, money.saturating_mul(block))?;
@@ -329,7 +357,14 @@ impl Accounting {
             if local.tokens < token_cost {
                 let need = token_cost - local.tokens;
                 let amount = take_block(&grant.tokens, need, token_cost.saturating_mul(block))
-                    .map_err(|_| Rejection::TokenQuota)?;
+                    .map_err(|_| {
+                        if s.shared_balance {
+                            grant
+                                .money
+                                .fetch_add(std::mem::take(&mut local.money), Release);
+                        }
+                        Rejection::TokenQuota
+                    })?;
                 local.tokens += amount;
             }
             if local.next_sequence == local.sequence_end {
@@ -350,6 +385,7 @@ impl Accounting {
             Ok(sequence) => sequence,
             Err(e) => {
                 s.pending.fetch_sub(1, Release);
+                account.needed_tokens.fetch_max(tokens, Relaxed);
                 request_refill(s, index, money.max(1));
                 return Err(if matches!(e, Rejection::GrantNotReady) {
                     blocked(account)
@@ -360,9 +396,13 @@ impl Accounting {
         };
         grant.active.fetch_add(1, Relaxed);
         Ok(Reservation {
+            ceiling: money_peta,
             accounting: self.clone(),
             grant,
             record: Some(CompletionRecord {
+                reconcile_output_cap: None,
+                funded_input: None,
+                rating: None,
                 realtime: None,
                 speech: None,
                 boot: s.boot,
@@ -445,6 +485,7 @@ impl Drop for LocalCredit {
 }
 thread_local! {static LOCAL:RefCell<HashMap<(u64,u64),LocalCredit>>=RefCell::new(HashMap::new());}
 pub(crate) struct Reservation {
+    ceiling: u128,
     accounting: Arc<Accounting>,
     grant: Arc<Grant>,
     record: Option<CompletionRecord>,
@@ -454,36 +495,48 @@ impl Reservation {
         self.record.as_mut().expect("live reservation")
     }
     pub(crate) fn dispatched(&mut self) {
-        self.record_mut().outcome = Outcome::Unknown;
-    }
-    pub(crate) fn final_speech(&mut self, cost: u128) -> std::result::Result<(), Rejection> {
-        let record = self.record_mut();
-        if record.speech.is_none()
-            || record.reserved_tokens != 0
-            || quanta(cost)? > record.reserved_quanta
-        {
-            return Err(Rejection::Unavailable);
+        if self.record_mut().outcome == Outcome::Unsent {
+            self.record_mut().outcome = Outcome::Unknown;
         }
-        record.outcome = Outcome::Final;
-        record.charge_peta = Some(cost);
-        record.usage = TokenCounts::default();
-        Ok(())
+    }
+    pub(crate) fn ceiling(&self) -> u128 {
+        self.ceiling
     }
     pub(crate) fn final_usage(
         &mut self,
         usage: TokenCounts,
         cost: u128,
     ) -> std::result::Result<(), Rejection> {
+        self.commit(Some(usage), cost)
+    }
+    /// Every local session/request has exactly one owner and one queue slot.
+    /// Check the exact price before rounding once at the account boundary.
+    pub(super) fn commit(
+        &mut self,
+        usage: Option<TokenCounts>,
+        cost: u128,
+    ) -> std::result::Result<(), Rejection> {
+        let ceiling = self.ceiling;
         let record = self.record_mut();
-        if quanta(cost)? > record.reserved_quanta
-            || usage
-                .total()
-                .is_none_or(|n| record.reserved_tokens != 0 && n > record.reserved_tokens)
+        if record.outcome != Outcome::Unknown
+            || cost > ceiling
+            || quanta(cost)? > record.reserved_quanta
+            || record
+                .speech
+                .as_ref()
+                .is_some_and(|e| !e.policy.token_priced())
+                != usage.is_none()
+            || match usage {
+                None => record.reserved_tokens != 0,
+                Some(tokens) => tokens
+                    .total()
+                    .is_none_or(|n| record.reserved_tokens != 0 && n > record.reserved_tokens),
+            }
         {
             return Err(Rejection::Unavailable);
         }
+        record.usage = usage.unwrap_or_default();
         record.outcome = Outcome::Final;
-        record.usage = usage;
         record.charge_peta = Some(cost);
         Ok(())
     }
@@ -499,9 +552,15 @@ impl Drop for Reservation {
         }
     }
 }
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "event", deny_unknown_fields)]
 enum Event {
+    Resolution {
+        resolution: Box<reconciliation::Resolution>,
+    },
     Video {
         change: Box<VideoEvent>,
     },
@@ -512,7 +571,11 @@ enum Event {
         boot: [u8; 16],
         models: Vec<super::ModelConfig>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tariffs: Vec<super::FundedTariff>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         speech_models: Vec<super::SpeechModelConfig>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        video_models: Vec<super::VideoModelConfig>,
     },
     Grant {
         id: u64,
@@ -526,6 +589,14 @@ enum Event {
     Topup {
         id: u64,
         money: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        tokens: u64,
+    },
+    #[cfg(feature = "postgres-ledger")]
+    Credit {
+        account: u64,
+        money: u64,
+        reference: String,
     },
     Return {
         id: u64,
@@ -594,9 +665,15 @@ impl BalanceTotals {
 }
 
 struct Ledger {
+    backend: Backend,
+    #[cfg(feature = "postgres-ledger")]
+    dirty: std::collections::HashSet<u64>,
+    credits: HashMap<u64, u64>,
+    model_versions: HashMap<(String, u64), super::ModelConfig>,
+    reconciliation: reconciliation::Index,
     buffer: Vec<u8>,
     file: File,
-    lock: PathBuf,
+    lock: Option<PathBuf>,
     accounts: HashMap<u64, AccountConfig>,
     grants: HashMap<u64, RootGrant>,
     totals: HashMap<u64, BalanceTotals>,
@@ -605,17 +682,69 @@ struct Ledger {
     next_grant: u64,
     last_batch: u64,
     speech_books: HashMap<[u8; 16], Vec<super::SpeechModelConfig>>,
+    tariff_books: HashMap<([u8; 16], u32), (super::FundedTariff, super::Contract)>,
+    tariff_versions: HashMap<(String, u64), super::FundedTariff>,
+    speech_versions: HashMap<(String, String, u64), super::SpeechModelConfig>,
+    video_books: HashMap<([u8; 16], u32), (String, String, u64)>,
+    video_versions: HashMap<(String, String, u64), crate::billing::video::VideoPricing>,
+    video_settled: u64,
     video_jobs: HashMap<String, VideoJob>,
     video_index: HashMap<(String, String), String>,
     video_requests: HashMap<(String, u64, u64, String), String>,
 }
 impl Drop for Ledger {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.lock);
+        if let Some(path) = &self.lock {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 impl Ledger {
+    // Check before writing a new boot and again when replaying its price book.
+    // A version is scoped to the speech route or stable video deployment.
+    fn media_versions(
+        &mut self,
+        speech: &[super::SpeechModelConfig],
+        video: &[super::VideoModelConfig],
+    ) -> Result<()> {
+        for m in speech.iter().filter(|m| m.tariff.is_some()) {
+            let key = (
+                m.route.clone(),
+                m.pricing.model.clone(),
+                m.pricing.price_version,
+            );
+            if self.speech_versions.entry(key).or_insert_with(|| m.clone()) != m {
+                return Err(Error::Config(
+                    "speech tariff changed without a new price version".into(),
+                ));
+            }
+        }
+        for m in video.iter().filter(|m| m.pricing.tariff.is_some()) {
+            let key = (
+                m.backend.clone(),
+                m.pricing.model.clone(),
+                m.pricing.price_version,
+            );
+            if self
+                .video_versions
+                .entry(key)
+                .or_insert_with(|| m.pricing.clone())
+                != &m.pricing
+            {
+                return Err(Error::Config(
+                    "video tariff changed without a new price version".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn open(config: &AccountingConfig) -> Result<Self> {
+        Self::open_with(config, None)
+    }
+    fn open_with(config: &AccountingConfig, database: Database) -> Result<Self> {
+        let backend = Backend::open(database)?;
         let path = if config.journal.exists() {
             config.journal.canonicalize()?
         } else {
@@ -632,37 +761,60 @@ impl Ledger {
             )
         };
         let lock = path.with_extension("accounting.lock");
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut guard = options.open(&lock).map_err(|_| {
-            Error::Config(
-                "accounting journal locked; verify owner before removing stale lock".into(),
-            )
-        })?;
-        if let Err(e) = writeln!(guard, "{}", std::process::id()).and_then(|_| guard.sync_all()) {
-            let _ = std::fs::remove_file(&lock);
-            return Err(e.into());
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).append(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = match options.open(&path) {
-            Ok(f) => f,
-            Err(e) => {
+        let (file, lock) = if backend.shared() {
+            #[cfg(feature = "postgres-ledger")]
+            {
+                if lock.exists() {
+                    return Err(Error::Config(
+                        "database outbox conflicts with local journal".into(),
+                    ));
+                }
+                let file = postgres::open_outbox(&path)?;
+                (file, None)
+            }
+            #[cfg(not(feature = "postgres-ledger"))]
+            unreachable!()
+        } else {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut guard = options.open(&lock).map_err(|_| {
+                Error::Config(
+                    "accounting journal locked; verify owner before removing stale lock".into(),
+                )
+            })?;
+            if let Err(e) = writeln!(guard, "{}", std::process::id()).and_then(|_| guard.sync_all())
+            {
                 let _ = std::fs::remove_file(&lock);
                 return Err(e.into());
             }
+            let mut options = OpenOptions::new();
+            options.read(true).append(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = match options.open(&path) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&lock);
+                    return Err(e.into());
+                }
+            };
+            (file, Some(lock))
         };
         let mut ledger = Self {
+            backend,
+            #[cfg(feature = "postgres-ledger")]
+            dirty: Default::default(),
+            credits: Default::default(),
+            model_versions: Default::default(),
+            reconciliation: Default::default(),
             buffer: Vec::with_capacity(65536),
             file,
             lock,
@@ -674,10 +826,55 @@ impl Ledger {
             next_grant: 1,
             last_batch: 0,
             speech_books: HashMap::new(),
+            tariff_books: HashMap::new(),
+            tariff_versions: HashMap::new(),
+            speech_versions: HashMap::new(),
+            video_books: HashMap::new(),
+            video_versions: HashMap::new(),
+            video_settled: 0,
             video_jobs: HashMap::new(),
             video_index: HashMap::new(),
             video_requests: HashMap::new(),
         };
+        if ledger.backend.shared() {
+            ledger.recover_database()?;
+        } else {
+            ledger.replay_local()?;
+        }
+        ledger.begin()?;
+        ledger.validate_books(config)?;
+        for a in &config.accounts {
+            if !ledger.accounts.contains_key(&a.id) {
+                ledger.begin()?;
+            }
+            match ledger.accounts.get(&a.id) {
+                Some(old) if old != a => {
+                    return Err(Error::Config(
+                        "account policy/seed changed; explicit ledger migration required".into(),
+                    ));
+                }
+                Some(_) => {}
+                None => ledger.append(&Event::Account { config: a.clone() })?,
+            }
+        }
+        ledger.finish_read()?;
+        ledger.file.sync_all()?;
+        #[cfg(unix)]
+        {
+            let parent = config
+                .journal
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(ledger)
+    }
+    fn replay_local(&mut self) -> Result<()> {
+        let ledger = self;
+        // Runtime owns a single non-cloneable Reservation. During recovery,
+        // delivery identity is independent of the containing WAL batch number.
+        let mut replayed = HashMap::new();
         let mut reader = BufReader::new(ledger.file.try_clone()?);
         let mut line = Vec::new();
         loop {
@@ -692,56 +889,131 @@ impl Ledger {
                     "torn/oversized accounting journal; recovery required".into(),
                 ));
             }
-            let event: Event = serde_json::from_slice(&line)?;
+            let mut event: Event = serde_json::from_slice(&line)?;
+            if let Event::Batch { id, records } = &mut event {
+                let mut unique = Vec::with_capacity(records.len());
+                for record in records.drain(..) {
+                    let digest: [u8; 32] =
+                        ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(&record)?)
+                            .as_ref()
+                            .try_into()
+                            .expect("SHA256 length");
+                    match replayed.entry((record.boot, record.sequence)) {
+                        std::collections::hash_map::Entry::Occupied(old)
+                            if old.get() == &digest =>
+                        {
+                            continue;
+                        }
+                        std::collections::hash_map::Entry::Vacant(slot)
+                            if *id > ledger.last_batch =>
+                        {
+                            slot.insert(digest);
+                        }
+                        _ => {
+                            return Err(Error::Config(
+                                "conflicting accounting event identity".into(),
+                            ));
+                        }
+                    }
+                    unique.push(record);
+                }
+                *records = unique;
+            }
             ledger.apply(&event)?;
+        }
+        Ok(())
+    }
+    fn validate_books(&mut self, config: &AccountingConfig) -> Result<()> {
+        let ledger = self;
+        ledger.media_versions(&config.speech_models, &config.video_models)?;
+        for t in &config.tariffs {
+            if ledger
+                .tariff_versions
+                .get(&(t.model.clone(), t.price.version))
+                .is_some_and(|prev| prev != t)
+            {
+                return Err(Error::Config(
+                    "sale tariff changed without a new price version".into(),
+                ));
+            }
         }
         if ledger.video_jobs.len() > config.max_video_tasks {
             return Err(Error::Config(
                 "recovered video task count exceeds configured bound".into(),
             ));
         }
-        for a in &config.accounts {
-            match ledger.accounts.get(&a.id) {
-                Some(old) if old != a => {
-                    return Err(Error::Config(
-                        "account policy/seed changed; explicit ledger migration required".into(),
-                    ));
-                }
-                Some(_) => {}
-                None => ledger.append(&Event::Account { config: a.clone() })?,
-            }
-        }
-        ledger.file.sync_all()?;
-        #[cfg(unix)]
-        {
-            let parent = config
-                .journal
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new("."));
-            File::open(parent)?.sync_all()?;
-        }
-        Ok(ledger)
+        Ok(())
     }
     fn append(&mut self, e: &Event) -> Result<()> {
+        self.begin()?;
         self.buffer.clear();
         serde_json::to_writer(&mut self.buffer, e)?;
         self.buffer.push(b'\n');
         if self.buffer.len() > 4 * 1024 * 1024 {
             return Err(Error::Limit("journal event bytes"));
         }
-        self.file.write_all(&self.buffer)?;
-        self.apply(e)
+        if !self.backend.shared() {
+            self.file.write_all(&self.buffer)?;
+        }
+        self.apply(e)?;
+        self.publish(e)
     }
     fn apply(&mut self, e: &Event) -> Result<()> {
         let invalid = || Error::Config("invalid accounting journal invariant".into());
         match e {
+            Event::Resolution { resolution } => self.apply_resolution(resolution)?,
             Event::Video { change } => self.apply_video(change)?,
             Event::PriceBook {
                 boot,
                 speech_models,
-                ..
+                video_models,
+                models,
+                tariffs,
             } => {
+                self.media_versions(speech_models, video_models)?;
+                if self.backend.shared() {
+                    for m in models {
+                        if self
+                            .model_versions
+                            .insert((m.model.clone(), m.price_version), m.clone())
+                            .is_some_and(|old| old != *m)
+                        {
+                            return Err(Error::Config(
+                                "shared model price changed without a version change".into(),
+                            ));
+                        }
+                    }
+                }
+                self.reconciliation
+                    .price_book(*boot, models, self.backend.shared());
+                for (i, m) in video_models.iter().enumerate() {
+                    m.pricing.validate()?;
+                    let key = (
+                        m.backend.clone(),
+                        m.pricing.model.clone(),
+                        m.pricing.price_version,
+                    );
+                    if m.pricing.tariff.is_none()
+                        || self
+                            .video_books
+                            .insert((*boot, video::ITEMIZED | i as u32), key)
+                            .is_some()
+                    {
+                        return Err(invalid());
+                    }
+                }
+                for (i, t) in tariffs.iter().enumerate() {
+                    if self
+                        .tariff_versions
+                        .insert((t.model.clone(), t.price.version), t.clone())
+                        .is_some_and(|old| old != *t)
+                    {
+                        return Err(invalid());
+                    }
+                    let index = u32::try_from(models.len() + i).map_err(|_| invalid())?;
+                    self.tariff_books
+                        .insert((*boot, index), (t.clone(), t.compile()?));
+                }
                 if self
                     .speech_books
                     .get(boot)
@@ -750,11 +1022,15 @@ impl Ledger {
                     return Err(invalid());
                 }
                 for p in speech_models {
-                    p.pricing.validate()?;
+                    p.upper_bound()?;
                 }
                 self.speech_books.insert(*boot, speech_models.clone());
             }
             Event::Account { config } => {
+                #[cfg(feature = "postgres-ledger")]
+                if self.backend.shared() {
+                    self.dirty.insert(config.id);
+                }
                 if self.accounts.insert(config.id, config.clone()).is_some() {
                     return Err(invalid());
                 }
@@ -797,14 +1073,33 @@ impl Ledger {
                     },
                 );
             }
-            Event::Topup { id, money } => {
+            #[cfg(feature = "postgres-ledger")]
+            Event::Credit {
+                account,
+                money,
+                reference,
+            } => {
+                if !self.backend.shared() || *money == 0 || reference.is_empty() {
+                    return Err(invalid());
+                }
+                let a = self.accounts.get(account).ok_or_else(invalid)?;
+                let credit = self.credits.entry(*account).or_default();
+                *credit = credit.checked_add(*money).ok_or_else(invalid)?;
+                a.initial_quanta.checked_add(*credit).ok_or_else(invalid)?;
+            }
+            Event::Topup { id, money, tokens } => {
                 let g = self.grants.get(id).ok_or_else(invalid)?;
-                let (available, _, _) = self.available(g.account, g.day, g.month)?;
-                if *money == 0 || *money > available {
+                let (available, remaining, _) = self.available(g.account, g.day, g.month)?;
+                if (*money == 0 && *tokens == 0)
+                    || *money > available
+                    || *tokens > remaining
+                    || (*tokens > 0 && !self.backend.shared())
+                {
                     return Err(invalid());
                 }
                 let mut g = *g;
                 g.money = g.money.checked_add(*money).ok_or_else(invalid)?;
+                g.tokens = g.tokens.checked_add(*tokens).ok_or_else(invalid)?;
                 self.replace_grant(*id, g);
             }
             Event::Return { id, money, tokens } => {
@@ -824,6 +1119,61 @@ impl Ledger {
                     return Err(invalid());
                 }
                 for r in records {
+                    if r.outcome != Outcome::Final && r.charge_peta.is_some() {
+                        return Err(invalid());
+                    }
+                    if let Some((tariff, price)) = self.tariff_books.get(&(r.boot, r.model_index)) {
+                        let account = self.accounts.get(&r.account_id).ok_or_else(invalid)?;
+                        let proof = r.rating.as_deref().ok_or_else(invalid)?;
+                        let cap = proof.output_cap;
+                        let input = r.funded_input.map_or(tariff.max_input_tokens, |v| v.get());
+                        if input > tariff.max_input_tokens {
+                            return Err(invalid());
+                        }
+                        let max = if r.funded_input.is_some() {
+                            price.text_upper_bound(input, cap)?
+                        } else {
+                            price.upper_bound(input, cap)?
+                        };
+                        let limited =
+                            account.daily_tokens.is_some() || account.monthly_tokens.is_some();
+                        if r.speech.is_some()
+                            || r.realtime.is_some()
+                            || r.price_version != tariff.price.version
+                            || account.currency != tariff.price.currency
+                            || cap > tariff.max_output_tokens
+                            || (cap == 0) != (tariff.max_output_tokens == 0)
+                            || r.reserved_tokens != if limited { input + cap } else { 0 }
+                            || r.reserved_quanta != quanta(max).map_err(|_| invalid())?
+                            || (r.outcome == Outcome::Final) != proof.statement.is_some()
+                        {
+                            return Err(invalid());
+                        }
+                        if r.outcome == Outcome::Final {
+                            if r.usage.input.is_none_or(|n| n > input)
+                                || r.usage.output.is_none_or(|n| n > cap)
+                            {
+                                return Err(invalid());
+                            }
+                            let usage = crate::billing::BillingRecord {
+                                input_tokens: r.usage.input,
+                                output_tokens: r.usage.output,
+                                cached_input_tokens: r.usage.cached,
+                                cache_creation_input_tokens: r.usage.created,
+                                provider_details: proof.details.clone(),
+                                modality_usage: proof.modalities.clone(),
+                                ..Default::default()
+                            };
+                            let rated = price.settle(&usage, None, max)?.ok_or_else(invalid)?;
+                            if rated.statement != proof.statement
+                                || Some(rated.peta) != r.charge_peta
+                            {
+                                return Err(invalid());
+                            }
+                        }
+                    } else if r.rating.is_some() {
+                        return Err(invalid());
+                    }
                     if (r.model_index & 0x8000_0000 != 0) != r.speech.is_some() {
                         return Err(invalid());
                     }
@@ -833,12 +1183,17 @@ impl Ledger {
                             .get(&r.boot)
                             .and_then(|p| p.get((r.model_index & 0x7fff_ffff) as usize))
                             .ok_or_else(invalid)?;
+                        let account = self.accounts.get(&r.account_id).ok_or_else(invalid)?;
+                        let limited =
+                            account.daily_tokens.is_some() || account.monthly_tokens.is_some();
+                        let tokens = policy.token_bound()?;
+                        let counted = policy.token_priced() && r.outcome == Outcome::Final;
                         if &e.policy != policy
                             || r.realtime.is_some()
                             || r.price_version != policy.pricing.price_version
-                            || r.reserved_tokens != 0
-                            || r.usage.input.is_some()
-                            || r.usage.output.is_some()
+                            || r.reserved_tokens != if limited { tokens } else { 0 }
+                            || r.usage.input.is_some() != counted
+                            || r.usage.output.is_some() != counted
                             || r.usage.cached.is_some()
                             || r.usage.created.is_some()
                             || e.usage.coverage_floor == 0
@@ -849,7 +1204,7 @@ impl Ledger {
                                 .bytes()
                                 .all(|b| b.is_ascii_hexdigit() || b == b'-')
                             || r.reserved_quanta
-                                != quanta(policy.pricing.upper_bound()?).map_err(|_| invalid())?
+                                != quanta(policy.upper_bound()?).map_err(|_| invalid())?
                             || self
                                 .accounts
                                 .get(&r.account_id)
@@ -858,10 +1213,16 @@ impl Ledger {
                             return Err(invalid());
                         }
                         if r.outcome == Outcome::Final {
-                            if r.charge_peta != Some(e.usage.final_cost(&policy.pricing)?) {
+                            // Terminal tokens are persisted once in the existing usage columns.
+                            let mut proof = e.usage.clone();
+                            proof.terminal_tokens = r.usage.input.zip(r.usage.output);
+                            let charge = policy.settle(&proof)?;
+                            if r.charge_peta != Some(charge.peta) || e.statement != charge.statement
+                            {
                                 return Err(invalid());
                             }
                         } else if r.charge_peta.is_some()
+                            || e.statement.is_some()
                             || e.usage.complete
                             || e.usage.final_units.is_some()
                         {
@@ -875,6 +1236,7 @@ impl Ledger {
                     match r.outcome {
                         Outcome::Unsent => {}
                         Outcome::Unknown => {
+                            self.reconciliation.track(r)?;
                             g.unknown = g
                                 .unknown
                                 .checked_add(r.reserved_quanta)
@@ -906,7 +1268,9 @@ impl Ledger {
                                 return Err(invalid());
                             }
                             g.spent = g.spent.checked_add(c).ok_or_else(invalid)?;
-                            if g.tokens > 0 && r.speech.is_none() {
+                            if g.tokens > 0
+                                && r.speech.as_ref().is_none_or(|s| s.policy.token_priced())
+                            {
                                 g.spent_tokens = g
                                     .spent_tokens
                                     .checked_add(r.usage.total().ok_or_else(invalid)?)
@@ -935,6 +1299,10 @@ impl Ledger {
         let old = old.map(BalanceTotals::grant).unwrap_or_default();
         let new = BalanceTotals::grant(grant);
         if old != new {
+            #[cfg(feature = "postgres-ledger")]
+            if self.backend.shared() {
+                self.dirty.insert(grant.account);
+            }
             BalanceTotals::update(&mut self.totals, grant.account, old, new);
             BalanceTotals::update(&mut self.daily, (grant.account, grant.day), old, new);
             BalanceTotals::update(&mut self.monthly, (grant.account, grant.month), old, new);
@@ -953,8 +1321,7 @@ impl Ledger {
         let exposure = narrow(account.frozen - account.spent)?;
         let (daily, monthly) = (narrow(day.frozen)?, narrow(month.frozen)?);
         let (dt, mt) = (narrow(day.tokens)?, narrow(month.tokens)?);
-        let money = a
-            .initial_quanta
+        let money = (a.initial_quanta + self.credits.get(&id).copied().unwrap_or_default())
             .saturating_sub(total)
             .min(
                 a.daily_spend_quanta
@@ -984,7 +1351,10 @@ impl Ledger {
         );
         let need = account.needed.load(Relaxed).max(1);
         let c = &account.config;
-        let state = if c.initial_quanta.saturating_sub(spent) < need {
+        let state = if (c.initial_quanta + self.credits.get(&id).copied().unwrap_or_default())
+            .saturating_sub(spent)
+            < need
+        {
             1
         } else if c
             .daily_spend_quanta
@@ -1001,13 +1371,29 @@ impl Ledger {
     fn allocate(&mut self, s: &Shared, index: usize) -> Result<Option<Arc<Grant>>> {
         let a = &s.accounts[index].config;
         let (day, month) = day_month();
-        let (money, tokens, _) = self.available(a.id, day, month)?;
-        let has_speech = s
+        self.begin()?;
+        let (mut money, mut tokens, _) = self.available(a.id, day, month)?;
+        if let Some(db) = self.backend.config() {
+            money = money.min(db.lease_quanta.max(s.accounts[index].needed.load(Relaxed)));
+            tokens = tokens.min(
+                db.lease_tokens
+                    .max(s.accounts[index].needed_tokens.load(Relaxed)),
+            );
+        }
+        let unit_price = s
             .config
             .speech_models
             .iter()
-            .any(|p| p.pricing.currency == a.currency);
-        if money == 0 || tokens == 0 && !has_speech {
+            .any(|p| p.pricing.currency == a.currency && !p.token_priced())
+            || s.config.video_models.iter().any(|m| {
+                m.pricing.currency == a.currency
+                    && m.pricing
+                        .tariff
+                        .as_ref()
+                        .is_none_or(|t| t.price.profile != super::Profile::VideoTokens)
+            });
+        if money == 0 || tokens == 0 && !unit_price {
+            self.finish_read()?;
             return Ok(None);
         }
         let token_limited = a.daily_tokens.is_some() || a.monthly_tokens.is_some();
@@ -1037,8 +1423,8 @@ impl Ledger {
         })))
     }
 }
-fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
-    let mut ledger = match Ledger::open(&s.config) {
+fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>, database: Database) {
+    let mut ledger = match Ledger::open_with(&s.config, database) {
         Ok(l) => l,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -1049,7 +1435,15 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
         .append(&Event::PriceBook {
             boot: s.boot,
             models: s.config.models.clone(),
+            tariffs: s.config.tariffs.clone(),
             speech_models: s.config.speech_models.clone(),
+            video_models: s
+                .config
+                .video_models
+                .iter()
+                .filter(|m| m.pricing.tariff.is_some())
+                .cloned()
+                .collect(),
         })
         .and_then(|_| ledger.file.sync_all().map_err(Error::from))
     {
@@ -1073,6 +1467,9 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
             }
         }
     }
+    let mut next_check = std::time::Instant::now();
+    s.unknown
+        .store(ledger.reconciliation.pending_count(), Relaxed);
     let tasks = ledger.video_jobs.len() as u64;
     let settled = ledger
         .video_jobs
@@ -1086,10 +1483,18 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
     if ready.send(Ok(())).is_err() {
         return;
     }
-    let mut batch = Vec::with_capacity(s.config.batch_records);
+    // Itemized statements contain up to twelve bounded lines per request.
+    let batch_cap = if s.config.tariffs.is_empty()
+        && s.config.speech_models.iter().all(|m| m.tariff.is_none())
+    {
+        s.config.batch_records
+    } else {
+        s.config.batch_records.min(128)
+    };
+    let mut batch = Vec::with_capacity(batch_cap);
     loop {
         batch.clear();
-        while batch.len() < s.config.batch_records {
+        while batch.len() < batch_cap {
             match s.queue.pop() {
                 Some(r) => batch.push(r),
                 None => break,
@@ -1100,13 +1505,24 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
                 let Some(command) = s.video_queue.pop() else {
                     break;
                 };
+                ledger.begin()?;
+                if ledger.backend.shared() {
+                    let tasks = ledger.video_jobs.len() as u64;
+                    s.video_tasks.store(tasks, Relaxed);
+                    s.video_unsettled
+                        .store(tasks - ledger.video_settled, Relaxed);
+                    s.video_settled.store(ledger.video_settled, Relaxed);
+                }
                 ledger.process_video(command, &s, &grants)?;
+                ledger.finish_read()?;
             }
             if !batch.is_empty() {
                 #[cfg(test)]
                 if s.fail_flush.swap(false, Relaxed) {
                     return Err(Error::Config("injected writer failure".into()));
                 }
+                ledger.stage_batch(&batch)?;
+                ledger.begin()?;
                 let event = Event::Batch {
                     id: ledger
                         .last_batch
@@ -1115,7 +1531,7 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
                     records: std::mem::take(&mut batch),
                 };
                 ledger.append(&event)?;
-                ledger.file.sync_all()?;
+                ledger.ack_batch()?;
                 if let Event::Batch { records, .. } = event {
                     for r in &records {
                         if let Some(g) = grants.get(&r.grant_id) {
@@ -1131,7 +1547,7 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
                                         r.reserved_quanta
                                             - quanta(r.charge_peta.expect("validated"))
                                                 .map_err(|_| Error::Busy)?,
-                                        if g.token_limited && r.speech.is_none() {
+                                        if g.token_limited && r.reserved_tokens != 0 {
                                             r.reserved_tokens - r.usage.total().expect("validated")
                                         } else {
                                             0
@@ -1148,6 +1564,20 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
                     batch = records;
                 }
             }
+            if let Some(path) = &s.config.reconciliation_file
+                && (ledger.backend.shared() || ledger.reconciliation.pending_count() > 0)
+                && std::time::Instant::now() >= next_check
+            {
+                let (resolved, paid) = ledger.reconcile(path)?;
+                if ledger.backend.shared() {
+                    s.unknown
+                        .store(ledger.reconciliation.pending_count(), Relaxed);
+                } else {
+                    s.unknown.fetch_sub(resolved, Relaxed);
+                }
+                s.settled.fetch_add(paid, Relaxed);
+                next_check = std::time::Instant::now() + Duration::from_secs(1);
+            }
             let stopping = s.stop.load(Acquire);
             let (day, month) = day_month();
             for g in grants.values() {
@@ -1161,20 +1591,49 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
                     let Some(index) = s.refills.pop() else { break };
                     let account = &s.accounts[index];
                     account.queued.store(false, Relaxed);
+                    ledger.begin()?;
                     ledger.update_blocked(&s, index, day, month);
                     if let Some(g) = account.current.load_full() {
                         let need = account.needed.load(Relaxed);
                         let pool = g.money.load(Relaxed);
-                        if need > pool {
-                            let (available, _, _) = ledger.available(g.account, day, month)?;
-                            if available >= need - pool {
+                        let token_need = if g.token_limited && ledger.backend.shared() {
+                            account
+                                .needed_tokens
+                                .load(Relaxed)
+                                .saturating_sub(g.tokens.load(Relaxed))
+                        } else {
+                            0
+                        };
+                        let deficit = need.saturating_sub(pool);
+                        if deficit > 0 || token_need > 0 {
+                            let (available, remaining, _) =
+                                ledger.available(g.account, day, month)?;
+                            if available >= deficit && remaining >= token_need {
+                                let (money, tokens) = match ledger.backend.config() {
+                                    Some(db) => (
+                                        if deficit > 0 {
+                                            available.min(db.lease_quanta.max(deficit))
+                                        } else {
+                                            0
+                                        },
+                                        if token_need > 0 {
+                                            remaining.min(db.lease_tokens.max(token_need))
+                                        } else {
+                                            0
+                                        },
+                                    ),
+                                    None => (available, 0),
+                                };
                                 ledger.append(&Event::Topup {
                                     id: g.id,
-                                    money: available,
+                                    money,
+                                    tokens,
                                 })?;
                                 ledger.file.sync_all()?;
-                                g.money.fetch_add(available, Release);
+                                g.money.fetch_add(money, Release);
+                                g.tokens.fetch_add(tokens, Release);
                                 account.needed.store(0, Relaxed);
+                                account.needed_tokens.store(0, Relaxed);
                                 account.blocked.store(0, Release);
                             }
                         }
@@ -1188,7 +1647,9 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
                         grants.insert(g.id, g.clone());
                         account.current.store(Some(g));
                         account.needed.store(0, Relaxed);
+                        account.needed_tokens.store(0, Relaxed);
                     }
+                    ledger.finish_read()?;
                 }
             }
             // Only known free credits are returned. Old-boot grants are NEVER reclaimed here.
@@ -1225,6 +1686,10 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
             // Admission is sealed and every admitted slot has a durable completion.
             // Unused TLS slices may still exist: reclaim from ledger evidence, not stale RAM.
             for g in grants.values() {
+                if ledger.begin().is_err() {
+                    s.healthy.store(false, Release);
+                    return;
+                }
                 if let Some(root) = ledger.grants.get(&g.id) {
                     let money = root.money - root.returned - root.spent - root.unknown;
                     let tokens = root.tokens
@@ -1244,6 +1709,10 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
                         return;
                     }
                 }
+                if ledger.finish_read().is_err() {
+                    s.healthy.store(false, Release);
+                    return;
+                }
             }
             if ledger.file.sync_all().is_err() {
                 s.healthy.store(false, Release);
@@ -1260,10 +1729,12 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>) {
 mod tests {
     use super::*;
     static TEMP: AtomicU64 = AtomicU64::new(0);
-    fn config() -> AccountingConfig {
+    pub(super) fn config() -> AccountingConfig {
         AccountingConfig {
+            reconciliation_file: None,
             speech_models: vec![],
             video_models: vec![],
+            tariffs: Vec::new(),
             max_video_tasks: 100_000,
             prewarm_accounts: vec![1],
             journal: std::env::temp_dir().join(format!(
@@ -1307,6 +1778,9 @@ mod tests {
         c.accounts.push(other);
         let boot = [1; 16];
         let done = CompletionRecord {
+            reconcile_output_cap: None,
+            funded_input: None,
+            rating: None,
             realtime: None,
             speech: None,
             boot,
@@ -1351,7 +1825,11 @@ mod tests {
                 money: 40,
                 tokens: 60,
             },
-            Event::Topup { id: 1, money: 10 },
+            Event::Topup {
+                id: 1,
+                money: 10,
+                tokens: 0,
+            },
             completion,
             Event::Return {
                 id: 1,
@@ -1397,6 +1875,116 @@ mod tests {
         assert_balances(&reopened);
         drop(reopened);
         std::fs::remove_file(c.journal).unwrap();
+    }
+    #[test]
+    fn reconciliation_conserves_grant_and_period_limits_across_wal_replay() {
+        use serde_json::json;
+        let mut cfg = config();
+        cfg.accounts[0].daily_tokens = Some(100);
+        cfg.accounts[0].monthly_spend_quanta = Some(100);
+        let mut ledger = Ledger::open(&cfg).unwrap();
+        let boot = [1; 16];
+        let price = serde_json::from_value(json!({
+            "model":"text","price_version":1,"max_input_tokens":10,"max_output_tokens":5,
+            "pricing":{"currency":"USD","input_per_million":"0.001","output_per_million":"0.002"}
+        }))
+        .unwrap();
+        ledger
+            .append(&Event::PriceBook {
+                boot,
+                models: vec![price],
+                tariffs: vec![],
+                speech_models: vec![],
+                video_models: vec![],
+            })
+            .unwrap();
+        ledger
+            .append(&Event::Grant {
+                id: 1,
+                boot,
+                account: 1,
+                day: 1,
+                month: 1,
+                money: 40,
+                tokens: 30,
+            })
+            .unwrap();
+        let record = |sequence| CompletionRecord {
+            reconcile_output_cap: Some(5),
+            funded_input: None,
+            rating: None,
+            realtime: None,
+            speech: None,
+            boot,
+            sequence,
+            grant_id: 1,
+            tenant_id: 1,
+            credential_id: 1,
+            account_id: 1,
+            model_index: 0,
+            price_version: 1,
+            reserved_quanta: 20,
+            reserved_tokens: 15,
+            charge_peta: None,
+            usage: TokenCounts::default(),
+            outcome: Outcome::Unknown,
+        };
+        ledger
+            .append(&Event::Batch {
+                id: 1,
+                records: vec![record(1), record(2)],
+            })
+            .unwrap();
+        let path = cfg.journal.with_extension("receipts");
+        let proof = |seq, id: &str, result| {
+            json!({
+                "event_id":format!("{:032x}:{}",u128::from_be_bytes(boot),seq),
+                "receipt_id":id,"grant_id":1,"account_id":1,"model":"text","currency":"USD","price_version":1,"result":result
+            })
+        };
+        let publish = |rows| std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+        let paid = proof(
+            1,
+            "a",
+            json!({"outcome":"FINAL","input":4,"output":2,"total":6,"cached":0,"created":0}),
+        );
+        let release = json!({"outcome":"UNSENT"});
+        for page in [
+            json!([paid, proof(1, "b", release.clone())]),
+            json!([paid, proof(2, "a", release.clone())]),
+            json!([proof(1, "a", json!({"outcome":"UNSENT","input":1}))]),
+            json!([proof(
+                1,
+                "a",
+                json!({"outcome":"FINAL","input":4,"output":2,"total":5,"cached":0,"created":0})
+            )]),
+        ] {
+            publish(page);
+            assert_eq!(ledger.reconcile(&path).unwrap(), (0, 0));
+            assert_eq!(ledger.available(1, 1, 1).unwrap(), (60, 70, 40));
+        }
+        publish(json!([paid]));
+        assert_eq!(ledger.reconcile(&path).unwrap(), (1, 1));
+        assert_eq!(ledger.reconcile(&path).unwrap(), (0, 0));
+        assert_eq!(ledger.available(1, 1, 1).unwrap(), (72, 79, 20));
+        drop(ledger);
+        let mut ledger = Ledger::open(&cfg).unwrap();
+        publish(json!([proof(2, "a", release.clone())]));
+        assert_eq!(ledger.reconcile(&path).unwrap(), (0, 0));
+        publish(json!([proof(2, "b", release)]));
+        assert_eq!(ledger.reconcile(&path).unwrap(), (1, 0));
+        drop(ledger);
+        let ledger = Ledger::open(&cfg).unwrap();
+        assert_eq!(ledger.available(1, 1, 1).unwrap(), (92, 94, 0));
+        let g = ledger.grants[&1];
+        assert_eq!(
+            (g.spent, g.returned, g.spent_tokens, g.returned_tokens),
+            (8, 32, 6, 24)
+        );
+        assert_eq!((g.unknown, g.unknown_tokens), (0, 0));
+        drop(ledger);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(cfg.journal).unwrap();
     }
     #[test]
     fn precision_and_conservative_rounding() {
@@ -1538,8 +2126,10 @@ mod recovery_tests {
     static TEMP: AtomicU64 = AtomicU64::new(0);
     fn config() -> AccountingConfig {
         AccountingConfig {
+            reconciliation_file: None,
             speech_models: vec![],
             video_models: vec![],
+            tariffs: Vec::new(),
             max_video_tasks: 100_000,
             prewarm_accounts: vec![1],
             journal: std::env::temp_dir().join(format!(

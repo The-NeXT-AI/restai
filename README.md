@@ -31,7 +31,7 @@ curl http://127.0.0.1:8080/v1/clairic \
 
 同一协议支持 `clairic` 和 `clairic-flash`；Workers AI REST 的 URL 和 `upstream_model` 要选同一个模型。网关仅改写固定模型选择器，透传 `fields`、内嵌图片、PDF 和 `options`，并保留成功响应原有的 `answers`、置信度和 `result` 封装。
 
-按上游最终 `usage.input_tokens` 估价；它已包含重复处理的状态/媒体及重试，不再叠加 `passes`、`image_tokens` 或其他拆分。`usage.output_tokens` 仍记录，但价格必须为零。静态密钥用 `[[observability.operation_prices]]`（按上游 origin、协议和模型匹配），直接 BYOK 用 `[[byok.prices]]`。没配价或缺乏可信用量时，费用留空。费率由部署者配置，不随厂商促销自动切换。此处只产出成本报告，不是租户扣款；不支持 SSE、multipart 或聊天/Jev 转换。
+按上游最终 `usage.input_tokens` 估价；它已包含重复处理的状态/媒体及重试，不再叠加 `passes`、`image_tokens` 或其他拆分。`usage.output_tokens` 仍记录，但价格必须为零。静态密钥用 `[[observability.operation_prices]]`（按上游 origin、协议和模型匹配），直接 BYOK 用 `[[byok.prices]]`。没配价或缺乏可信用量时，费用留空。费率由部署者配置，不随厂商促销自动切换。上述两种价目只产出成本报告。Jev、Clairic 和 Flash 的本机预付使用[独立的销售合同](src/core/examples/billing-multimodal.toml)。Clairic 不支持 SSE、multipart 或聊天/Jev 转换。
 
 ## Gemini Interactions API
 
@@ -39,15 +39,17 @@ curl http://127.0.0.1:8080/v1/clairic \
 
 ## HTTP → WebSocket 语音桥接
 
-支持用普通 HTTP 音频接口调用 DashScope Paraformer ASR / CosyVoice TTS 的 WS 上游：`openai-transcriptions → dashscope-asr-ws`、`openai-speech → dashscope-tts-ws`。单请求单任务、非流式、受限 PCM/WAV；支持本机 `access.accounting` 按 ASR 秒数 / TTS 字符数计费，与 token 请求共用余额和 WAL，不把语音单位伪装成 token。CLI / Embed 共用执行器；Portal / token TPM 暂不支持。见 [配置示例](src/core/examples/speech-bridge.toml) 和 [计费配置](src/core/examples/speech-bridge-billing.toml)。
+每次 HTTP 请求对应一个非流式任务。`openai-transcriptions → dashscope-asr-ws` 接受单声道 PCM16 或 WAV，可返回 JSON、文本、SRT 和 WebVTT。字幕需要 Paraformer 返回每个最终句的起止时间。`openai-speech → dashscope-tts-ws` 支持 PCM、WAV、MP3 和 Ogg Opus，省略 `response_format` 时默认 MP3。`gemini-speech → dashscope-tts-ws` 支持 PCM、WAV 和 8 kHz G.711。
+
+CLI 与 Embed 共用执行器。本机 `access.accounting` 按识别时长、合成字符数或终态输入输出 token 结算。每个任务只选一份合同，与普通请求共用余额和 WAL。语音 TPM 仅适用于 token 合同。见[桥接示例](src/core/examples/speech-bridge.toml)、[单价配置](src/core/examples/speech-bridge-billing.toml)和[分项配置](src/core/examples/billing-multimodal.toml)。
 
 ## 原生 WebSocket 实时语音识别 / 合成
 
-复用 `dashscope-asr-ws` / `dashscope-tts-ws` 作为两端协议，支持 WS 二进制 PCM 实时识别、原生中间结果回传、分段文本 TTS 与音频即时输出。兼容 ASR token 元数据和最终累计 usage，不新增模型专用后端；原有 HTTP 桥接保留。CLI / Embed 共用鉴权、限额、取消和本机单位计费。见 [配置](src/core/examples/speech-websocket.toml)、[本机计费配置](src/core/examples/speech-websocket-billing.toml) 与 [客户端示例](src/core/examples/speech_websocket.py)。
+复用 `dashscope-asr-ws` / `dashscope-tts-ws` 作为两端协议，支持 WS 二进制 PCM 实时识别、原生中间结果回传、分段文本 TTS 与 PCM、MP3、Ogg Opus 音频即时输出。兼容 ASR token 元数据和最终累计 usage，不新增模型专用后端；原有 HTTP 桥接保留。CLI / Embed 共用鉴权、限额、取消和本机单位计费。见 [配置](src/core/examples/speech-websocket.toml)、[本机计费配置](src/core/examples/speech-websocket-billing.toml) 与 [客户端示例](src/core/examples/speech_websocket.py)。
 
 ## 原生 WebSocket 与实时模型
 
-已新增 `openai-responses-ws` / `openai-realtime` / `gemini-live` 原生 WS/WSS 会话；可显式让原生 Responses 同一路径兼容 HTTP JSON/SSE 和 WebSocket。支持 OpenAI Realtime ↔ Gemini Live 的手动回合文本/音频/普通函数转换，三种 WS 协议均可挂载 Rust / JavaScript WS filters。CLI 与 Embed 共用执行和本机余额冻结/模态精确定价/持久账本；实时转换在 Rust 内核完成，不用 SSE 伪装双向语音。付费模式具有明确回合、usage 证据和额外费用限制，尚不是所有 Live/VAD/工具/Portal 功能的完整实现。见 [原生离线配置](src/core/examples/websocket.toml) / [跨协议+插件示例](src/core/examples/websocket-cross.toml)。
+支持 `openai-responses-ws`、`openai-realtime`、`openai-live`、`gemini-live` 和 `gemini-live-interactions` 原生 WS/WSS 会话；可显式让原生 Responses 同一路径兼容 HTTP JSON/SSE 和 WebSocket。支持 OpenAI Realtime ↔ Gemini Live 的手动回合文本/音频/普通函数转换，五种 WS 协议均可挂载 Rust / JavaScript WS filters。CLI 与 Embed 共用执行和本机余额冻结/模态精确定价/持久账本；实时转换在 Rust 内核完成，不用 SSE 伪装双向语音。付费模式具有明确回合、usage 证据和额外费用限制，尚不是所有 Live/VAD/工具/Portal 功能的完整实现。见 [原生离线配置](src/core/examples/websocket.toml) / [跨协议+插件示例](src/core/examples/websocket-cross.toml)。
 
 ## Responses 与多模态端点
 
@@ -55,11 +57,13 @@ curl http://127.0.0.1:8080/v1/clairic \
 
 本地示例见 [multimodal.toml](src/core/examples/multimodal.toml)。
 
-本机 `access.accounting` 已支持 OpenAI / Veo 视频按秒定价、共享余额冻结、持久任务归属、幂等创建/结算和证据核销；Portal 中心媒体结算仍未接通。离线配置见 `src/core/examples/video-billing.toml`。
+本机 `access.accounting` 支持 OpenAI / Veo 视频按秒定价、共享余额冻结、持久任务归属、幂等创建和结算。提供额外可信终态用量的兼容上游还可按组合时长、生成 token 或输入输出分项计价。Portal v3 可通过[协商后的计量规范](docs/billing-design.md#107-portal-分项结算与流式证据)绑定一条异步任务，由 Portal 核销。离线配置见[视频单价](src/core/examples/video-billing.toml)和[视频分项](src/core/examples/billing-multimodal.toml)。
 
 音频可通过 S3 预签名 PUT 直传；视频内容可有界分片写入私有 S3 并返回预签名 GET。支持自定义兼容 endpoint / region / 寻址 / 临时凭据，默认不启用。配置示例见 `src/core/examples/s3-media.toml`。
 
 ## 官方协议契约测试
+
+[按协议查询参数报错原因和网关补偿规则](docs/protocol-parameter-errors.md)。[协议二次复查](docs/protocol-recheck-2026-12-23.md)列出 46 个适配器的参数映射、保留限制与验证结果。[上轮修复对照表](docs/protocol-compatibility.md)列出了版本选择、语音和检索路由设置、历史兼容端点与实测范围。[实时接入示例](src/core/examples/live-protocols.toml)包含 Realtime、翻译、WebRTC 和 Gemini Live Interactions。
 
 CI 校验五种聊天协议的独立 fixtures，并运行协议转换、本地 HTTP 和实际 WASM ABI 测试。这些离线测试不等于厂商兼容认证。
 
@@ -173,7 +177,7 @@ export ANTHROPIC_API_KEY='你的密钥'
 cargo run --locked --release
 ```
 
-- `restai.toml`：OpenAI 客户端 → Anthropic，同时提供原生 `/v1/messages` 入口；两者使用公开模型名 `anthropic/claude-sonnet-4-5`。
+- `restai.toml`：OpenAI 客户端 → Anthropic，同时提供原生 `/v1/messages` 入口；两者使用公开模型名 `anthropic/claude-sonnet-5-6`。
 - `src/core/examples/openai.toml`：Anthropic 客户端 → OpenAI。
 - `src/core/examples/gemini.toml`：OpenAI 客户端 → Gemini；自动切换 `:generateContent` / `:streamGenerateContent?alt=sse`。Gemini 模型由 URL 决定，不设置 `upstream_model`。
 - `--check`：验证语法、协议、路由和资源配置，不要求密钥环境变量存在；实际启动会校验。
@@ -182,9 +186,15 @@ cargo run --locked --release
 
 `upstream_url` 必须是完整固定 API endpoint。默认上游密钥从环境读取，不转发客户端的 Authorization、Cookie 或任意请求头；显式启用 BYOK 的路由仅提取指定凭据，按目标上游协议重新构造认证头；禁用重定向和环境代理。上游错误保留 4xx/5xx 和 Retry-After，并在最多读取 16 KiB / 200 ms 后提取 JSON 中的 `error.message`、字符串 `error` 或 `message`，遮蔽已知凭据、限制消息长度后放入客户端协议的错误体；空白、非 JSON、过大、压缩或读取失败的错误体回退为包含上游 HTTP 状态的说明，不透传原始 metadata/HTML，也不盲目重试计费请求。
 
-### 跨协议请求字段：显式转发或丢弃
+### 跨协议请求字段和兼容模式
 
-默认仍严格校验协议字段。对固定上游的跨协议推理入口，可以在现有 `[[routes]]` **之后**按入口的精确 `path` 加规则。例如 Anthropic Messages → Qwen Chat Completions：
+跨协议转换默认采用宽松策略。网关先保留目标支持的设置，再应用已有的本地补偿。五种内置文本协议之间会跳过无对应能力的可选参数和未知顶层扩展，不会把这些键照搬给上游。多候选请求只生成一条结果，不重复调用上游。正文、工具参数、Schema 和媒体数据不会按扩展字段清理。原生透传、鉴权、资源归属和计费校验保持原有规则。
+
+需要严格转换时，在 TOML 文件顶部、首个表之前设置 `strict_protocol_conversion = true`。Rust 网关和客户端的配置也提供同名布尔字段。直接调用单个协议的解码器或编码器仍校验该端的字段。详见[各协议仍会报错的参数与降级结果](docs/protocol-loose-errors.md)和[严格模式对照](docs/protocol-parameter-errors.md#默认宽松转换)。
+
+宽松转换可能改变交付方式。前台请求的 `store:true` 按无状态处理，不能依靠返回 ID 续写。图片 URL 请求可降为内联数据，OpenAI 语音转 Gemini 时未指定格式默认返回 WAV。OpenAI 向量转 Cohere 时若请求和路由都未指定 `input_type`，默认采用 `search_document`，查询向量请指定 `search_query`。
+
+需要转发上游特有的字段时，可以在固定入口的 `[[routes]]` 之后按精确 `path` 加规则。以下示例将 Anthropic Messages 转到 Qwen Chat Completions。
 
 ```toml
 [request_fields."/v1/messages"]
@@ -198,7 +208,7 @@ drop = [
 ```
 
 - `forward`：只接受顶层字段名。把这些字段暂时取出，常规转换成功后以原字段名、原 JSON 值加到上游请求。上游必须支持该字段；如果与转换生成的字段冲突，拒绝请求，不覆盖。
-- `drop`：转换前删除指定的 JSON 对象字段。路径以 `/` 开头，`*` 只匹配数组中的元素（不能放在末尾）；不存在的字段不报错。两份列表之外的字段仍遵守适配器白名单。
+- `drop`：转换前删除指定的 JSON 对象字段。路径以 `/` 开头，`*` 只匹配数组中的元素（不能放在末尾）；不存在的字段不报错。未配置的字段按当前转换策略处理。
 - 只处理请求 JSON，不处理 HTTP headers、响应或 SSE。不能覆盖模型、流式、token 上限等网关控制字段。规则配置在固定内置跨协议推理路由上，不能与该路由的模型调度、BYOK 或启用的 access、Portal、服务端工具共用。
 - 联邦边缘的跨协议入口和共享模型指向相同的 OpenAI Chat Completions 上游时，规则会随模型目录自动同步。中心需要配置相同路径和客户端协议的入口。客户端在该入口选择联邦模型后，中心在转换前使用该节点为此模型发布的规则。本地上游、其他节点和其他入口各用自己的规则。
 - 直连 peer 和反向 WSS 共用目录同步。更新规则或切换边缘上游后，中心在下次成功刷新目录时收到变更。联邦两端都需要支持此功能，旧版本仍可读取原有模型目录。
@@ -207,8 +217,8 @@ Messages → Chat Completions 支持文本型的内联 `messages[].role = "syste
 
 Claude Code 接入本地 Qwen 的配置见 [claude-code-qwen.toml](src/core/examples/claude-code-qwen.toml)。该示例丢弃不能直接交给本地 Chat API 的 Anthropic 缓存、上下文管理和思考控制字段；这不会替 Qwen 自身开启或关闭思考。
 
-- 与 Qwen 配套的 Claude Code profile 建议设 `ENABLE_TOOL_SEARCH=false`，由客户端发完整工具定义。显式 `defer_loading: false` 等同普通函数；真正的延迟工具、Tool Search 和 `tool_reference` 需要原生 Messages，不通过删除延迟标志来模拟。
-- Claude Code 有时会给无签名的思考历史补 `signature: ""`；桥接时保留思考文本，将空串视为无签名。非空签名和 `redacted_thinking` 不会被丢弃或转换成普通 Chat 文本。
+- 与 Qwen 配套的 Claude Code profile 建议设 `ENABLE_TOOL_SEARCH=false`，由客户端发完整工具定义。宽松转换可直接发送已提供定义的工具。仅有 `tool_reference` 时无法还原完整参数和实现。
+- Claude Code 有时会给无签名的思考历史补 `signature: ""`；桥接时保留思考文本，将空串视为无签名。跨协议宽松转换保留可表示的思考文本，跳过供应商私有签名和 `redacted_thinking`。需要回放签名时使用原生路由。
 - `safeguards` 依赖原生上游的权限分类器，不可转发到 Chat 或通过字段规则删除后继续。需要此能力时使用提供该分类器的原生 Messages 路由。
 
 ### Codex CLI 接入 Qwen
@@ -462,8 +472,8 @@ cargo test --locked -p restai-embed --features protocol-openai,javascript --test
 
 | 协议族 | 已接入 / 本轮修复 | 尚未覆盖 |
 | --- | --- | --- |
-| Clairic / Clairic Flash、TypeSafe System One | 原生结构化请求和回答；共享密钥/BYOK 可按可信 token 生成成本报告 | 本地或 Portal 扣费与严格 TPM：未确认整次请求的可验证上界；不做 Jev ↔ Clairic 转换 |
-| OpenAI / Cohere / DashScope Embeddings | 文本用量观测和显式成本估算；Cohere Portal 文本结算读取 `meta.billed_units.input_tokens`，不会把图片单位当作文本单位 | 混合媒体计价和批处理协议未覆盖；不同任务类型、批量约束、向量编码不能通用转换 |
+| Clairic / Clairic Flash、TypeSafe System One | 原生结构化请求和回答、共享密钥/BYOK 成本报告。固定模型有可信整单上限时，可显式启用本机预付或 Portal v3 按输入扣款 | 无可信上限的请求、Jev ↔ Clairic 转换 |
+| OpenAI / Cohere / DashScope Embeddings | 文本用量观测、成本估算和固定模型单文本的本机分项扣款。Cohere 读取 `meta.billed_units.input_tokens`，图片单位独立处理 | 混合媒体计价和批处理协议未覆盖；不同任务类型、批量约束、向量编码不能通用转换 |
 | Cohere / DashScope Rerank | 原生调用；DashScope 使用固定模型，Cohere → DashScope 仅转换审计过的文本输入 | 搜索单位、不同模型返回的 token 及多媒体单位没有统一扣费策略 |
 | OpenAI Chat / Responses、Anthropic Messages、Gemini GenerateContent / Interactions | 原生 JSON/SSE 与受限跨协议转换，部分文本模式可付费 | Interactions 没有有界文本扣费证明；状态资源、厂商工具及专属参数不能普遍跨协议转换 |
 | 图像、HTTP/WS 语音、视频、实时协议 | 原生及若干转换组合；按请求或按模态使用显式计量配置 | 并非所有格式、异步资源、实时回合或上游 usage 都能结算；无对应计量证据时不按零费处理 |
@@ -472,7 +482,7 @@ cargo test --locked -p restai-embed --features protocol-openai,javascript --test
 
 - 跨协议支持：文本/system、函数工具定义/调用/结果、token limit、temperature/top_p、stop、tool_choice、流结束、基本 usage。仅一个 choice/candidate。
 - Anthropic 目标要求显式 `max_tokens`，不会偷偷设置可能扩大费用的默认值。Anthropic cached input token 纳入输入 token 总数；厂商特有的缓存/推理/计费细分信息不是无损映射。
-- 图像/音频仅支持部分转换组合；思考协议适配支持 Chat `reasoning_content`、无签名思考的 JSON/SSE 转换及工具续接；不支持的跨协议字段仍明确拒绝：不可映射的签名/加密状态、provider tools、严格 JSON schema/strict tools、logprobs、多候选等。不要假定不同供应商相同数值参数有完全相同语义。
+- 图像和音频支持部分转换组合。聊天请求的可选设置可能降级，例如非 OpenAI 目标会省略逐 token 概率。跨协议无法恢复的会话、权限要求和不可表示的媒体仍会报错。
 - 同协议且无请求 JSON hook 时，只扫描路由字段并保留请求原字节；别名/stream 改写使用 Bytes 切片。未知 JSON 字段和原始 SSE 可透传，但不是完整 HTTP 任意头透明代理。不自动转发 Anthropic beta 等扩展头。
 - Gemini 客户端路由使用固定 `/v1beta/models/<model>:generateContent` / `:streamGenerateContent`，流选择来自路由 URL 或配置 `stream`，而非请求体。
 - JSON 上游成功响应归一化为 200；错误流开始后不能更改 HTTP 状态。转换模式发送 SSE `event: error`；字节直通模式使用传输错误关闭，不伪造 `[DONE]`。
@@ -483,17 +493,41 @@ cargo test --locked -p restai-embed --features protocol-openai,javascript --test
 
 支持客户端每次请求携带自己的**上游服务商 API Key**，网关完成协议转换、JSON/SSE 用量采集与配置价格下的费用估算记录，不代扣平台余额。默认关闭，按路由显式启用；用户 Key 不存入共享配置或记录。配置示例为 `src/core/examples/byok.toml`；OpenRouter 示例见 `src/core/examples/openrouter-byok.toml` 和 `src/core/examples/openrouter_byok.py`。
 
+### 计费账本后端
+
+支持本机独占账本、PostgreSQL 直连和 Portal HTTP 三种模式。原有配置保持有效。多网关共享余额且不依赖 Portal 时，启用 `postgres-ledger` 构建功能，使用[直连配置示例](src/core/examples/postgres-ledger.toml)和[部署及对账说明](docs/postgres-ledger.md)。直连使用独立账本与本机鉴权，切换现有账户前需要核对余额及未决冻结。
+
+### 压缩、网页工具与图像任务
+
+完整协议构建支持 Portal 通过 `openai-response-compact` 选择 [Responses 压缩](https://developers.openai.com/api/reference/resources/responses/methods/compact)，通过 `deepseek-search` 和 `deepseek-fetch` 接入 [DeepSeek Search / Fetch](https://api-docs.deepseek.com/guides/search/)。客户端 JSON 中的 `model` 指向 Portal 公开模型。转发压缩请求时替换为上游模型，转发网页工具时移除此选择字段。网页由上游服务读取，网关自身只连接渠道指定的地址。
+
+图像任务采用 [Midjourney Proxy 的 JSON 操作](https://github.com/trueai-org/midjourney-proxy/blob/main/docs/manual/06-api-reference.md)。为每个操作配置一个独立的同名客户端和上游协议。`mj-imagine`、`mj-blend`、`mj-describe`、`mj-shorten`、`mj-edit`、`mj-retexture`、`mj-action`、`mj-modal` 和 `mj-video` 分别指向 `/mj/submit/<动作>`。`mj-tasks` 指向 `/mj/task/list-by-ids`，只接收 1 至 50 个明确指定的任务 ID。图像字段使用 PNG、JPEG 或 WebP 内联数据，JSON 最多 4 MiB，另受网关本身请求大小限制。禁用回调地址、任意选号和全库任务列表。使用按调用者凭据隔离任务的 Bearer 代理，避免多用户共用同一代理令牌。提交后用代理返回的任务 ID 查询状态，网关不代管任务归属或扣费。
+
+上述新目录项只接受调用方自带上游凭据。配置见相邻 Portal 的 `deploy/local/gateway.multimodal.toml`，请为客户端 Key 开通所需入口和模型。
+
 ### 外部 Portal Key 与在线计费
 
 现已支持同级 `restai-portal` 签发 API Key、充值并作为独立账务中心。网关按需验证热 Key，使用中心预授权额度、本地可信计价、独占 WAL 和批量幂等结算，不同步完整用户或 Key 表。配置示例为 `src/core/examples/portal.toml`。原本机账本模式继续保留，不与 Portal 同时扣款。
 
-本地认证、分层准入和异步 escrow 计费的示例为 `src/core/examples/access.toml`。本机 journal 不是多机账务中心。
+使用 `cargo build --locked -p restai --no-default-features --features protocols` 构建完整协议网关。`target/debug/restai --portal-contract` 输出动态目录方向、传输方式、计量方案和销售协议版本，供 Portal 的 `pnpm gateway:check` 验证。启用分组销售前先升级节点、确认目录回执并排空旧授权。每节点需要独立的 `node_id` 和持久化日志路径。
+
+Portal 目录可将公开模型指向不同厂商模型。授权和扣费按公开模型执行，渠道凭证按健康和权重选择。分组销售开启时，网关在派发前取得跨节点许可，按本次确定的分组价格单独预留。额度按 UTC 分钟计，并发许可到期不会解冻资金。原生 OpenAI Live 和 Gemini Interactions 上游仅支持 BYOK。
+
+同步操作新增文本向量、重排、传统补全、文本审核、Bedrock Converse 和 Vertex GenerateContent。云端请求选用固定模型地址和 Bearer 凭据。预付操作需要相应的多计量价格，重排的搜索单位和 Token 不互换。供应商用量缺失或冲突时保留待核对记录。不要把自带 Key 的地址或临时令牌放入请求 URL。
+
+本机账本使用独占日志，适合单机部署。[原有价目](src/core/examples/access.toml)与[分项销售价](src/core/examples/billing-settlement.toml)共用计价内核和余额。迁移时保留日志路径，将目标模型从 `access.accounting.models` 移到 `access.accounting.tariffs`，同一模型仅允许一份扣款价。[只读试算](src/core/examples/billing-preview.toml)不会冻结或扣除余额。支持范围、流水核对和回滚步骤见[计费设计第 10.5 节](docs/billing-design.md#105-实际扣款与结算)。
+
+[多模态预付示例](src/core/examples/billing-multimodal.toml)覆盖 Jev、Clairic、语音桥和异步视频。结构化决策每次只收一次输入费，原生语音 WS 与语音桥按任务结算，视频沿用建单时的价格。语音和视频迁移时删除对应旧单价，保留原来的任务上限和日志。各类终态必须提供的字段见[第 10.6 节](docs/billing-design.md#106-结构化决策与音视频分项扣款)。Portal 管理端发布 Jev、Clairic、DashScope 语音 token 和视频分项价格时，先迁移 Portal 并开启 `portal.durable_request`。协议、上限和流式异常处理见[第 10.7 节](docs/billing-design.md#107-portal-分项结算与流式证据)。
+
+可选的[动态预留与批量授信](docs/billing-design.md#109-按请求预留批量授信与流式增额)支持按已验证的纯文本输入上限冻结额度。Portal v3 可一次申请多笔独立授权。流式增额需要上游支持暂停协议，普通 SSE 继续预留完整输出上限。
+
+流式中断、用量冲突和异步超时会保留冻结。启用[UNKNOWN 自动对账](docs/billing-design.md#108-unknown-自动对账与解冻)后，账本用可信逐请求回执按原价补扣或解冻。Portal 按供应商启用，本机可配置只读回执文件。
 
 ## Server Tools：直接接入 HTTP MCP
 
 用户可将自己的 **HTTP MCP 服务**注册到 `server_tools`，网关自动发现允许的工具、注入模型函数定义、执行 `tools/call` 并多轮续接。支持 MCP `2026-07-28` / `2025-11-25`、JSON/SSE 工具响应、路由/profile/租户 allowlist、逐轮费用结算、取消及原子重载。普通 SDK 可通过路由默认 profile 使用，无需自行执行工具。
 
-配置示例：[src/core/examples/server_tools.toml](src/core/examples/server_tools.toml)。首版限管理员预授权的只读工具、文本/JSON 结果；下游 SSE 为最终回答有界缓冲输出，**不是逐 token 实时生成**。不支持 stdio、任意 REST/JS 执行器或自动批准写操作。
+配置示例：[src/core/examples/server_tools.toml](src/core/examples/server_tools.toml)。仅调用管理员预授权的只读工具。文本、图片、音频、内联资源和资源链接按有大小限制的 JSON 返回模型，网关不会打开资源链接。下游 SSE 在最终回答完成后输出。不支持 stdio、任意 REST/JS 执行器或自动批准写操作。
 
 ## JavaScript / Rust 自定义协议与计费
 

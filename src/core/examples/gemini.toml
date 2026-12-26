@@ -4,5 +4,5 @@ path = "/v1/chat/completions"
 client_protocol = "openai"
 upstream_protocol = "gemini"
 # Replace this model path with one available to your account.
-upstream_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+upstream_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
 api_key_env = "GEMINI_API_KEY"

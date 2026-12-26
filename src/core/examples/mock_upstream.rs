@@ -71,6 +71,7 @@ async fn reply(req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
         }
         let value = adapter
             .encode_response(&Completion {
+                openai_metadata: None,
                 id: "int_demo".into(),
                 model,
                 content: vec![Content::Text("hello world".into())],

@@ -5,11 +5,62 @@ pub mod request_fields;
 mod speech_bridge;
 pub mod websocket;
 use crate::{Error, Result, plugin::Registry};
+pub use live_webrtc::LiveWebRtcConfig;
+pub(crate) use live_webrtc::{
+    SECRETS_PATH as LIVE_SECRETS_PATH, SESSIONS_PATH as LIVE_SESSIONS_PATH,
+};
 use serde::Deserialize;
 pub use speech_bridge::SpeechBridgeConfig;
-pub use live_webrtc::LiveWebRtcConfig;
-pub(crate) use live_webrtc::{SECRETS_PATH as LIVE_SECRETS_PATH, SESSIONS_PATH as LIVE_SESSIONS_PATH};
 use std::{collections::HashSet, net::SocketAddr, path::Path};
+
+/// Explicit proxy settings for the inference HTTP pool. The URL is selected
+/// by destination scheme. Unset schemes connect directly, ignoring ambient
+/// process proxy variables. Userinfo is sensitive and must not be logged.
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpstreamProxy {
+    pub http: Option<String>,
+    pub https: Option<String>,
+    pub no_proxy: String,
+}
+
+impl UpstreamProxy {
+    /// Apply the same destination rules to auxiliary provider clients.
+    pub fn proxies(&self) -> Result<Vec<reqwest::Proxy>> {
+        let mut proxies = Vec::new();
+        for (https, value) in [(false, &self.http), (true, &self.https)] {
+            let Some(value) = value else { continue };
+            let invalid =
+                || Error::Config("invalid inference proxy URL (expected HTTP or HTTPS)".into());
+            let url = reqwest::Url::parse(value).map_err(|_| invalid())?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host().is_none()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(invalid());
+            }
+            let proxy = if https {
+                reqwest::Proxy::https(url)
+            } else {
+                reqwest::Proxy::http(url)
+            }
+            .map_err(|_| invalid())?;
+            proxies.push(proxy.no_proxy(reqwest::NoProxy::from_string(&self.no_proxy)));
+        }
+        Ok(proxies)
+    }
+}
+
+impl std::fmt::Debug for UpstreamProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamProxy")
+            .field("http", &self.http.is_some())
+            .field("https", &self.https.is_some())
+            .finish_non_exhaustive()
+    }
+}
 
 /// Default CLI configuration, relative to the current working directory.
 pub const DEFAULT_CONFIG_PATH: &str = "restai.toml";
@@ -54,6 +105,7 @@ pub struct Config {
     pub body_timeout_secs: u64,
     pub downstream_write_timeout_secs: u64,
     pub connect_timeout_secs: u64,
+    pub upstream_proxy: UpstreamProxy,
     /// Additional PEM trust anchors for private HTTPS upstreams; verification stays enabled.
     pub upstream_ca_file: Option<std::path::PathBuf>,
     /// Independent HTTPS pools per worker. Opt in only when the upstream permits it.
@@ -80,6 +132,7 @@ pub struct Config {
     pub allow_unauthenticated: bool,
     pub portal: Option<std::sync::Arc<crate::portal::PortalConfig>>,
     pub access: Option<std::sync::Arc<crate::access::AccessConfig>>,
+    pub billing_backend: Option<crate::access::BillingBackend>,
     pub media_storage: Option<std::sync::Arc<crate::storage::S3Config>>,
     pub routing: crate::routing::RoutingConfig,
     pub inference_retry: inference_retry::InferenceRetryConfig,
@@ -87,6 +140,12 @@ pub struct Config {
     pub observability: crate::telemetry::ObservabilityConfig,
     pub logging: crate::logging::LoggingConfig,
     pub routes: Vec<Route>,
+    /// Per-route defaults for conversions with no protocol-independent choice.
+    #[serde(default)]
+    pub operation_defaults: std::collections::BTreeMap<String, OperationDefaults>,
+    /// Reject unsupported optional fields on cross-protocol requests.
+    #[serde(default)]
+    pub strict_protocol_conversion: bool,
     /// Explicit JSON field exceptions on fixed cross-protocol inference routes.
     pub request_fields: std::collections::BTreeMap<String, request_fields::RequestFieldPolicy>,
     /// Set once a portal catalog merge ran; a [byok] section may then legally
@@ -146,6 +205,7 @@ impl Default for Config {
             body_timeout_secs: 30,
             downstream_write_timeout_secs: 30,
             connect_timeout_secs: 10,
+            upstream_proxy: Default::default(),
             upstream_ca_file: None,
             upstream_pool_shards: 1,
             upstream_pool_max_shards: None,
@@ -162,6 +222,7 @@ impl Default for Config {
             allow_unauthenticated: false,
             portal: None,
             access: None,
+            billing_backend: None,
             media_storage: None,
             routing: Default::default(),
             inference_retry: Default::default(),
@@ -169,6 +230,8 @@ impl Default for Config {
             observability: Default::default(),
             logging: Default::default(),
             routes: Vec::new(),
+            operation_defaults: Default::default(),
+            strict_protocol_conversion: false,
             request_fields: Default::default(),
             javascript: Vec::new(),
             portal_catalog_applied: false,
@@ -331,6 +394,9 @@ impl Config {
         Ok(())
     }
     pub fn validate(&self, registry: &Registry) -> Result<()> {
+        if let Some(backend) = &self.billing_backend {
+            backend.validate(self)?;
+        }
         for protocol in self.inference_retry.protocols.keys() {
             registry.adapter(protocol)?;
         }
@@ -573,6 +639,12 @@ impl Config {
                     {
                         return Err(Error::Config("operation routes require a fixed model and forbid chat filters or stream overrides; only native OpenAI image generation supports local model routing".into()));
                     }
+                    if source.operation == crate::protocol::operations::Operation::RealtimeCall
+                        && (self.access.is_some() || self.portal.is_some())
+                        && !r.byok
+                    {
+                        return Err(Error::Config("Realtime WebRTC calls require host-managed access or BYOK because subsequent media bypasses gateway accounting".into()));
+                    }
                     if (source.resource()
                         || source.operation == crate::protocol::operations::Operation::VideoList)
                         && self.access.is_some()
@@ -613,7 +685,23 @@ impl Config {
                 a.accounting.is_some() || a.tenants.iter().any(|t| t.tokens_per_minute.is_some())
             });
             let cap = upstream.metering_capabilities();
+            let funded_operation = self
+                .access
+                .as_ref()
+                .and_then(|a| a.accounting.as_ref())
+                .is_some_and(|a| {
+                    a.tariffs.iter().any(|t| {
+                        matches!(
+                            t.price.profile,
+                            crate::billing::rating::Profile::Embedding
+                                | crate::billing::rating::Profile::Jev
+                                | crate::billing::rating::Profile::Clairic
+                        ) && t.protocol == upstream.name()
+                            && r.upstream_model.as_deref() == Some(t.upstream())
+                    })
+                });
             if (strict
+                && !funded_operation
                 && self.video_model(&r.path).is_none()
                 && self.speech_model(&r.path).is_none()
                 && !cap.bounded_text_tools)
@@ -646,11 +734,57 @@ impl Config {
             }
             upstream.upstream_urls(u, r.upstream_model.as_deref())?;
         }
+        for (path, defaults) in &self.operation_defaults {
+            let route = self
+                .routes
+                .iter()
+                .find(|r| r.path == *path)
+                .ok_or_else(|| {
+                    Error::Config(format!(
+                        "operation_defaults references unknown route {path}"
+                    ))
+                })?;
+            if let Some(kind) = defaults.input_type.as_deref()
+                && (route.client_protocol != "openai-embeddings"
+                    || route.upstream_protocol != "cohere-embeddings"
+                    || !matches!(
+                        kind,
+                        "search_document" | "search_query" | "classification" | "clustering"
+                    ))
+            {
+                return Err(Error::Config(format!(
+                    "invalid Cohere input_type on {path}"
+                )));
+            }
+            if !defaults.voices.is_empty()
+                && (!matches!(
+                    (
+                        route.client_protocol.as_str(),
+                        route.upstream_protocol.as_str()
+                    ),
+                    ("openai-speech", "gemini-speech")
+                        | ("gemini-speech", "openai-speech")
+                        | ("openai-speech" | "gemini-speech", "dashscope-tts-ws")
+                ) || defaults.voices.iter().any(|(k, v)| {
+                    k.trim().is_empty()
+                        || v.trim().is_empty()
+                        || k.len() > 256
+                        || v.len() > 256
+                        || k.contains(char::is_control)
+                        || v.contains(char::is_control)
+                }))
+            {
+                return Err(Error::Config(format!("invalid voice mapping on {path}")));
+            }
+        }
         request_fields::validate(self, registry)?;
         self.token_counting.validate_origins(self, registry)?;
         Ok(())
     }
     pub fn validate_secrets(&self) -> Result<()> {
+        if let Some(name) = self.billing_backend.as_ref().and_then(|b| b.secret()) {
+            secret(name)?;
+        }
         for name in self
             .gateway_api_key_env
             .iter()
@@ -693,10 +827,14 @@ pub(crate) fn secret(name: &str) -> Result<String> {
 
 mod byok;
 mod catalog;
+mod channel_keys;
+pub use channel_keys::ChannelKeys;
 pub(crate) mod catalog_protocols;
 mod simplified;
 pub use byok::{ByokConfig, ByokPrice};
-pub use catalog::{Catalog, CatalogModel, CatalogProvider, CatalogRouting, CatalogTier, CatalogUpstream};
+pub use catalog::{
+    Catalog, CatalogModel, CatalogProvider, CatalogRouting, CatalogTier, CatalogUpstream,
+};
 
 pub(crate) use byok::{Credential, PreparedByok, price_origin, validate_input_only_price};
 pub(crate) mod policy;
@@ -770,4 +908,11 @@ models = ["m"]
         ));
         assert!(c.validate(&Registry::builtins()).is_ok());
     }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OperationDefaults {
+    pub input_type: Option<String>,
+    pub voices: std::collections::BTreeMap<String, String>,
 }

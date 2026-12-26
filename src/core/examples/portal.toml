@@ -23,11 +23,20 @@ max_grants = 4096
 grant_max_bytes = 67108864
 grant_amount = "1"
 grant_tokens = 1000000
+# Optional after the Portal stream_credit migration. Defaults preserve legacy funding.
+# v3_grant_batch = 3
+# request_output_bound = true
 # Opt in to per-call intent + terminal fsync. Default is false (fast escrow).
 durable_request = true
 # Optional: bind the actual configured upstream endpoint to a Portal audit source.
 # [portal.supplier_routes]
 # "http://127.0.0.1:9090/v1/messages" = "local-supplier"
+
+# Only for providers that PAUSE at a cumulative token ceiling. The ordinary
+# mock upstream does not implement the credit protocol. See billing-design §10.9.
+# [portal.stream_windows."https://inference.example/v1/messages"]
+# step = 256
+# ack_url = "https://inference.example/credit"
 
 [[routes]]
 path = "/v1/chat/completions"

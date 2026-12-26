@@ -34,10 +34,31 @@ fn invalid(s: &str) -> Error {
 fn unsupported() -> Error {
     Error::Unsupported("reasoning controls have no lossless target mapping; use native protocol or a provider adapter".into())
 }
+#[cfg(feature = "protocol-gemini")]
+pub(super) fn interactions(g: Ref<'_>) -> Result<Option<ReasoningConfig>> {
+    // Both Google APIs use the same levels. Use GenerateContent as the
+    // canonical spelling so visibility survives a round trip.
+    let mut config = json!({});
+    if let Some(level) = g.get("thinking_level").filter(|v| !v.is_null()) {
+        let Some(level @ ("minimal" | "low" | "medium" | "high" | "xhigh")) = level.as_str() else {
+            return Err(invalid("invalid thinking_level"));
+        };
+        config["thinkingConfig"]["thinkingLevel"] = json!(level.to_ascii_uppercase());
+    }
+    if let Some(summary) = g.get("thinking_summaries").filter(|v| !v.is_null()) {
+        config["thinkingConfig"]["includeThoughts"] = match summary.as_str() {
+            Some("auto") => json!(true),
+            Some("none") => json!(false),
+            _ => return Err(invalid("invalid thinking_summaries")),
+        };
+    }
+    decode(Ref::Compat(&config), "gemini", &["thinkingConfig"])
+}
+
 pub(super) fn decode(v: Ref<'_>, protocol: &str, keys: &[&str]) -> Result<Option<ReasoningConfig>> {
     let mut options = serde_json::Map::new();
     for &key in keys {
-        let Some(value) = v.get(key) else { continue };
+        let Some(value) = v.get(key).filter(|v| !v.is_null()) else { continue };
         match key {
             "reasoning_effort" => {
                 effort(value)?;
@@ -79,7 +100,10 @@ pub(super) fn decode(v: Ref<'_>, protocol: &str, keys: &[&str]) -> Result<Option
                     return Err(invalid("thinking.keep must be null or all"));
                 }
                 if value.get("display").is_some_and(|d| {
-                    !matches!(d.as_str(), Some("summarized" | "omitted" | "updates"))
+                    !matches!(
+                        d.as_str(),
+                        Some("summarized" | "omitted" | "updates" | "titles")
+                    )
                 }) {
                     return Err(invalid("invalid thinking.display"));
                 }
@@ -94,12 +118,12 @@ pub(super) fn decode(v: Ref<'_>, protocol: &str, keys: &[&str]) -> Result<Option
             }
             "reasoning" => {
                 let keys: &[&str] = if protocol == "openai-responses" {
-                    &["effort", "summary", "context"]
+                    &["effort", "summary", "generate_summary", "context"]
                 } else {
                     &["effort", "max_tokens", "enabled", "exclude"]
                 };
                 allowed(value, keys)?;
-                if let Some(e) = value.get("effort") {
+                if let Some(e) = value.get("effort").filter(|v| !v.is_null()) {
                     effort(e)?;
                 }
                 for k in ["enabled", "exclude"] {
@@ -113,13 +137,16 @@ pub(super) fn decode(v: Ref<'_>, protocol: &str, keys: &[&str]) -> Result<Option
                 {
                     return Err(invalid("reasoning.max_tokens must be positive"));
                 }
-                if value
-                    .get("summary")
-                    .is_some_and(|s| !matches!(s.as_str(), Some("auto" | "concise" | "detailed")))
-                {
-                    return Err(invalid("invalid reasoning.summary"));
+                for key in ["summary", "generate_summary"] {
+                    if value.get(key).is_some_and(|s| !s.is_null() &&
+                        !matches!(s.as_str(), Some("auto" | "concise" | "detailed"))) {
+                        return Err(invalid("invalid reasoning summary"));
+                    }
                 }
-                if value.get("context").is_some_and(|s| {
+                if !value.at("summary").is_null() && !value.at("generate_summary").is_null() {
+                    return Err(invalid("conflicting summary and generate_summary"));
+                }
+                if value.get("context").filter(|s| !s.is_null()).is_some_and(|s| {
                     !matches!(s.as_str(), Some("auto" | "current_turn" | "all_turns"))
                 }) {
                     return Err(invalid("invalid reasoning.context"));
@@ -151,6 +178,8 @@ pub(super) fn decode(v: Ref<'_>, protocol: &str, keys: &[&str]) -> Result<Option
                                 | "LOW"
                                 | "MEDIUM"
                                 | "HIGH"
+                                | "XHIGH"
+                                | "xhigh"
                                 | "minimal"
                                 | "low"
                                 | "medium"
@@ -163,7 +192,13 @@ pub(super) fn decode(v: Ref<'_>, protocol: &str, keys: &[&str]) -> Result<Option
             }
             _ => return Err(unsupported()),
         }
-        options.insert(key.into(), value.to_owned());
+        let mut field = value.to_owned();
+        if key == "reasoning" && protocol == "openai-responses" {
+            if let Some(old) = field.as_object_mut().unwrap().remove("generate_summary").filter(|s| !s.is_null()) {
+                field["summary"] = old;
+            }
+        }
+        options.insert(key.into(), field);
     }
     if options.is_empty() {
         Ok(None)
@@ -229,7 +264,10 @@ pub(super) fn encode(config: &Option<ReasoningConfig>, target: &str, v: &mut Val
     // Context scope and retention controls cannot become ordinary effort hints.
     if thinking.get("clear_thinking").is_some()
         || thinking.get("keep").is_some()
-        || reasoning.get("context").is_some()
+        || reasoning.get("context").is_some_and(|c| !c.is_null() && c != "auto")
+        || reasoning.get("summary").is_some_and(|s| !s.is_null()
+            && !(s == "auto" && matches!(target, "gemini" | "gemini-interactions" | "anthropic")))
+        || thinking["display"] == "titles"
     {
         return Err(unsupported());
     }
@@ -243,6 +281,7 @@ pub(super) fn encode(config: &Option<ReasoningConfig>, target: &str, v: &mut Val
             "LOW" | "low" => Some("low"),
             "MEDIUM" | "medium" => Some("medium"),
             "HIGH" | "high" => Some("high"),
+            "XHIGH" | "xhigh" => Some("xhigh"),
             _ => None,
         });
     let disabled = thinking["type"] == "disabled"
@@ -266,6 +305,8 @@ pub(super) fn encode(config: &Option<ReasoningConfig>, target: &str, v: &mut Val
         })
     };
 
+    let summarized = gemini["includeThoughts"] == true
+        || reasoning["summary"] == "auto" || thinking["display"] == "summarized";
     let hidden = matches!(thinking["display"].as_str(), Some("omitted"))
         || reasoning["exclude"] == true
         || gemini["includeThoughts"] == false;
@@ -277,6 +318,12 @@ pub(super) fn encode(config: &Option<ReasoningConfig>, target: &str, v: &mut Val
                 v["thinking"] = thinking.clone();
             } else if target == "anthropic" && disabled {
                 v["thinking"] = json!({"type": "disabled"});
+            }
+            if target == "anthropic" && !disabled && level != Some("none") && (hidden || summarized) {
+                if v["thinking"].is_null() {
+                    v["thinking"] = json!({"type":"adaptive"});
+                }
+                v["thinking"]["display"] = json!(if hidden { "omitted" } else { "summarized" });
             }
             if hidden && !disabled && level != Some("none")
                 && v["thinking"]["display"] != "omitted"
@@ -295,20 +342,34 @@ pub(super) fn encode(config: &Option<ReasoningConfig>, target: &str, v: &mut Val
             // Legacy off switches are optional hints. Responses deployments can
             // require reasoning and reject "none"; an explicit effort remains
             // available to clients and provider-specific routing policies.
-            if hidden && level != Some("none") {
-                return Err(unsupported());
+            // Responses returns no reasoning summary unless explicitly requested.
+            if summarized && !hidden && !disabled && level != Some("none") {
+                v["reasoning"]["summary"] = json!("auto");
             }
             if let Some(level) = level.filter(|level| *level != "auto") {
                 let level = if level == "ultra" { "max" } else { level };
                 v["reasoning"]["effort"] = json!(level);
             }
         }
-        "gemini" => {
-            if let Some(level) = level.and_then(gemini_effort) {
-                v["generationConfig"]["thinkingConfig"]["thinkingLevel"] = json!(level);
-            }
-            if hidden {
-                v["generationConfig"]["thinkingConfig"]["includeThoughts"] = json!(false);
+        "gemini" | "gemini-interactions" => {
+            let visible = if hidden { Some(false) } else if summarized { Some(true) } else { None };
+            if target == "gemini-interactions" {
+                if gemini.get("thinkingBudget").is_some_and(|b| b != -1) {
+                    return Err(unsupported());
+                }
+                if let Some(level) = level.and_then(gemini_effort) {
+                    v["generation_config"]["thinking_level"] = json!(level.to_ascii_lowercase());
+                }
+                if let Some(show) = visible {
+                    v["generation_config"]["thinking_summaries"] = json!(if show { "auto" } else { "none" });
+                }
+            } else {
+                if let Some(level) = level.and_then(gemini_effort) {
+                    v["generationConfig"]["thinkingConfig"]["thinkingLevel"] = json!(level);
+                }
+                if let Some(show) = visible {
+                    v["generationConfig"]["thinkingConfig"]["includeThoughts"] = json!(show);
+                }
             }
         }
         _ => return Err(unsupported()),
@@ -316,12 +377,7 @@ pub(super) fn encode(config: &Option<ReasoningConfig>, target: &str, v: &mut Val
     Ok(())
 }
 
-#[cfg(any(
-    feature = "protocol-openai",
-    feature = "protocol-anthropic",
-    feature = "protocol-gemini"
-))]
-fn effort_for_budget(budget: u64) -> &'static str {
+pub(super) fn effort_for_budget(budget: u64) -> &'static str {
     // Effort is a hint, not an output-token cap. Keep the caller's separate cap.
     match budget {
         0..=4_095 => "low",
@@ -355,7 +411,8 @@ fn gemini_effort(level: &str) -> Option<&'static str> {
         "minimal" => Some("MINIMAL"),
         "low" => Some("LOW"),
         "medium" => Some("MEDIUM"),
-        "high" | "xhigh" | "max" | "ultra" => Some("HIGH"),
+        "high" => Some("HIGH"),
+        "xhigh" | "max" | "ultra" => Some("XHIGH"),
         _ => None,
     }
 }

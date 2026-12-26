@@ -49,6 +49,14 @@ fn incompatible_and_ambiguous_units_do_not_produce_a_text_charge() {
             "dashscope-embeddings",
             br#"{"usage":{"input_tokens":7,"image_tokens":8}}"#,
         ),
+        (
+            "dashscope-embeddings",
+            br#"{"output":{"embeddings":[{"index":0,"type":"fused"}]},"usage":{"total_tokens":7}}"#,
+        ),
+        (
+            "dashscope-embeddings",
+            br#"{"usage":{"prompt_tokens":8,"total_tokens":7}}"#,
+        ),
     ] {
         let mut usage = BillingRecord::default();
         assert!(usage.observe(protocol, bytes).is_err());

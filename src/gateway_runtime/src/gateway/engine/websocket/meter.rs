@@ -209,6 +209,45 @@ impl Meter {
             }
         }
         match self.protocol {
+            Protocol::GeminiLiveInteractions => {
+                let Some(kind) = v["event_type"].as_str().filter(|s| !s.is_empty()) else {
+                    return reject("missing Live Interactions event_type");
+                };
+                if self.strict {
+                    return reject("Live Interactions requires host-managed usage");
+                }
+                if self.tenant {
+                    crate::protocol::media::reject_shared_references(crate::json::Ref::Compat(v))?;
+                }
+                if v.get("previous_interaction_id").is_some()
+                    || v.get("continuation_token").is_some()
+                {
+                    return reject("Live Interactions cannot inherit unverified state");
+                }
+                match (self.setup, kind) {
+                    (false, "interaction.create")
+                        if v["model"] == self.model && v["store"] == false => {}
+                    (false, "interaction.connect")
+                        if !self.tenant
+                            && v.get("model").is_none()
+                            && v["id"]
+                                .as_str()
+                                .is_some_and(|id| !id.trim().is_empty() && id.len() <= 512) => {}
+                    (false, _) => {
+                        return reject(
+                            "expected authorized Live interaction.create or interaction.connect",
+                        );
+                    }
+                    (true, "interaction.create" | "interaction.connect") => {
+                        return reject("duplicate Live Interactions handshake");
+                    }
+                    (true, _) if v.get("model").is_some() || v.get("store").is_some() => {
+                        return reject("Live Interactions model and storage are immutable");
+                    }
+                    (true, _) => {}
+                }
+                self.setup = true;
+            }
             Protocol::OpenaiLive => unreachable!("GPT-Live has its own session relay"),
             Protocol::OpenaiRealtime => {
                 let kind = v["type"]
@@ -438,6 +477,17 @@ impl Meter {
         Ok(())
     }
     pub(super) fn server(&mut self, v: &Value) -> Result<()> {
+        // Only scoped errors are recoverable. A funded request still needs
+        // unambiguous terminal usage before its reservation can be released.
+        if !self.strict
+            && v["type"] == "error"
+            && v["error"].is_object()
+            && (self.protocol == Protocol::OpenaiRealtime
+                || (self.protocol == Protocol::OpenaiResponsesWs
+                    && v["stream_id"].as_str().is_some_and(|id| !id.is_empty())))
+        {
+            return Ok(());
+        }
         if v["type"] == "error" || v.get("error").is_some() {
             self.uncertain = true;
             return Err(Error::Protocol("upstream WebSocket error".into()));
@@ -484,6 +534,9 @@ impl Meter {
         }
         match self.protocol {
             Protocol::OpenaiLive => unreachable!("GPT-Live has its own session relay"),
+            Protocol::GeminiLiveInteractions => {
+                return reject("Live Interactions requires host-managed usage");
+            }
             Protocol::OpenaiRealtime | Protocol::OpenaiResponsesWs => {
                 let terminal = if self.protocol == Protocol::OpenaiRealtime {
                     v["type"] == "response.done"
@@ -531,7 +584,11 @@ impl Meter {
                 self.active = false;
             }
             Protocol::GeminiLive => {
-                let terminal = v.pointer("/serverContent/turnComplete") == Some(&Value::Bool(true));
+                let terminal = realtime::gemini_turn_finished(v)?;
+                if terminal && !self.active && !self.google_ended {
+                    self.poison();
+                    return Err(Error::Protocol("unsolicited Gemini turn".into()));
+                }
                 if let Some(usage) = v.get("usageMetadata") {
                     let snapshot = realtime::gemini_usage(usage)?;
                     if let Some(old) = &self.google_snapshot {

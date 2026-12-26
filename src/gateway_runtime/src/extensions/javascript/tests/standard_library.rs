@@ -486,7 +486,9 @@ async fn host_protocol_json_request_response_and_native_stateful_stream() {
     let value=run(r#"
         import p from 'restai:protocol';
         export const hooks={on_request(){
-            const request=p.convertRequest('openai','anthropic',{model:'m',messages:[{role:'user',content:'hi'}],max_tokens:32});
+            const request=p.convertRequest('openai','anthropic',{model:'m',messages:[{role:'user',content:'hi'}],max_tokens:32,n:2,vendor_hint:'omit'});
+            const chat=p.convertRequest('openai-responses','openai',JSON.stringify({model:'m',input:'hi',reasoning:{summary:'detailed',effort:'high'}}));
+            if ('vendor_hint' in request || 'n' in request || chat.reasoning_effort !== 'high') throw new Error('unexpected request conversion');
             const completion=p.decodeResponse('anthropic','{"id":"m1","model":"m","type":"message","role":"assistant","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}}');
             const response=p.encodeResponse('openai',completion);
             const codec=p.createTranscoder('anthropic','openai',{model:'client',include_usage:true});

@@ -53,6 +53,7 @@ async fn build(c: GatewayConfig) -> EmbeddedGateway {
 }
 fn completion() -> protocol::Completion {
     protocol::Completion {
+        openai_metadata: None,
         id: "int_1".into(),
         model: "fixed".into(),
         content: vec![protocol::Content::Text("hello".into())],
@@ -62,6 +63,8 @@ fn completion() -> protocol::Completion {
 }
 fn canonical(stream: bool) -> protocol::GenerateRequest {
     protocol::GenerateRequest {
+        openai_options: None,
+        generation_options: Default::default(),
         reasoning: None,
         model: "alias".into(),
         messages: vec![protocol::Message {
@@ -302,7 +305,12 @@ async fn real_http_json_and_sse_matrix_includes_interactions_on_both_sides() {
                         .decode_response(serde_json::from_slice(&bytes).unwrap())
                         .unwrap();
                     assert_eq!(output.content, completion().content);
-                    assert_eq!(output.usage, completion().usage);
+                    let mut expected = completion().usage;
+                    if *source == "openai-responses" || *target == "openai-responses" {
+                        expected.cached_input = Some(0);
+                        expected.reasoning_output = Some(0);
+                    }
+                    assert_eq!(output.usage, expected);
                 }
             }
         }
@@ -445,7 +453,7 @@ async fn native_agent_aliases_and_cross_protocol_agents_fail_before_dispatch() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
-async fn resource_get_delete_cancel_use_safe_ids_no_model_injection_and_no_resume() {
+async fn resource_get_resume_delete_cancel_use_safe_ids_without_model_injection() {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let server = mock(move |r| {
@@ -453,6 +461,13 @@ async fn resource_get_delete_cancel_use_safe_ids_no_model_injection_and_no_resum
         async move {
             count.fetch_add(1, Ordering::SeqCst);
             assert!(r.uri().path().starts_with("/v1beta/interactions/int_1"));
+            if r.uri().query().is_some() {
+                assert_eq!(r.uri().query(), Some("stream=true&last_event_id=evt_1"));
+                return Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(full("data: {}\n\n"))
+                    .unwrap();
+            }
             let bytes = r.into_body().collect().await.unwrap().to_bytes();
             assert!(bytes.is_empty() || bytes == b"{}"[..]);
             Response::new(json_body(json!({"id":"int_1","status":"completed"})))
@@ -464,6 +479,10 @@ async fn resource_get_delete_cancel_use_safe_ids_no_model_injection_and_no_resum
     for (name, path) in [
         ("gemini-interaction-get", "/interactions/{id}"),
         ("gemini-interaction-cancel", "/interactions/{id}/cancel"),
+        (
+            "gemini-interaction-auth-tokens",
+            "/interactions/{id}/auth_tokens",
+        ),
     ] {
         cfg.routes.push(Route {
             path: path.into(),
@@ -483,6 +502,7 @@ async fn resource_get_delete_cancel_use_safe_ids_no_model_injection_and_no_resum
         ("GET", "/interactions/int_1"),
         ("DELETE", "/interactions/int_1"),
         ("POST", "/interactions/int_1/cancel"),
+        ("POST", "/interactions/int_1/auth_tokens"),
     ] {
         let response = g
             .handle(
@@ -503,12 +523,17 @@ async fn resource_get_delete_cancel_use_safe_ids_no_model_injection_and_no_resum
     }
     let response = g
         .handle(
-            Request::get("/interactions/int_1?stream=true")
+            Request::get("/interactions/int_1?stream=true&last_event_id=evt_1")
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
         )
         .await;
-    assert_eq!(response.status(), 400);
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "data: {}\n\n"
+    );
     let response = g
         .handle(
             Request::get("/interactions/bad%2Fid")
@@ -517,7 +542,7 @@ async fn resource_get_delete_cancel_use_safe_ids_no_model_injection_and_no_resum
         )
         .await;
     assert_eq!(response.status(), 404);
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
 }
 fn tenant() -> access::AccessConfig {
     access::AccessConfig {
@@ -564,7 +589,7 @@ async fn shared_interactions_conversion_does_not_require_explicit_store_false() 
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let server = mock(move |r| {
-            count.fetch_add(1, Ordering::SeqCst);
+            let call_index = count.fetch_add(1, Ordering::SeqCst);
             async move {
                 let input: Value = serde_json::from_slice(
                     &r.into_body().collect().await.unwrap().to_bytes(),
@@ -573,7 +598,11 @@ async fn shared_interactions_conversion_does_not_require_explicit_store_false() 
                 assert_eq!(input["model"], "fixed");
                 if target == "openai" {
                     assert_eq!(input["messages"][0]["content"], "hi");
-                    assert!(input.get("store").is_none());
+                    if call_index == 0 {
+                        assert!(input.get("store").is_none());
+                    } else {
+                        assert_eq!(input.get("store"), Some(&Value::Bool(false)));
+                    }
                 } else {
                     assert_eq!(input["store"], false);
                     assert_eq!(input["input"], "hi");
@@ -634,9 +663,11 @@ async fn shared_interactions_conversion_does_not_require_explicit_store_false() 
         let response = call(json!({"model":"alias","input":"hi","store":false})).await;
         assert_eq!(response.status(), 200, "selected {target}");
         response.into_body().collect().await.unwrap();
+        let response = call(json!({"model":"alias","input":"hi","store":true})).await;
+        assert_eq!(response.status(), if target == NAME { 400 } else { 200 });
+        response.into_body().collect().await.unwrap();
         let before = calls.load(Ordering::SeqCst);
         for input in [
-            json!({"model":"alias","input":"hi","store":true}),
             json!({"model":"alias","input":"hi","store":"false"}),
             json!({"model":"alias","input":"hi","store":null}),
             json!({"model":"alias","input":"hi","background":true}),

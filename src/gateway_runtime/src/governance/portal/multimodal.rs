@@ -21,7 +21,14 @@ impl Model {
             if output > maximum {
                 return Err(denied());
             }
-            return Ok((plan.upper_bound()?, plan.token_bound()?, output));
+            return Ok((
+                self.compiled
+                    .as_ref()
+                    .ok_or_else(unavailable)?
+                    .upper_bound(0, output)?,
+                plan.token_bound()?,
+                output,
+            ));
         }
         let (input, output) = if media {
             (0, 0)
@@ -96,6 +103,15 @@ impl Ticket {
             .models
             .iter()
             .find(|m| m.model == name && !m.byok)?;
+        if m.metering_profile.as_deref() == Some("speech-tokens-ws-v1") {
+            return m
+                .metered_plan
+                .as_ref()?
+                .limits
+                .as_ref()?
+                .get("max_units")?
+                .as_u64();
+        }
         if m.metering_profile.as_deref() == Some("asr-duration-ws-v1") {
             return Some(m.media_budget_units / 1000);
         }
@@ -157,12 +173,26 @@ impl Ticket {
                 "openai-responses-ws" => &["text"],
                 "openai-live" => &["text", "audio"],
                 "openai-realtime" => &["text", "audio", "image"],
-                "gemini-live" => &["text", "audio", "image", "video"],
+                "gemini-live" | "gemini-live-interactions" => &["text", "audio", "image", "video"],
                 "openai-images" | "openai-image-edits" | "gemini-images" | "imagen-images" => {
                     &["image"]
                 }
-                "openai-videos" | "veo-videos" => &["video"],
-                "openai-embeddings" | "cohere-embeddings" | "cohere-rerank" => &["text"],
+                "openai-videos" | "veo-videos" | "mj-video" => &["video"],
+                name if name.starts_with("mj-") => &["image"],
+                "typesafe-systemone"
+                | "cloudflare-clairic"
+                | "openai-embeddings"
+                | "openai-completions"
+                | "openai-moderations"
+                | "openai-response-compact"
+                | "deepseek-search"
+                | "deepseek-fetch"
+                | "bedrock-converse"
+                | "vertex-generate"
+                | "cohere-embeddings"
+                | "cohere-rerank"
+                | "dashscope-embeddings"
+                | "dashscope-rerank" => &["text"],
                 _ => &["audio"],
             };
             for caps in &c.capabilities {
@@ -198,8 +228,18 @@ impl Ticket {
                 || limits.max_input_tokens.is_some()
                 || limits.max_output_tokens.is_some()
             {
-                if protocol == "openai-live" {
-                    return Err(policy(http::StatusCode::BAD_REQUEST, "transport_has_no_token_bound"));
+                if matches!(
+                    protocol,
+                    "openai-live"
+                        | "gemini-live-interactions"
+                        | "openai-response-compact"
+                        | "deepseek-search"
+                        | "deepseek-fetch"
+                ) {
+                    return Err(policy(
+                        http::StatusCode::BAD_REQUEST,
+                        "transport_has_no_token_bound",
+                    ));
                 }
                 let (Some(input), Some(output)) = (quote.max_input_tokens, quote.max_output_tokens)
                 else {
@@ -238,15 +278,17 @@ impl Ticket {
             .ok_or_else(denied)?;
         if quote.metered_plan.is_some() {
             metering::operation_compatible(quote, protocol)?;
-            if matches!(
-                quote.metering_profile.as_deref(),
-                Some(
-                    "video-duration-v1"
-                        | "veo-duration-v1"
-                        | "tts-characters-ws-v1"
-                        | "asr-duration-ws-v1"
-                )
-            ) && !self.durable()
+            if !self.durable()
+                && quote.metering_profile.as_deref().is_some_and(|s| {
+                    extended::PROFILES.contains(&s)
+                        || matches!(
+                            s,
+                            "video-duration-v1"
+                                | "veo-duration-v1"
+                                | "tts-characters-ws-v1"
+                                | "asr-duration-ws-v1"
+                        )
+                })
             {
                 return Err(denied());
             }
@@ -304,6 +346,22 @@ impl Ticket {
             crate::json::with_slice(bytes, validate_cohere_text_input)?;
         }
         if r.model.metered_plan.is_some() {
+            if r.model
+                .metering_profile
+                .as_deref()
+                .is_some_and(|s| extended::video(s).is_some())
+            {
+                if !content_type
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+                {
+                    return Err(denied());
+                }
+                return Ok(()); // Checked and bound in prepare_task, prior to dispatch.
+            }
             return metering::validate_input(&r.model, protocol, bytes, content_type);
         }
         if !r.model.media {
@@ -409,6 +467,7 @@ impl Ticket {
             }
             .ok_or_else(|| Error::Invalid("funded video needs explicit resolution".into()))?;
             let pricing = VideoPricing {
+                tariff: None,
                 model: r.model.model.clone(),
                 provider,
                 currency: r
@@ -469,6 +528,27 @@ impl Ticket {
             return Ok(());
         };
         if r.model.metered_plan.is_some() {
+            if self.task_delivery.is_some() {
+                return Ok(());
+            }
+            if matches!(
+                r.model.metering_profile.as_deref(),
+                Some("jev-input-v1" | "clairic-input-v1")
+            ) {
+                let mut record = BillingRecord::default();
+                if !content_type
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+                    || record.observe(protocol, bytes).is_err()
+                {
+                    self.invalidate_usage();
+                    return Ok(());
+                }
+                return self.token_pair(record);
+            }
             let measurements = metering::operation_measurements(
                 &r.model,
                 protocol,
@@ -476,14 +556,7 @@ impl Ticket {
                 bytes,
                 content_type,
             )?;
-            self.complete = measurements.as_ref().is_some_and(|v| {
-                r.model
-                    .metered_plan
-                    .as_ref()
-                    .is_some_and(|p| p.rate(v).is_ok_and(|(cost, _)| cost <= r.money))
-            });
-            self.measurements = measurements;
-            return Ok(());
+            return self.finalize_evidence(measurements);
         }
         let mime = content_type.split(';').next().unwrap_or("").trim();
         let json = mime.eq_ignore_ascii_case("application/json");
@@ -716,12 +789,6 @@ impl Ticket {
             && r.model.metering_profile.as_deref() == Some("realtime-tokens-v1")
         {
             let measurements = crate::kernel::billing::metering::modality_measurements(usage)?;
-            let plan = r.model.metered_plan.as_ref().ok_or_else(unavailable)?;
-            let cost = plan.rate(&measurements)?.0;
-            if cost > r.money {
-                self.complete = false;
-                return Err(denied());
-            }
             self.observe(
                 &BillingRecord {
                     input_tokens: Some(usage.input.total()?),
@@ -731,8 +798,14 @@ impl Ticket {
                 },
                 false,
             )?;
-            self.measurements = Some(measurements);
-            self.complete = complete;
+            if complete {
+                self.finalize_evidence(Some(measurements))?;
+                if self.charge_peta.is_none() {
+                    return Err(denied());
+                }
+            } else {
+                self.measurements = Some(measurements);
+            }
             return Ok(());
         }
         self.observe(
@@ -749,19 +822,28 @@ impl Ticket {
         let Some(r) = &self.reservation else {
             return Ok(());
         };
-        if !usage.complete
-            || !usage.observed_after_input
-            || usage.final_units != usage.observed_units
-        {
+        if self.speech_tokens() {
+            let maximum = self.speech_unit_bound(&r.model.model).ok_or_else(denied)?;
+            if usage.observed_units.is_some_and(|n| n > maximum) || usage.coverage_floor > maximum {
+                self.invalidate_usage();
+                return Err(denied());
+            }
+            if let Some((i, o)) = usage.terminal_tokens {
+                self.token_pair(BillingRecord {
+                    input_tokens: Some(i),
+                    output_tokens: Some(o),
+                    ..Default::default()
+                })?;
+                if !self.usage_complete() {
+                    return Err(denied());
+                }
+            }
             return Ok(());
         }
-        let Some(raw) = usage.final_units else {
+        let Some(raw) = usage.verified_units()? else {
             return Ok(());
         };
-        if raw < usage.coverage_floor {
-            return Err(Error::Protocol("speech usage below coverage".into()));
-        }
-        if let Some(plan) = &r.model.metered_plan {
+        if r.model.metered_plan.is_some() {
             let (meter, unit, quantity) = match r.model.metering_profile.as_deref() {
                 Some("tts-characters-ws-v1") => ("text.input.characters", "character", raw),
                 Some("asr-duration-ws-v1") => (
@@ -780,9 +862,8 @@ impl Ticket {
                 source: "provider".into(),
                 evidence: "provider:post-input-final-usage".into(),
             }];
-            self.complete = plan.rate(&values).is_ok_and(|(cost, _)| cost <= r.money);
-            self.measurements = Some(values);
-            if !self.complete {
+            self.finalize_evidence(Some(values))?;
+            if self.charge_peta.is_none() {
                 return Err(denied());
             }
             return Ok(());

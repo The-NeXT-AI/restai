@@ -2,14 +2,21 @@
 //! Fixed configured destinations only; provider-owned jobs are never replayed.
 #[cfg(feature = "protocol-cloudflare")]
 pub mod clairic;
+mod compatibility;
+pub use compatibility::adapt_options;
 mod convert;
 mod dashscope_retrieval;
+mod embeddings;
+mod image_options;
+mod image_task;
 pub mod multipart;
 #[cfg(feature = "protocol-openai")]
 pub mod retrieval_usage;
+mod speech_options;
 pub mod speech_ws;
 #[cfg(feature = "protocol-typesafe")]
 pub mod typesafe;
+mod web_tools;
 use super::{Completion, GenerateRequest, ProtocolAdapter, StreamDecoder, StreamEncoder};
 use crate::{Error, Result};
 pub use convert::{convert_json_request, convert_json_response, speech_bytes};
@@ -30,6 +37,8 @@ pub enum Operation {
     VideoDelete,
     VideoContent,
     VideoRemix,
+    RealtimeCall,
+    ResponseCompact,
     ResponseGet,
     ResponseDelete,
     ResponseCancel,
@@ -37,7 +46,15 @@ pub enum Operation {
     InteractionGet,
     InteractionDelete,
     InteractionCancel,
+    InteractionAuthToken,
     Embeddings,
+    Completion,
+    Moderation,
+    WebSearch,
+    WebFetch,
+    ImageTask,
+    Converse,
+    VertexGenerate,
     Rerank,
     SystemOne,
 }
@@ -53,6 +70,8 @@ pub enum Format {
     Typesafe,
     Dashscope,
     Cloudflare,
+    Bedrock,
+    Vertex,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Spec {
@@ -121,7 +140,14 @@ impl Spec {
             (self.format, self.operation),
             (Format::Dashscope, Operation::Embeddings | Operation::Rerank)
         )) && !self.resource()
-            && !matches!(self.operation, Operation::VideoList)
+            && !matches!(
+                self.operation,
+                Operation::VideoList
+                    | Operation::RealtimeCall
+                    | Operation::WebSearch
+                    | Operation::WebFetch
+                    | Operation::ImageTask
+            )
     }
     /// Usage observable from a successful JSON operation, not a prepaid bound.
     pub const fn observes_json_usage(self) -> bool {
@@ -145,6 +171,7 @@ impl Spec {
         matches!(
             self.operation,
             Operation::ImageEdit
+                | Operation::RealtimeCall
                 | Operation::Transcription
                 | Operation::Translation
                 | Operation::VideoCreate
@@ -166,6 +193,7 @@ impl Spec {
                 | Operation::InteractionGet
                 | Operation::InteractionDelete
                 | Operation::InteractionCancel
+                | Operation::InteractionAuthToken
         )
     }
     /// A host transport bridge, deliberately separate from JSON conversion.
@@ -180,6 +208,17 @@ impl Spec {
             && target.speech_websocket().is_some()
     }
     pub fn can_convert(self, target: Self) -> bool {
+        if self.operation == Operation::ImageTask || target.operation == Operation::ImageTask {
+            return self.operation == target.operation
+                && self.name == target.name
+                && self.format == target.format;
+        }
+        if matches!(
+            (self.name, target.name),
+            ("openai-image-edits", "gemini-images") | ("gemini-images", "openai-image-edits")
+        ) {
+            return true;
+        }
         self.operation == target.operation
             && (self.format == target.format
                 || match self.operation {
@@ -221,8 +260,29 @@ pub fn specs() -> Vec<Spec> {
             format: Format::Typesafe,
         });
     }
+    if cfg!(feature = "protocol-anthropic") {
+        out.push(Spec {
+            name: "bedrock-converse",
+            operation: Operation::Converse,
+            format: Format::Bedrock,
+        });
+    }
     if cfg!(feature = "protocol-openai") {
         for (name, operation) in [
+            ("openai-completions", Operation::Completion),
+            ("openai-moderations", Operation::Moderation),
+            ("deepseek-search", Operation::WebSearch),
+            ("deepseek-fetch", Operation::WebFetch),
+            ("mj-imagine", Operation::ImageTask),
+            ("mj-blend", Operation::ImageTask),
+            ("mj-describe", Operation::ImageTask),
+            ("mj-shorten", Operation::ImageTask),
+            ("mj-edit", Operation::ImageTask),
+            ("mj-retexture", Operation::ImageTask),
+            ("mj-action", Operation::ImageTask),
+            ("mj-modal", Operation::ImageTask),
+            ("mj-video", Operation::ImageTask),
+            ("mj-tasks", Operation::ImageTask),
             ("openai-images", Operation::ImageGenerate),
             ("openai-image-edits", Operation::ImageEdit),
             ("openai-speech", Operation::Speech),
@@ -234,6 +294,8 @@ pub fn specs() -> Vec<Spec> {
             ("openai-video-delete", Operation::VideoDelete),
             ("openai-video-content", Operation::VideoContent),
             ("openai-video-remix", Operation::VideoRemix),
+            ("openai-realtime-calls", Operation::RealtimeCall),
+            ("openai-response-compact", Operation::ResponseCompact),
             ("openai-response-get", Operation::ResponseGet),
             ("openai-response-delete", Operation::ResponseDelete),
             ("openai-response-cancel", Operation::ResponseCancel),
@@ -277,6 +339,11 @@ pub fn specs() -> Vec<Spec> {
     if cfg!(feature = "protocol-gemini") {
         for (name, operation, format) in [
             (
+                "gemini-interaction-auth-tokens",
+                Operation::InteractionAuthToken,
+                Format::Interactions,
+            ),
+            (
                 "gemini-interaction-get",
                 Operation::InteractionGet,
                 Format::Interactions,
@@ -291,6 +358,7 @@ pub fn specs() -> Vec<Spec> {
                 Operation::InteractionCancel,
                 Format::Interactions,
             ),
+            ("vertex-generate", Operation::VertexGenerate, Format::Vertex),
             ("gemini-images", Operation::ImageGenerate, Format::Gemini),
             ("imagen-images", Operation::ImageGenerate, Format::Imagen),
             ("gemini-speech", Operation::Speech, Format::Gemini),
@@ -376,6 +444,31 @@ impl ProtocolAdapter for Adapter {
         Box::new(NoStream)
     }
     fn upstream_urls(&self, url: url::Url, model: Option<&str>) -> Result<[url::Url; 2]> {
+        // These endpoints were retired only on the official APIs. Compatible
+        // providers and Vertex deployments retain their own lifecycle.
+        if matches!(self.0.format, Format::Vertex | Format::Bedrock) {
+            let suffix = if self.0.format == Format::Vertex {
+                ":generateContent"
+            } else {
+                "/converse"
+            };
+            if !url.path().ends_with(suffix) || url.query().is_some() {
+                return Err(Error::Config(format!(
+                    "{} requires a fixed model endpoint ending in {suffix}",
+                    self.0.name
+                )));
+            }
+        }
+        match (url.host_str(), self.0.format, self.0.operation) {
+            (Some("api.openai.com"), Format::Openai,Operation::Completion) =>
+                return Err(Error::Config("use a provider serving the legacy completion endpoint".into())),
+            (Some("api.openai.com"), Format::Openai, Operation::VideoCreate | Operation::VideoGet
+                | Operation::VideoList | Operation::VideoContent | Operation::VideoDelete | Operation::VideoRemix) =>
+                return Err(Error::Config("the official OpenAI Videos API has been retired".into())),
+            (Some("generativelanguage.googleapis.com"), Format::Imagen | Format::Veo, _) =>
+                return Err(Error::Config("retired Gemini media API; use GenerateContent for images or Interactions for video".into())),
+            _ => {}
+        }
         if self.0.format == Format::Cloudflare {
             let model = model.unwrap_or_default();
             let selector = model.strip_prefix("@cf/cloudflare/").unwrap_or(model);
@@ -487,14 +580,31 @@ pub fn bind_query(mut url: url::Url, operation: Operation, query: &str) -> Resul
             "starting_after",
             "include_obfuscation",
         ],
-        Operation::ResponseInputItems => &["after", "before", "limit", "order", "include[]"],
+        Operation::InteractionGet => &["stream", "last_event_id"],
+        Operation::ResponseInputItems => {
+            &["after", "before", "limit", "order", "include", "include[]"]
+        }
         _ => &[],
     };
     let mut seen = 0;
+    let mut stream = None;
+    let mut cursor = false;
     for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
         seen += 1;
         if seen > 32 || !allowed.contains(&name.as_ref()) || value.len() > 512 {
             return Err(Error::Invalid("unsupported operation query".into()));
+        }
+        if name == "stream"
+            && (!matches!(value.as_ref(), "true" | "false")
+                || stream.replace(value == "true").is_some())
+        {
+            return Err(Error::Invalid("invalid or duplicate stream query".into()));
+        }
+        if name == "last_event_id" {
+            if cursor || value.is_empty() || value.chars().any(char::is_control) {
+                return Err(Error::Invalid("invalid last_event_id".into()));
+            }
+            cursor = true;
         }
         if name == "limit"
             && value
@@ -504,7 +614,15 @@ pub fn bind_query(mut url: url::Url, operation: Operation, query: &str) -> Resul
         {
             return Err(Error::Invalid("invalid page limit".into()));
         }
-        url.query_pairs_mut().append_pair(&name, &value);
+        let key = if operation == Operation::ResponseInputItems && name == "include" {
+            "include[]"
+        } else {
+            name.as_ref()
+        };
+        url.query_pairs_mut().append_pair(key, &value);
+    }
+    if cursor && stream != Some(true) {
+        return Err(Error::Invalid("last_event_id requires stream=true".into()));
     }
     Ok(url)
 }

@@ -330,12 +330,14 @@ async fn imagen_conversion_preserves_accompanying_metadata() {
     let response = g
         .handle(request_at(
             "/custom",
-            json!({"prompt":"draw","response_format":"b64_json"}),
+            json!({"prompt":"draw","response_format":"url","output_format":"webp","quality":"high","style":"natural","user":"private"}),
         ))
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let out: Value = serde_json::from_slice(&bytes(response).await).unwrap();
     assert_eq!(out["data"][0]["b64_json"], "aGVsbG8=");
+    assert_eq!(out["output_format"], "png");
+    assert!(out["data"][0].get("url").is_none());
     assert_eq!(
         out["restai"]["provider_metadata"]["predictions"][0]["safetyAttributes"]["safe"],
         true
@@ -361,6 +363,14 @@ async fn gemini_speech_converts_inline_pcm_to_wav() {
     let out = bytes(response).await;
     assert_eq!(&out[..4], b"RIFF");
     assert_eq!(&out[44..], b"\x01\0\x02\0");
+    let response = g.handle(request_at("/custom", json!({
+        "input":"speak","voice":"target-voice","sample_rate":48000
+    }))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "audio/wav");
+    let out = bytes(response).await;
+    assert_eq!(&out[24..28], &48000u32.to_le_bytes());
+    assert_eq!(out.len(), 44 + 4 * 2);
 }
 #[tokio::test]
 async fn native_responses_preserves_provider_tools_and_original_json_bytes() {
@@ -727,4 +737,67 @@ async fn operation_error_keeps_provider_message_and_status() {
         "The selected voice is unavailable"
     );
     assert_eq!(g.control().status().buffered_body_bytes, 0);
+}
+
+#[tokio::test]
+async fn realtime_calls_preserve_sdp_and_only_expose_the_call_path() {
+    let server = mock(|r| async move {
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        let parts = protocol::operations::multipart::parse(&body, "test").unwrap();
+        assert_eq!(&body[parts[0].data.clone()], b"v=0\r\n");
+        let session: Value = serde_json::from_slice(&body[parts[1].data.clone()]).unwrap();
+        assert_eq!(session, json!({"type":"realtime","model":"fixed-model"}));
+        Response::builder()
+            .status(201)
+            .header(
+                "location",
+                "https://provider.example/v1/realtime/calls/rtc_1",
+            )
+            .header("content-type", "application/sdp")
+            .body(full("v=0\r\na=answer\r\n"))
+            .unwrap()
+    })
+    .await;
+    let g = build(operation(
+        &server.url,
+        "openai-realtime-calls",
+        "openai-realtime-calls",
+    ))
+    .await;
+    let r=Request::post("/custom").header("content-type","multipart/form-data; boundary=test")
+        .body(Full::new(Bytes::from_static(b"--test\r\nContent-Disposition: form-data; name=\"sdp\"\r\nContent-Type: application/sdp\r\n\r\nv=0\r\n\r\n--test--\r\n"))).unwrap();
+    let out = g.handle(r).await;
+    assert_eq!(out.status(), 201);
+    assert_eq!(out.headers()["location"], "/v1/realtime/calls/rtc_1");
+    assert_eq!(out.headers()["content-type"], "application/sdp");
+    assert_eq!(bytes(out).await, "v=0\r\na=answer\r\n");
+}
+
+#[cfg(feature = "protocol-gemini")]
+#[tokio::test]
+async fn multipart_image_edit_uses_inline_data_without_forwarding_filenames() {
+    let server = mock(|r| async move {
+        assert_eq!(r.headers()["content-type"], "application/json");
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        let wire: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            wire["contents"][0]["parts"],
+            json!([{"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgo="}},{"text":"blue"}])
+        );
+        Response::new(json_body(
+            json!({"candidates":[{"content":{"parts":[wire["contents"][0]["parts"][0]]}}]}),
+        ))
+    })
+    .await;
+    for threshold in [1, 65536] {
+        let mut config = operation(&server.url, "openai-image-edits", "gemini-images");
+        config.json_offload_threshold_bytes = threshold;
+        let g = build(config).await;
+        let r=Request::post("/custom").header("content-type","multipart/form-data; boundary=test")
+            .body(Full::new(Bytes::from_static(b"--test\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"private.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n\r\n--test\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nblue\r\n--test\r\nContent-Disposition: form-data; name=\"input_fidelity\"\r\n\r\nhigh\r\n--test--\r\n"))).unwrap();
+        let out = g.handle(r).await;
+        assert_eq!(out.status(), 200);
+        let v: Value = serde_json::from_slice(&bytes(out).await).unwrap();
+        assert_eq!(v["data"][0]["b64_json"], "iVBORw0KGgo=");
+    }
 }

@@ -94,7 +94,9 @@ impl ProtocolAdapter for Private {
     }
     fn decode_request(&self, v: Value) -> Result<GenerateRequest> {
         Ok(GenerateRequest {
-            reasoning: None,
+            openai_options: None,
+            generation_options: Default::default(),
+        reasoning: None,
             model: v["model"].as_str().unwrap_or("test").into(),
             messages: vec![],
             stream: v["stream"].as_bool().unwrap_or(false),
@@ -116,6 +118,7 @@ impl ProtocolAdapter for Private {
     }
     fn decode_response(&self, v: Value) -> Result<Completion> {
         Ok(Completion {
+            openai_metadata: None,
             id: "test".into(),
             model: v["model"].as_str().unwrap_or("upstream").into(),
             content: vec![Content::Text(v["text"].as_str().unwrap_or("ok").into())],

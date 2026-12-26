@@ -1,8 +1,11 @@
 //! Durable asynchronous video reservations in the SAME root ledger as tokens.
 //! All journal transitions execute on the existing exclusive writer thread.
 use super::*;
+use crate::billing::rating::Statement;
 use crate::billing::video::{VideoPricing, VideoProvider, VideoQuote, VideoResult, VideoState};
 use tokio::sync::oneshot;
+
+pub(super) const ITEMIZED: u32 = 0x4000_0000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +30,10 @@ pub struct VideoJob {
     pub state: VideoState,
     pub charge_peta: Option<String>,
     pub reserved_quanta: u64,
+    #[serde(default)]
+    pub reserved_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement: Option<Box<Statement>>,
     pub created_at: u64,
     pub deleted: bool,
     pub reconciliation: Option<String>,
@@ -49,6 +56,8 @@ pub(super) enum VideoEvent {
         provider_id: Option<String>,
         state: VideoState,
         charge_peta: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        statement: Option<Box<Statement>>,
         return_to_root: bool,
         evidence: Option<String>,
         #[serde(default)]
@@ -151,13 +160,9 @@ pub(crate) fn validate_models(a: &AccountingConfig) -> Result<()> {
                 continue;
             }
             for rate in &m.pricing.rates {
-                let q = m.pricing.quote_dimensions(
-                    m.pricing.max_seconds,
-                    m.pricing.max_videos,
-                    &rate.resolution,
-                    rate.audio,
-                )?;
-                if quanta(q.reserved_peta()?).map_err(Rejection::error)? > account.grant_quanta {
+                if quanta(m.pricing.maximum_reservation(rate)?).map_err(Rejection::error)?
+                    > account.grant_quanta
+                {
                     return Err(Error::Config(
                         "account grant cannot cover maximum video reservation".into(),
                     ));
@@ -338,6 +343,8 @@ impl Accounting {
         scope: String,
         quote: VideoQuote,
         request: Option<(String, String)>,
+        backend: &str,
+        hold_tokens: impl FnOnce(u64) -> Result<()>,
     ) -> Result<(VideoJob, bool)> {
         if let Some((key, hash)) = &request
             && let Some(job) = self
@@ -369,10 +376,29 @@ impl Accounting {
                 "video_currency_mismatch",
             ));
         }
+        let model_index = if quote.sale.is_some() {
+            let index = self
+                .shared
+                .config
+                .video_models
+                .iter()
+                .filter(|m| m.pricing.tariff.is_some())
+                .position(|m| m.backend == backend)
+                .ok_or_else(denied)?;
+            ITEMIZED | index as u32
+        } else {
+            0x7fff_ffff
+        };
+        // Idempotent replay above is a read, even when the tenant has used all TPM.
+        let tokens = quote.token_bound()?;
+        hold_tokens(tokens)?;
         let mut reservation = self
-            .reserve(account_index, quote.reserved_peta()?, 0)
+            .reserve(account_index, quote.reserved_peta()?, tokens)
             .map_err(Rejection::error)?;
         let record = reservation.record_mut();
+        // A rejected or deduplicated create drops the unspent reservation
+        // through the normal queue. Never identify it as text price slot 0.
+        record.model_index = model_index;
         record.tenant_id = tenant;
         record.credential_id = credential;
         record.price_version = quote.price_version;
@@ -393,6 +419,8 @@ impl Accounting {
             state: VideoState::Pending,
             charge_peta: None,
             reserved_quanta: reservation.record_mut().reserved_quanta,
+            reserved_tokens: reservation.record_mut().reserved_tokens,
+            statement: None,
             created_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()

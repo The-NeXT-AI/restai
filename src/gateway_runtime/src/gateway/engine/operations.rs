@@ -92,6 +92,11 @@ impl PreparedGateway {
             .unwrap_or("")
             .trim()
             .eq_ignore_ascii_case("multipart/form-data");
+        if source.operation == Operation::RealtimeCall && !multipart {
+            return Err(Error::Invalid(
+                "Realtime calls require multipart/form-data".into(),
+            ));
+        }
         let owner = lease.freeze();
         let operation_stream = source.format != Format::Cloudflare
             && !multipart
@@ -185,6 +190,8 @@ impl PreparedGateway {
             None
         };
         let mut request_json = None;
+        // Keep a separate byte reservation only for explicit document echo.
+        let mut document_budget = self.resources.bodies.lease();
         let (chain, mut upstream_content_type) = if let Some((audio, _)) = &audio {
             (audio.admission(), None)
         } else if head.method != http::Method::POST {
@@ -194,6 +201,30 @@ impl PreparedGateway {
                 ));
             }
             (crate::buffer::BufferChain::default(), None)
+        } else if matches!(
+            source.operation,
+            Operation::WebSearch | Operation::WebFetch | Operation::ImageTask
+        ) {
+            let max = if source.operation == Operation::ImageTask {
+                if !route.byok || life.byok.is_none() {
+                    return Err(Error::Unsupported("image tasks require BYOK".into()));
+                }
+                4 * 1024 * 1024
+            } else {
+                256 * 1024
+            };
+            if multipart || owner.bytes().len() > max {
+                return Err(Error::Invalid("expected bounded JSON tool request".into()));
+            }
+            let input = crate::json::with_slice(owner.bytes(), |v| {
+                crate::json::validate_unique(v)?;
+                Ok(v.to_owned())
+            })?;
+            let output = api::convert_json_request(source, target, &input, model)?;
+            (
+                Bytes::from(crate::json::to_vec(&output)?).into(),
+                Some(http::HeaderValue::from_static("application/json")),
+            )
         } else if source.format == Format::Cloudflare {
             #[cfg(feature = "protocol-cloudflare")]
             {
@@ -249,7 +280,9 @@ impl PreparedGateway {
             }
             #[cfg(not(feature = "protocol-typesafe"))]
             return Err(Error::Config("protocol typesafe is not compiled".into()));
-        } else if multipart {
+        } else if multipart
+            && !(source.operation == Operation::ImageEdit && target.format == Format::Gemini)
+        {
             if source.format != target.format || !source.upload() {
                 return Err(Error::Unsupported(
                     "multipart cross-provider conversion is not defined for this operation".into(),
@@ -262,6 +295,8 @@ impl PreparedGateway {
                         "file_id",
                         "file_ids",
                         "previous_response_id",
+                        "previous_request_id",
+                        "encrypted_edit_state",
                         "conversation",
                         "input_reference",
                     ]
@@ -277,7 +312,9 @@ impl PreparedGateway {
                 }
             }
             (
-                if target.model_in_body() {
+                if target.operation == Operation::RealtimeCall {
+                    api::multipart::realtime_call(owner.bytes().clone(), boundary, model)?
+                } else if target.model_in_body() {
                     api::multipart::rewrite_model(owner.bytes().clone(), boundary, model)?
                 } else {
                     api::multipart::parse(owner.bytes(), boundary)?;
@@ -318,6 +355,28 @@ impl PreparedGateway {
                 )
             }
         } else {
+            let strict = c.strict_protocol_conversion;
+            let defaults = c.operation_defaults.get(&route.config.path);
+            let edit_boundary = multipart
+                .then(|| api::multipart::boundary(content_type).map(str::to_owned))
+                .transpose()?;
+            let encode =
+                move |bytes: &[u8],
+                      model: &str,
+                      defaults: Option<&crate::config::OperationDefaults>| {
+                    if let Some(boundary) = &edit_boundary {
+                        let mut input =
+                            api::multipart::inline_edit_with_policy(bytes, boundary, strict)?;
+                        if !strict {
+                            api::adapt_options(source, target, &mut input, model);
+                        }
+                        let output = api::convert_json_request(source, target, &input, model)?;
+                        let preferences = json!({"output_format":input["output_format"]});
+                        Ok((Bytes::from(crate::json::to_vec(&output)?), preferences))
+                    } else {
+                        encode_request(source, target, bytes, model, defaults, strict)
+                    }
+                };
             let (encoded, input) = if owner.bytes().len() >= c.json_offload_threshold_bytes {
                 let job = self
                     .resources
@@ -332,10 +391,11 @@ impl PreparedGateway {
                     .enter(crate::integrations::tasks::Kind::Json);
                 let input_bytes = owner.bytes().clone();
                 let model = model.to_owned();
+                let defaults = defaults.cloned();
                 let (encoded, input, returned_budget) = tokio::task::spawn_blocking(move || {
                     let _job = job;
                     let _activity = activity;
-                    let result = encode_request(source, target, &input_bytes, &model)?;
+                    let result = encode(&input_bytes, &model, defaults.as_ref())?;
                     Ok::<_, Error>((result.0, result.1, budget))
                 })
                 .await
@@ -343,8 +403,11 @@ impl PreparedGateway {
                 budget = returned_budget;
                 (encoded, input)
             } else {
-                encode_request(source, target, owner.bytes(), model)?
+                encode(owner.bytes(), model, defaults)?
             };
+            if input.get("documents").is_some() {
+                document_budget.resize(owner.bytes().len())?;
+            }
             request_json = Some(input);
             (
                 encoded.into(),
@@ -370,17 +433,31 @@ impl PreparedGateway {
             && !portal_task_resource
             && let Some(access) = &mut life.access
         {
-            access
-                .admit_with_adapter(
+            if let RequestTicket::Local(ticket) = access
+                && target.operation == Operation::SystemOne
+                && ticket.requires_metering()
+            {
+                ticket.admit_decision(
                     &chain,
                     model,
                     route.metering_model.as_deref(),
-                    route.upstream.as_ref(),
-                    &route.config.client_protocol,
-                    operation_stream,
-                    route.byok,
-                )
-                .await?;
+                    target.name,
+                    &head.provider_opt_ins,
+                    multipart.then_some(content_type),
+                )?;
+            } else {
+                access
+                    .admit_with_adapter(
+                        &chain,
+                        model,
+                        route.metering_model.as_deref(),
+                        route.upstream.as_ref(),
+                        &route.config.client_protocol,
+                        operation_stream,
+                        route.byok,
+                    )
+                    .await?;
+            }
         }
         if let Some(RequestTicket::Portal(ticket)) = life.access.as_ref() {
             life._body_budget.resize(
@@ -390,7 +467,16 @@ impl PreparedGateway {
                     .checked_mul(2)
                     .ok_or(Error::Limit("operation validation exposure"))?,
             )?;
-            ticket.validate_operation_input(source.name, owner.bytes(), content_type)?;
+            if target.operation == Operation::SystemOne {
+                ticket.check_decision(
+                    &chain,
+                    model,
+                    &head.provider_opt_ins,
+                    multipart.then_some(content_type),
+                )?;
+            } else {
+                ticket.validate_operation_input(source.name, owner.bytes(), content_type)?;
+            }
         }
         if let (Some(characters), Some(ticket)) = (characters, life.access.as_ref())
             && ticket
@@ -404,6 +490,7 @@ impl PreparedGateway {
             o.report.upstream_model = Some(model.into());
             o.report.metering_model = Some(route.authorization_model(model).into());
             o.report.byok = life.byok_active;
+            o.bind_billing(route.billing.as_ref());
             o.pricing = if life.byok_active {
                 self.byok
                     .as_ref()
@@ -497,11 +584,9 @@ impl PreparedGateway {
         if let Some(content_type) = upstream_content_type {
             request = request.header(header::CONTENT_TYPE, content_type);
         }
-        for (name, value) in route
-            .request_headers(life.byok_active.then_some(life.byok.as_ref()).flatten())?
-            .iter()
-            .chain(head.provider_opt_ins.iter())
-        {
+        let (key_headers, selected_key) =
+            route.dispatch_headers(life.byok_active.then_some(life.byok.as_ref()).flatten())?;
+        for (name, value) in key_headers.iter().chain(head.provider_opt_ins.iter()) {
             request = request.header(name, value.clone());
         }
         if let Some(trace) = life.observation.as_ref().and_then(|o| {
@@ -516,11 +601,18 @@ impl PreparedGateway {
             request = request.header("traceparent", trace.header());
         }
         if let Some(correlation) = life.access.as_ref().and_then(|t| t.correlation()) {
-            request = request.header("x-restai-request-id", correlation);
+            request = request
+                .header("x-client-request-id", &correlation)
+                .header("x-restai-request-id", correlation);
         }
         if let Some(RequestTicket::Portal(ticket)) = &mut life.access
             && let Some(replay) = ticket
-                .prepare_task(route.urls[0].as_str(), &head.idempotency, owner.bytes())
+                .prepare_task(
+                    route.urls[0].as_str(),
+                    target.name,
+                    &head.idempotency,
+                    owner.bytes(),
+                )
                 .await?
         {
             let output = Bytes::from(crate::json::to_vec(&replay)?);
@@ -570,6 +662,7 @@ impl PreparedGateway {
         .await
         .map_err(|_| Error::Timeout("operation upstream headers"))?
         .map_err(|e| Error::http(e.without_url()))?;
+        route.observe_credential(selected_key, response.status(), response.headers());
         let response = transport::UpstreamResponse::new(response, pool_lease);
         #[cfg(feature = "otel")]
         let response = response.with_observation(call);
@@ -636,7 +729,27 @@ impl PreparedGateway {
         let native = source.format == target.format;
         let portal_operation =
             matches!(life.access.as_ref(),Some(RequestTicket::Portal(t)) if t.metered());
-        if native && !observe_usage && !portal_operation {
+        let preview_operation = !operation_stream
+            && !observe_usage
+            && life
+                .observation
+                .as_ref()
+                .is_some_and(|o| o.report.billing_preview.is_some())
+            && !matches!(
+                target.name,
+                "openai-videos" | "veo-videos" | "openai-video-get" | "veo-video-get"
+            )
+            && !response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|ct| {
+                    ct.to_str().is_ok_and(|v| {
+                        v.split(';')
+                            .next()
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"))
+                    })
+                });
+        if native && !observe_usage && !portal_operation && !preview_operation {
             let content_type = response
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -649,6 +762,19 @@ impl PreparedGateway {
                     .trim()
                     .eq_ignore_ascii_case("text/event-stream")
             });
+            let location = (source.operation == Operation::RealtimeCall)
+                .then(|| response.headers().get(header::LOCATION)?.to_str().ok())
+                .flatten()
+                .and_then(|s| s.rsplit_once("/realtime/calls/"))
+                .map(|(_, id)| id)
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= 512
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                })
+                .map(|id| format!("/v1/realtime/calls/{id}"));
             let length = response.content_length();
             life.ctx.state.advance(Phase::Streaming)?;
             let life = slot.take().expect("operation lifecycle");
@@ -679,6 +805,9 @@ impl PreparedGateway {
                 .status(status)
                 .header(header::CONTENT_TYPE, content_type)
                 .header("x-request-id", id.to_string());
+            if let Some(location) = location {
+                reply = reply.header(header::LOCATION, location);
+            }
             if let Some(length) = length {
                 reply = reply.header(header::CONTENT_LENGTH, length);
             }
@@ -717,7 +846,9 @@ impl PreparedGateway {
                     .ok_or(Error::Limit("operation evidence exposure"))?,
             )?;
             if let Some(RequestTicket::Portal(ticket)) = life.access.as_mut() {
-                ticket.bind_task_response(bytes.data_mut()).await?;
+                ticket
+                    .bind_task_response(target.name, bytes.data_mut())
+                    .await?;
                 ticket.observe_operation(
                     target.name,
                     model,
@@ -725,6 +856,27 @@ impl PreparedGateway {
                     bytes.data_mut(),
                     content_type,
                 )?;
+                if observe_usage
+                    && ticket.usage_complete()
+                    && let Some(o) = &mut life.observation
+                {
+                    o.preview(crate::billing::rating::UsageFacts::Tokens(ticket.usage()));
+                }
+            }
+        }
+        if preview_operation && let Some(o) = &mut life.observation {
+            let ct = native_content_type
+                .as_ref()
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            // Optional analytics cannot turn a valid upstream reply into a billing failure.
+            let length = bytes.data_mut().len();
+            if portal_operation
+                || length
+                    .checked_mul(16)
+                    .is_some_and(|n| life._body_budget.resize(n).is_ok())
+            {
+                o.preview_operation(target.name, characters, bytes.data_mut(), ct);
             }
         }
         if observe_usage && !portal_operation {
@@ -821,6 +973,7 @@ impl PreparedGateway {
             let (output, content_type, returned_budget) = tokio::task::spawn_blocking(move || {
                 let _job = job;
                 let _activity = activity;
+                let _documents = document_budget;
                 let (output, content_type) =
                     decode_response(source, target, bytes.data_mut(), &original, &model, max)?;
                 budget.resize(output.len())?;
@@ -865,17 +1018,107 @@ fn encode_request(
     target: api::Spec,
     bytes: &[u8],
     model: &str,
+    defaults: Option<&crate::config::OperationDefaults>,
+    strict: bool,
 ) -> Result<(Bytes, Value)> {
-    let input: Value = crate::json::from_slice(bytes)?;
+    let mut input: Value = crate::json::from_slice(bytes)?;
+    if source.format == Format::Gemini && source.format != target.format {
+        crate::protocol::normalize_generate_content(&mut input)?;
+    }
+    if let Some(defaults) = defaults {
+        if let Some(kind) = &defaults.input_type
+            && input.get("input_type").is_none()
+            && input.is_object()
+        {
+            input["input_type"] = json!(kind);
+        }
+        if !defaults.voices.is_empty() {
+            let path = if source.format == Format::Openai {
+                "/voice"
+            } else if input
+                .pointer("/generationConfig/speechConfig/voiceConfig/voice")
+                .is_some()
+            {
+                "/generationConfig/speechConfig/voiceConfig/voice"
+            } else {
+                "/generationConfig/speechConfig/voiceConfig/prebuiltVoiceConfig/voiceName"
+            };
+            let name = input
+                .pointer(path)
+                .and_then(Value::as_str)
+                .and_then(|name| defaults.voices.get(name))
+                .ok_or_else(|| Error::Invalid("voice has no configured target mapping".into()))?;
+            *input.pointer_mut(path).expect("mapped voice") = json!(name);
+        }
+    }
+    // Explicit rank_fields can reduce an object to just its selected text.
+    // For echo requests keep the original documents local and in source order.
+    let echo = (!strict
+        && source.operation == Operation::Rerank
+        && input["return_documents"] == true
+        && input["rank_fields"].is_array())
+    .then(|| input["documents"].clone());
+    if !strict {
+        api::adapt_options(source, target, &mut input, model);
+    }
+    // Gemini supplies 24 kHz PCM. Keep the client rate local to the response.
+    let resample = if !strict
+        && source.operation == Operation::Speech
+        && source.format == Format::Openai
+        && target.format == Format::Gemini
+        && matches!(input["sample_rate"].as_u64(), Some(8000 | 16000 | 48000))
+    {
+        input
+            .as_object_mut()
+            .and_then(|obj| obj.remove("sample_rate"))
+    } else {
+        None
+    };
     let output = api::convert_json_request(source, target, &input, model)?;
-    // Only response preferences survive upstream I/O, never a second retained
-    // copy of a large prompt or inline-media request DOM.
+    // Keep response preferences only. Explicit rerank echo moves the documents
+    // into a separate reservation without retaining the query or a second DOM.
     let mut preferences = input
         .get("response_format")
         .map_or_else(|| json!({}), |v| json!({"response_format":v}));
+    if let Some(rate) = resample {
+        preferences["sample_rate"] = rate;
+    }
+    if source.operation == Operation::Speech && source.format == Format::Gemini {
+        preferences["response_format"] = output["response_format"].clone();
+        if let Some(audio) = input.pointer("/generationConfig/responseFormat/audio") {
+            preferences["audio"] = audio.clone();
+            preferences["modern_voice"] = json!(
+                input
+                    .pointer("/generationConfig/speechConfig/voiceConfig/voice")
+                    .is_some()
+            );
+        }
+    }
+    if matches!(
+        source.operation,
+        Operation::ImageGenerate | Operation::ImageEdit
+    ) && let Some(format) = input.get("output_format")
+    {
+        preferences["output_format"] = format.clone();
+    }
+    if source.operation == Operation::Embeddings && source.format == Format::Openai {
+        for key in ["encoding_format", "dimensions"] {
+            if let Some(value) = input.get(key) {
+                preferences[key] = value.clone();
+            }
+        }
+        preferences["_restai_input_count"] = json!(input["input"].as_array().map_or(1, Vec::len));
+    }
     if source.operation == Operation::Rerank && target.format == Format::Dashscope {
         preferences["_restai_document_count"] =
             json!(input["documents"].as_array().map_or(0, Vec::len));
+        if input["return_documents"] == true {
+            preferences["return_documents"] = json!(true);
+            preferences["documents"] = echo.unwrap_or_else(|| input["documents"].take());
+        }
+        if input["top_n"].is_u64() {
+            preferences["top_n"] = input["top_n"].take();
+        }
     }
     Ok((Bytes::from(crate::json::to_vec(&output)?), preferences))
 }
@@ -894,8 +1137,25 @@ fn decode_response(
         {
             let response: Value = crate::json::from_mut_slice(bytes)?;
             let wav = original["response_format"] == "wav";
+            let audio = if let Some(rate) = original["sample_rate"].as_u64() {
+                use crate::protocol::realtime::audio::AudioFormat;
+                let pcm = api::speech_bytes(&response, max, false)?;
+                let rate = rate as u32;
+                let mut audio = api::speech_ws::convert_pcm(
+                    &pcm,
+                    24000,
+                    AudioFormat::Pcm16(rate),
+                    max.saturating_sub(if wav { 44 } else { 0 }),
+                )?;
+                if wav {
+                    audio.splice(..0, api::speech_ws::wav_header(audio.len(), rate)?);
+                }
+                audio
+            } else {
+                api::speech_bytes(&response, max, wav)?
+            };
             Ok((
-                Bytes::from(api::speech_bytes(&response, max, wav)?),
+                Bytes::from(audio),
                 if wav { "audio/wav" } else { "audio/pcm" },
             ))
         } else if source.operation == Operation::Speech
@@ -903,13 +1163,35 @@ fn decode_response(
             && target.format == Format::Openai
         {
             use base64::Engine;
-            if !bytes.len().is_multiple_of(2) {
-                return Err(Error::Protocol("unaligned PCM16 speech".into()));
+            if let api::speech_ws::OutputFormat::GeminiConverted { format, wav } =
+                api::speech_ws::gemini_encoding(
+                    &original["audio"],
+                    original["modern_voice"] == true,
+                )?
+            {
+                return Ok((
+                    Bytes::from(api::speech_ws::gemini_converted(
+                        bytes, 24000, format, wav, max,
+                    )?),
+                    "application/json",
+                ));
             }
+            let mime = if original["response_format"] == "wav" {
+                let (samples, rate) = api::speech_ws::read_wav(Bytes::copy_from_slice(bytes))?;
+                if rate != 24000 || samples.is_empty() || !samples.len().is_multiple_of(2) {
+                    return Err(Error::Protocol("expected 24 kHz PCM16 WAV".into()));
+                }
+                "audio/wav"
+            } else {
+                if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+                    return Err(Error::Protocol("unaligned PCM16 speech".into()));
+                }
+                "audio/pcm;rate=24000"
+            };
             let data = base64::engine::general_purpose::STANDARD.encode(bytes);
             Ok((
                 Bytes::from(crate::json::to_vec(
-                    &json!({"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":data}}]},"finishReason":"STOP"}]}),
+                    &json!({"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":mime,"data":data}}]},"finishReason":"STOP"}]}),
                 )?),
                 "application/json",
             ))
@@ -957,6 +1239,14 @@ pub(super) fn public_model(head: &RequestHead, bytes: &[u8]) -> Result<String> {
         let boundary = api::multipart::boundary(content_type)?;
         let fields = api::multipart::parse(bytes, boundary)?;
         let models: Vec<_> = fields.iter().filter(|p| p.name == "model").collect();
+        if models.is_empty() && fields.first().is_some_and(|f| f.name == "request") {
+            let body = &bytes[fields[0].data.clone()];
+            let name = crate::json::raw::scan(body, None)?.model.into_owned();
+            if name.is_empty() || name.len() > 256 {
+                return Err(Error::Invalid("invalid multipart model".into()));
+            }
+            return Ok(name);
+        }
         if models.len() != 1 || models[0].filename.is_some() {
             return Err(Error::Invalid(
                 "multipart requires exactly one scalar model".into(),
@@ -979,6 +1269,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn route_defaults_supply_cohere_intent_and_select_voice() {
+        let spec = |name: &str| api::specs().into_iter().find(|s| s.name == name).unwrap();
+        let defaults = crate::config::OperationDefaults {
+            input_type: Some("search_document".into()),
+            ..Default::default()
+        };
+        let (out, _) = encode_request(
+            spec("openai-embeddings"),
+            spec("cohere-embeddings"),
+            br#"{"input":"hi"}"#,
+            "embed-v4.0",
+            Some(&defaults),
+            false,
+        )
+        .unwrap();
+        let value: Value = crate::json::from_slice(&out).unwrap();
+        assert_eq!(value["input_type"], "search_document");
+        #[cfg(feature = "protocol-gemini")]
+        {
+            let defaults = crate::config::OperationDefaults {
+                voices: [("alloy".into(), "Kore".into())].into(),
+                ..Default::default()
+            };
+            let (out, _) = encode_request(
+                spec("openai-speech"),
+                spec("gemini-speech"),
+                br#"{"voice":"alloy","input":"test","response_format":"pcm"}"#,
+                "gemini",
+                Some(&defaults),
+                false,
+            )
+            .unwrap();
+            let value: Value = crate::json::from_slice(&out).unwrap();
+            assert_eq!(
+                value["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
+                "Kore"
+            );
+        }
+    }
+    #[test]
     fn dashscope_rerank_keeps_document_count_without_retaining_text() {
         let spec = |name: &str| api::specs().into_iter().find(|s| s.name == name).unwrap();
         let source = spec("cohere-rerank");
@@ -988,9 +1318,26 @@ mod tests {
             target,
             br#"{"query":"q","documents":["a","b"]}"#,
             "fixed",
+            None,
+            false,
         )
         .unwrap();
         assert_eq!(preferences, json!({"_restai_document_count":2}));
+        let (ranked, echo) = encode_request(source, target,
+            br#"{"query":"q","documents":[{"id":"a","text":"A","title":"Title"},"B"],"rank_fields":["title","text"],"return_documents":true,"top_n":1}"#,
+            "fixed", None, false).unwrap();
+        let upstream: Value = crate::json::from_slice(&ranked).unwrap();
+        assert_eq!(upstream["input"]["documents"], json!(["Title\nA", "B"]));
+        assert!(echo.get("query").is_none());
+        let mut body =
+            crate::json::to_vec(&json!({"output":{"results":[{"index":0,"relevance_score":0.7}]}}))
+                .unwrap();
+        let (bytes, _) = decode_response(source, target, &mut body, &echo, "fixed", 1024).unwrap();
+        let reply: Value = crate::json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            reply["results"][0]["document"],
+            json!({"id":"a","text":"A","title":"Title"})
+        );
         let decode = |index| {
             let mut body = crate::json::to_vec(
                 &json!({"output":{"results":[{"index":index,"relevance_score":0.9}]}}),

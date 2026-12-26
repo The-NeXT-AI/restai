@@ -119,6 +119,10 @@ fn gemini_text_round_trip() {
         .unwrap();
     assert_eq!(done.downstream[0]["usageMetadata"]["totalTokenCount"], 5);
     assert_eq!(done.downstream[0]["serverContent"]["turnComplete"], true);
+    assert_eq!(
+        done.downstream[0]["serverContent"]["interactionStatus"],
+        "IDLE"
+    );
 }
 #[test]
 fn cancellation_before_output_drains_until_real_terminal() {
@@ -239,7 +243,6 @@ fn schema_property_names_are_not_type_keywords() {
 fn unsupported_settings_and_mutation_rejected() {
     for session in [
         json!({"model":"foreign"}),
-        json!({"audio":{"output":{"voice":"x"}}}),
         json!({"audio":{"input":{"turn_detection":{"type":"server_vad"}}}}),
         json!({"tool_choice":{"type":"function","name":"f"}}),
         json!({"session_resumption":{}}),
@@ -512,4 +515,113 @@ fn native_terminal_replays_are_idempotent_and_missing_display_usage_is_not_zero(
         )
         .is_err()
     );
+}
+
+#[test]
+fn gemini_intermediate_turn_is_not_a_terminal() {
+    let mut b = oa();
+    b.client(json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}})).unwrap();
+    b.client(json!({"type":"response.create"})).unwrap();
+    let next=b.server(json!({"serverContent":{"turnComplete":true,"interactionStatus":"IN_PROGRESS"},"usageMetadata":gu()})).unwrap();
+    assert!(next.downstream.is_empty());
+    let next = b
+        .server(json!({"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"ok"}]}}}))
+        .unwrap();
+    assert!(next.downstream.iter().any(|e| e["delta"] == "ok"));
+    let end = json!({"serverContent":{"turnComplete":true,"interactionStatus":"IDLE"},"usageMetadata":gu()});
+    assert_eq!(
+        b.server(end.clone()).unwrap().downstream.last().unwrap()["type"],
+        "response.done"
+    );
+    assert!(b.server(end).unwrap().downstream.is_empty());
+}
+
+#[test]
+fn live_accepts_proto_aliases_in_setup_and_turns_but_not_ambiguous_spellings() {
+    let mut b=bridge(Protocol::GeminiLive,Protocol::OpenaiRealtime);
+    let frame=json!({"setup":{"model":"models/model","realtime_input_config":{"automatic_activity_detection":{"disabled":true}},
+        "generation_config":{"response_modalities":["TEXT"],"max_output_tokens":60}}});
+    let output=b.client(frame).unwrap();
+    assert_eq!(output.upstream[0]["session"]["max_output_tokens"],60);
+    b.server(json!({"type":"session.updated","session":{}})).unwrap();
+    let out=b.client(json!({"client_content":{"turns":[{"role":"user","parts":[{"text":"hi"}]}],"turn_complete":true}})).unwrap();
+    assert_eq!(out.upstream.last().unwrap()["type"],"response.create");
+    assert!(b.client(json!({"client_content":{},"clientContent":{}})).is_err());
+}
+
+#[test]
+fn realtime_default_overrides_preserve_effective_caps_and_manual_audio() {
+    for limit in [None,Some(100)] {
+        let mut b=bridge(Protocol::OpenaiRealtime,Protocol::GeminiLive);
+        if let Some(n)=limit { b.set_output_limit(n).unwrap(); }
+        let setup=b.client(json!({"type":"session.update","session":{
+            "max_output_tokens":"inf","output_modalities":["text"],"audio":{"input":{"noise_reduction":null,"transcription":null,"turn_detection":null},"output":{"speed":1.0}}
+        }})).unwrap();
+        assert_eq!(setup.upstream[0]["setup"]["generationConfig"]["maxOutputTokens"].as_u64(),limit);
+        b.server(json!({"setupComplete":{}})).unwrap();
+        b.client(json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}})).unwrap();
+        b.client(json!({"type":"response.create","response":{"max_output_tokens":"inf","output_modalities":["text"],"conversation":"auto","tool_choice":"auto"}})).unwrap();
+    }
+    let mut b=oa();
+    assert!(b.client(json!({"type":"response.create","response":{"output_modalities":["audio"]}})).is_err());
+}
+
+#[test]
+fn optional_session_hints_do_not_change_manual_turns_or_route_caps() {
+    let event = json!({"type":"session.update","session":{"metadata":{"id":"secret"},"temperature":0.7,
+        "max_output_tokens":100,"audio":{"input":{"turn_detection":null,
+        "noise_reduction":{"type":"far_field"},"transcription":{"model":"secret"}},
+        "output":{"speed":1.2,"voice":"secret"}}}});
+    assert!(bridge(Protocol::OpenaiRealtime, Protocol::GeminiLive)
+        .with_strict_conversion(true)
+        .client(json!({"type":"session.update","session":{"audio":{"output":{"voice":"x"}}}}))
+        .is_err());
+    let mut b = bridge(Protocol::OpenaiRealtime, Protocol::GeminiLive);
+    b.set_output_limit(50).unwrap();
+    let result = b.client(event.clone()).unwrap();
+    assert_eq!(
+        result.upstream[0]["setup"]["generationConfig"]["maxOutputTokens"],
+        50
+    );
+    assert!(!result.upstream[0].to_string().contains("secret"));
+    assert!(
+        bridge(Protocol::OpenaiRealtime, Protocol::GeminiLive)
+            .with_strict_conversion(true)
+            .client(event)
+            .is_err()
+    );
+    let mut b = bridge(Protocol::GeminiLive, Protocol::OpenaiRealtime);
+    let result = b
+        .client(json!({"setup":{"generation_config":{"candidate_count":3,
+        "temperature":0.9,"top_k":8,"max_output_tokens":48,
+        "speechConfig":{"voiceConfig":{"voice":"secret"}},"thinkingConfig":{"includeThoughts":true}},
+        "inputAudioTranscription":{},"outputAudioTranscription":{},
+        "realtimeInputConfig":{"automaticActivityDetection":{"disabled":true}}}}))
+        .unwrap();
+    assert_eq!(result.upstream[0]["session"]["max_output_tokens"], 48);
+    assert!(result.upstream[0]["session"].get("temperature").is_none());
+    let mut b = oa();
+    let result = b
+        .client(json!({"type":"response.create","response":{"metadata":{"id":"secret"}}}))
+        .unwrap();
+    assert!(!result.upstream[0].to_string().contains("secret"));
+}
+
+#[test]
+fn loose_live_audio_uses_the_declared_rate_and_ignores_optional_hosted_tools() {
+    let mut b = bridge(Protocol::OpenaiRealtime, Protocol::GeminiLive);
+    let setup = json!({"type":"session.update","session":{
+        "output_modalities":["text","audio"],
+        "tools":[{"type":"mcp","authorization":"secret"}],
+        "audio":{"input":{"format":{"type":"audio/pcm","rate":16000},"turn_detection":null},
+            "output":{"format":{"type":"audio/pcm","rate":48000}}}}});
+    let r = b.client(setup.clone()).unwrap();
+    assert_eq!(r.upstream[0]["setup"]["generationConfig"]["responseModalities"],json!(["AUDIO"]));
+    assert!(!r.upstream[0].to_string().contains("secret"));
+    assert!(bridge(Protocol::OpenaiRealtime,Protocol::GeminiLive)
+        .with_strict_conversion(true).client(setup).is_err());
+    let mut b = bridge(Protocol::GeminiLive, Protocol::OpenaiRealtime);
+    let r=b.client(json!({"setup":{"generationConfig":{"responseModalities":["AUDIO","TEXT"]},
+        "tools":[{"googleSearch":{}}],"realtimeInputConfig":{"automaticActivityDetection":{"disabled":true}}}})).unwrap();
+    assert_eq!(r.upstream[0]["session"]["output_modalities"],json!(["audio"]));
 }

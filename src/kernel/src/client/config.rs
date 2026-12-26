@@ -39,6 +39,8 @@ pub struct ClientConfig {
     /// Zero is allowed and deterministic; no system clock is accessed by WASM.
     pub created_at: u64,
     pub allow_http: bool,
+    /// Require a strict source and target mapping, including optional controls.
+    pub strict_protocol_conversion: bool,
     pub limits: Limits,
     pub pricing: Option<Pricing>,
 }
@@ -54,6 +56,7 @@ impl Default for ClientConfig {
             request_id: None,
             created_at: 0,
             allow_http: false,
+            strict_protocol_conversion: false,
             limits: Limits::default(),
             pricing: None,
         }

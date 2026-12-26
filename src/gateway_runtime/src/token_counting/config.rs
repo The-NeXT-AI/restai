@@ -10,6 +10,9 @@ use std::{
 #[serde(default, deny_unknown_fields)]
 pub struct TokenCountingConfig {
     pub tokenizers: Vec<TokenizerConfig>,
+    /// Deployment guarantees for simple, fully rendered chat requests only.
+    pub verified_input_margin: HashMap<String, u64>,
+    pub verified_byte_overhead: HashMap<String, u64>,
     /// Explicit provider endpoints, keyed by deployment metering identity.
     pub upstream_urls: HashMap<String, String>,
     pub max_file_bytes: usize,
@@ -20,6 +23,8 @@ impl Default for TokenCountingConfig {
     fn default() -> Self {
         Self {
             tokenizers: vec![],
+            verified_input_margin: HashMap::new(),
+            verified_byte_overhead: HashMap::new(),
             upstream_urls: HashMap::new(),
             max_file_bytes: 128 * 1024 * 1024,
             max_total_file_bytes: 512 * 1024 * 1024,
@@ -147,6 +152,20 @@ impl TokenCountingConfig {
                 ));
             }
         }
+        if self
+            .verified_input_margin
+            .keys()
+            .any(|k| !models.contains(k) || self.verified_byte_overhead.contains_key(k))
+            || self
+                .verified_input_margin
+                .iter()
+                .chain(&self.verified_byte_overhead)
+                .any(|(k, v)| k.is_empty() || k.len() > 256 || *v > 100_000_000)
+        {
+            return Err(Error::Config(
+                "invalid or ambiguous verified token-counting contract".into(),
+            ));
+        }
         for (model, url) in &self.upstream_urls {
             let url = reqwest::Url::parse(url)
                 .map_err(|_| Error::Config("invalid count-token upstream URL".into()))?;
@@ -181,6 +200,8 @@ mod tests {
         .unwrap();
         for case in [
             "duplicate-id",
+            "unconfigured-tokenizer",
+            "conflicting-input-bounds",
             "duplicate-model",
             "empty-model",
             "reserved-context",
@@ -201,6 +222,13 @@ mod tests {
                         other.models = vec!["other".into()];
                     }
                     c.tokenizers.push(other);
+                }
+                "unconfigured-tokenizer" => {
+                    c.verified_input_margin.insert("other".into(), 10);
+                }
+                "conflicting-input-bounds" => {
+                    c.verified_input_margin.insert("p/m".into(), 10);
+                    c.verified_byte_overhead.insert("p/m".into(), 1);
                 }
                 "empty-model" => c.tokenizers[0].models = vec!["".into()],
                 "reserved-context" => {

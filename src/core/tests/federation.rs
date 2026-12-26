@@ -1050,7 +1050,7 @@ drop = ["/center_only"]
 "#,
         reverse_center(&center, 1, 4).replacen(
             "[federation]",
-            "json_offload_threshold_bytes = 1\n[federation]",
+            "strict_protocol_conversion = true\njson_offload_threshold_bytes = 1\n[federation]",
             1,
         ),
         other.url(""),

@@ -12,6 +12,8 @@ enum State {
 
 pub(super) struct Session<'a> {
     state: State,
+    parent: Option<String>,
+    replay: bool,
     model: &'a str,
     public_model: &'a str,
     shared_key: bool,
@@ -21,15 +23,53 @@ impl<'a> Session<'a> {
     pub(super) fn new(model: &'a str, public_model: &'a str, shared_key: bool) -> Self {
         Self {
             state: State::New,
+            parent: None,
+            replay: false,
             model,
             public_model,
             shared_key,
         }
     }
 
+    /// Only a host-pinned upstream path or a BYOK route may select an existing session.
+    pub(super) fn for_path(mut self, path: &str) -> Result<Self> {
+        let Some((_, suffix)) = path.rsplit_once("/sessions/") else {
+            return Ok(self);
+        };
+        let Some((id, action @ ("attach" | "fork"))) = suffix.split_once('/') else {
+            return Ok(self);
+        };
+        if self.shared_key
+            || id.is_empty()
+            || id.len() > 512
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(invalid(
+                "Live attach and fork require a host-authorized source session",
+            ));
+        }
+        if action == "attach" {
+            self.state = State::Active(id.into());
+            self.replay = true;
+        } else {
+            self.parent = Some(id.into());
+        }
+        Ok(self)
+    }
+
     fn client(&mut self, event: &mut Value) -> Result<()> {
         let kind = event_type(Ref::Compat(event))?;
         match (&self.state, kind) {
+            (State::New, "session.start") if self.parent.is_some() => {
+                if !event["session"].is_object() || event["session"].get("model").is_some() {
+                    return Err(invalid(
+                        "Live fork requires session overrides without a model",
+                    ));
+                }
+                self.state = State::Starting;
+            }
             (State::New, "session.start") => {
                 let session = &mut event["session"];
                 match session["model"].as_str() {
@@ -85,7 +125,19 @@ impl<'a> Session<'a> {
                     .at("id")
                     .as_str()
                     .filter(|id| !id.is_empty() && id.len() <= 512);
-                if self.state != State::Starting || session.at("model").as_str() != Some(self.model)
+                let model = session.at("model").as_str();
+                if self.replay
+                    && matches!(&self.state, State::Active(active) | State::Closing(active)
+                    if Some(active.as_str()) == id)
+                    && model.is_none_or(|m| m == self.model)
+                {
+                    self.replay = false;
+                    return Ok(false);
+                }
+                if self.state != State::Starting
+                    || model.is_some_and(|m| m != self.model)
+                    || (model.is_none() && self.parent.is_none())
+                    || self.parent.as_deref().is_some_and(|p| Some(p) == id)
                 {
                     return Err(Error::Protocol("unexpected Live session.started".into()));
                 }
@@ -357,6 +409,39 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn attach_replays_matching_session_and_fork_inherits_model() {
+        let attach = "/v1/live/sessions/live_a/attach";
+        assert!(Session::new("m", "m", true).for_path(attach).is_err());
+        let mut side = Session::new("m", "m", false).for_path(attach).unwrap();
+        side.client(&mut json!({"type":"session.update","session":{}}))
+            .unwrap();
+        assert!(
+            side.client(&mut json!({"type":"session.start","session":{"model":"m"}}))
+                .is_err()
+        );
+        let replay = json!({"type":"session.started","session":{"id":"live_a"}});
+        assert!(!side.server(Ref::Compat(&replay)).unwrap());
+        assert!(side.server(Ref::Compat(&replay)).is_err());
+        let mut fork = Session::new("m", "m", false)
+            .for_path("/v1/live/sessions/live_a/fork")
+            .unwrap();
+        assert!(
+            fork.client(&mut json!({"type":"session.start","session":{"model":"m"}}))
+                .is_err()
+        );
+        fork.client(&mut json!({"type":"session.start","session":{}}))
+            .unwrap();
+        assert!(fork.server(Ref::Compat(&replay)).is_err());
+        assert!(
+            !fork
+                .server(Ref::Compat(
+                    &json!({"type":"session.started","session":{"id":"live_b"}})
+                ))
+                .unwrap()
+        );
+    }
 
     #[test]
     fn live_requires_an_authorized_start_and_matching_terminal_usage() {

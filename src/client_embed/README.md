@@ -20,7 +20,8 @@ client_embed（WASM 或原生 Rust/C ABI） ─┘
 
 ## 实现范围
 
-- 三种内置协议：`openai`、`anthropic`、`gemini`，可按 feature 裁剪；具体转换语义复用当前项目 codec，**并不意味着所有厂商 API/扩展字段都可跨协议无损转换**。
+- 支持 `openai`、`openai-responses`、`anthropic`、`gemini`、`gemini-interactions` 五种文本协议，可按 Cargo feature 裁剪。
+- `Session` 默认使用[宽松转换](../../docs/protocol-parameter-errors.md#默认宽松转换)，优先映射可用参数，跳过无法表示的可选设置。可设置 `ClientConfig.strict_protocol_conversion = true` 恢复严格校验。网关专有的本地停止词处理、服务端工具和授权检查由使用网关的入口提供。
 - 请求转换与固定目标 URL 规划；同协议保留未知 JSON 字段和原始数值文本。
 - 非流式 JSON 转换；SSE 增量解析、跨 UTF-8/事件边界转换和背压式交付。
 - 在原始上游数据上观察累计 usage，不依赖面向调用者的 usage 可见性。

@@ -24,6 +24,7 @@ pub struct RealtimeBridge {
     session_id: String,
     max: usize,
     strict: bool,
+    strict_conversion: bool,
     output_limit: Option<u64>,
     setup: bool,
     ready: bool,
@@ -96,6 +97,7 @@ impl RealtimeBridge {
             session_id: session_id.into(),
             max,
             strict,
+            strict_conversion: false,
             output_limit: None,
             setup: false,
             ready: false,
@@ -125,6 +127,11 @@ impl RealtimeBridge {
             handoff: false,
             tool_results: Vec::new(),
         })
+    }
+    /// Optional setting compatibility is independent of financial metering.
+    pub fn with_strict_conversion(mut self, strict: bool) -> Self {
+        self.strict_conversion = strict;
+        self
     }
     /// Apply the actual upstream policy before either setup is translated.
     pub fn set_output_limit(&mut self, cap: u64) -> Result<()> {

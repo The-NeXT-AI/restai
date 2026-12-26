@@ -19,7 +19,7 @@ fn native_single_embedding_preserves_text_vector_and_known_usage() {
     for bad in [
         json!({"input":["one","two"]}),
         json!({"input":[1,2]}),
-        json!({"input":"a","encoding_format":"base64"}),
+        json!({"input":"a","encoding_format":"uint8"}),
         json!({"input":"a","unknown":true}),
     ] {
         assert!(convert_json_request(client, upstream, &bad, "fixed").is_err());
@@ -37,7 +37,7 @@ fn native_single_embedding_preserves_text_vector_and_known_usage() {
     let unknown = convert_json_response(
         upstream,
         client,
-        &json!({"output":{"embeddings":[{"index":0,"embedding":[1]}]}}),
+        &json!({"output":{"embeddings":[{"index":0,"embedding":[1,2]}]}}),
         &input,
         "fixed",
     )
@@ -70,7 +70,7 @@ fn native_rerank_preserves_document_order_and_rejects_invalid_indexes() {
         convert_json_request(
             client,
             upstream,
-            &json!({"query":"q","documents":["a"],"top_n":2}),
+            &json!({"query":"q","documents":["a"],"top_n":0}),
             "fixed"
         )
         .is_err()
@@ -85,4 +85,34 @@ fn native_rerank_preserves_document_order_and_rejects_invalid_indexes() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn rerank_caps_limits_and_restores_original_documents_by_checked_index() {
+    let client = spec("cohere-rerank");
+    let upstream = spec("dashscope-rerank");
+    let input = json!({"query":"q","documents":[{"id":"a","text":"A"},"B"],"top_n":99,
+        "priority":0,"relevant_spans":{"enabled":false},"return_documents":true});
+    let wire = convert_json_request(client, upstream, &input, "fixed").unwrap();
+    assert_eq!(wire["parameters"]["top_n"], 2);
+    assert!(!wire.to_string().contains("priority"));
+    let reply = json!({"output":{"results":[{"index":1,"relevance_score":0.9,"document":{"text":"wrong"}},{"index":0,"relevance_score":0.6}]}});
+    let result = convert_json_response(upstream, client, &reply, &input, "fixed").unwrap();
+    assert_eq!(result["results"][0]["document"], json!({"text":"B"}));
+    assert_eq!(result["results"][1]["document"], input["documents"][0]);
+    let mut input = input;
+    input["return_documents"] = json!(false);
+    input["top_n"] = json!(1);
+    let result = convert_json_response(upstream, client, &reply, &input, "fixed").unwrap();
+    assert_eq!(result["results"].as_array().unwrap().len(), 1);
+    assert!(result["results"][0].get("document").is_none());
+    for (name, value) in [
+        ("max_tokens_per_doc", json!(20)),
+        ("priority", json!(1)),
+        ("relevant_spans", json!({"enabled":true})),
+    ] {
+        let mut invalid = input.clone();
+        invalid[name] = value;
+        assert!(convert_json_request(client, upstream, &invalid, "fixed").is_err());
+    }
 }

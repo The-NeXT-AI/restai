@@ -197,6 +197,7 @@ fn malformed_routes_and_unsafe_billing_modes_are_rejected() {
     provider.byok = true;
     s.providers.push(provider);
     s.models.push(CatalogModel {
+        public_alias: false,
         id: "byok/x".into(),
         provider: "byok".into(),
         upstream_model: "x".into(),

@@ -246,7 +246,7 @@ fn dashscope_retrieval_preserves_legacy_wire_and_response_shapes() {
     );
     for invalid in [
         json!({"input":["a","b"]}),
-        json!({"input":"a","encoding_format":"base64"}),
+        json!({"input":"a","encoding_format":"uint8"}),
     ] {
         assert!(convert_json_request(openai, embeddings, &invalid, "qwen3-vl-embedding").is_err());
     }
@@ -264,13 +264,76 @@ fn dashscope_retrieval_preserves_legacy_wire_and_response_shapes() {
         convert_json_response(rerank, cohere, &output, &query, "qwen3-vl-rerank").unwrap(),
         json!({"results":results,"meta":{"billed_units":{"input_tokens":4}}})
     );
-    assert!(
-        convert_json_request(
-            cohere,
-            rerank,
-            &json!({"query":"q","documents":["a"],"top_n":2}),
-            "qwen3-vl-rerank"
-        )
-        .is_err()
+    assert_eq!(
+        convert_json_request(cohere, rerank,
+            &json!({"query":"q","documents":["a"],"top_n":2}), "qwen3-vl-rerank")
+            .unwrap()["parameters"]["top_n"], 1
     );
+}
+
+#[test]
+fn input_items_include_accepts_both_array_spellings_and_keeps_repeated_values() {
+    let base = url::Url::parse("https://example.invalid/items").unwrap();
+    let args = "include=message.output_text.logprobs&include%5B%5D=reasoning.encrypted_content";
+    let url = bind_query(base.clone(), Operation::ResponseInputItems, args).unwrap();
+    assert_eq!(url.query_pairs().into_owned().collect::<Vec<_>>(), vec![
+        ("include[]".to_owned(), "message.output_text.logprobs".to_owned()),
+        ("include[]".to_owned(), "reasoning.encrypted_content".to_owned()),
+    ]);
+    assert!(bind_query(base, Operation::ResponseInputItems, "include=ok&api_key=x").is_err());
+}
+
+#[cfg(all(feature = "protocol-openai", feature = "protocol-gemini"))]
+#[test]
+fn optional_operation_hints_leave_the_data_and_output_contract_intact() {
+    let image = spec("openai-images");
+    let google = spec("gemini-images");
+    let model = "gemini-nano-banana-3";
+    let mut request =
+        json!({"prompt":"draw","size":"1024x1024","quality":"high","n":3,"style":"natural"});
+    adapt_options(image, google, &mut request, model);
+    let out = convert_json_request(image, google, &request, model).unwrap();
+    assert_eq!(out["generationConfig"]["imageConfig"]["imageSize"], "1K");
+    assert_eq!(out["contents"][0]["parts"][0]["text"], "draw");
+    request["size"] = json!("512x512");
+    request["mask"] = json!({"image_url":"private"});
+    adapt_options(image, google, &mut request, model);
+    assert!(request.get("size").is_none());
+    assert!(convert_json_request(image, google, &request, model).is_err());
+
+    let mut speech = json!({"input":"hello","voice":"Kore","response_format":"pcm","speed":1.2,"instructions":"soft"});
+    let source = spec("openai-speech");
+    let target = spec("gemini-speech");
+    let mut legacy = speech.clone();
+    adapt_options(source, target, &mut legacy, "tts");
+    assert_eq!(
+        convert_json_request(source, target, &legacy, "tts").unwrap()["contents"][0]["parts"][0],
+        json!({"text":"hello"})
+    );
+    adapt_options(source, target, &mut speech, "gemini-3.8-flash-tts");
+    assert_eq!(speech["instructions"], "soft");
+    speech["response_format"] = json!("opus");
+    assert!(convert_json_request(source, target, &speech, "gemini-3.8-flash-tts").is_err());
+}
+
+#[cfg(feature = "protocol-openai")]
+#[test]
+fn retrieval_options_cannot_remove_token_limits_or_vector_dimensions() {
+    let mut embed = json!({"input":"hi","user":"private","dimensions":256});
+    let source = spec("openai-embeddings");
+    let target = spec("dashscope-embeddings");
+    adapt_options(source, target, &mut embed, "text-embedding-v4");
+    assert_eq!(embed, json!({"input":"hi","dimensions":256}));
+    let mut rerank = json!({"query":"q","documents":["a"],"top_n":1,"return_documents":true,
+        "priority":2,"relevant_spans":{"enabled":true},"max_tokens_per_doc":64});
+    let source = spec("cohere-rerank");
+    let target = spec("dashscope-rerank");
+    adapt_options(source, target, &mut rerank, "fixed");
+    assert_eq!(
+        rerank,
+        json!({"query":"q","documents":["a"],"top_n":1,"return_documents":true,"max_tokens_per_doc":64})
+    );
+    assert!(convert_json_request(source, target, &rerank, "fixed").is_err());
+    rerank.as_object_mut().unwrap().remove("max_tokens_per_doc");
+    assert!(convert_json_request(source, target, &rerank, "fixed").is_ok());
 }

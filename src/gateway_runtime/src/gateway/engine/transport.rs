@@ -21,6 +21,7 @@ use std::{
 #[derive(PartialEq, Eq)]
 struct Key {
     connect_timeout_secs: u64,
+    proxy: crate::config::UpstreamProxy,
     ca_pem: Option<Vec<u8>>,
     shards: usize,
     max_connecting: usize,
@@ -101,6 +102,7 @@ impl ClientPool {
         // content (not just its filename) makes same-path CA rotation take effect.
         let key = Key {
             connect_timeout_secs: config.connect_timeout_secs,
+            proxy: config.upstream_proxy.clone(),
             ca_pem: config
                 .upstream_ca_file
                 .as_ref()
@@ -123,6 +125,7 @@ impl ClientPool {
         } else {
             Vec::new()
         };
+        let proxies = key.proxy.proxies()?;
         // All shards share an establishment limit, distinct from the expansion
         // budget and from the existing global/route/origin request admission.
         let limit = tower::limit::concurrency::GlobalConcurrencyLimitLayer::new(key.max_connecting);
@@ -137,6 +140,9 @@ impl ClientPool {
                     .pool_idle_timeout(Duration::from_secs(90))
                     .tcp_nodelay(true)
                     .connector_layer(limit.clone());
+                for proxy in &proxies {
+                    builder = builder.proxy(proxy.clone());
+                }
                 for certificate in &certificates {
                     builder = builder.add_root_certificate(certificate.clone());
                 }
@@ -203,6 +209,7 @@ impl ClientPool {
 /// EOF/error, cancellation, validation rejection and drain timeout all release it.
 pub(super) struct UpstreamResponse {
     response: reqwest::Response,
+    pub(super) observer: Option<Box<dyn crate::plugin::InferenceObserver>>,
     lease: Option<PoolLease>,
     #[cfg(feature = "otel")]
     otel: Option<crate::telemetry::otel::Attempt>,
@@ -211,6 +218,7 @@ impl UpstreamResponse {
     pub(super) fn new(response: reqwest::Response, lease: Option<PoolLease>) -> Self {
         Self {
             response,
+            observer: None,
             lease,
             #[cfg(feature = "otel")]
             otel: None,
@@ -239,7 +247,12 @@ impl UpstreamResponse {
             inner: stream,
             otel: self.otel,
         };
-        stream
+        let mut observer = self.observer;
+        futures_util::StreamExt::inspect(stream, move |chunk| {
+            if let (Some(observe), Ok(data)) = (&mut observer, chunk) {
+                observe.chunk(data);
+            }
+        })
     }
 }
 impl Deref for UpstreamResponse {
@@ -507,6 +520,24 @@ mod tests {
             config.upstream_pool_shards = invalid;
             assert!(ClientPool::prepare(&config, None).is_err());
         }
+    }
+
+    #[test]
+    fn proxy_reload_replaces_pools_and_redacts_credentials() {
+        let mut config = Config::default();
+        let direct = ClientPool::prepare(&config, None).unwrap();
+        config.upstream_proxy.https = Some("http://user:private@127.0.0.1:3128".into());
+        assert!(!format!("{:?}", config.upstream_proxy).contains("private"));
+        let proxied = ClientPool::prepare(&config, Some(&direct)).unwrap();
+        assert!(!Arc::ptr_eq(&direct, &proxied));
+        let same = ClientPool::prepare(&config, Some(&proxied)).unwrap();
+        assert!(Arc::ptr_eq(&same, &proxied));
+        config.upstream_proxy.no_proxy = "localhost".into();
+        let bypass = ClientPool::prepare(&config, Some(&proxied)).unwrap();
+        assert!(!Arc::ptr_eq(&bypass, &proxied));
+        config.upstream_proxy.http = Some("invalid://private".into());
+        let error = ClientPool::prepare(&config, None).err().unwrap();
+        assert!(!error.to_string().contains("private"));
     }
 
     #[test]

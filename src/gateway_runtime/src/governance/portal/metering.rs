@@ -3,9 +3,45 @@ use super::*;
 use crate::kernel::billing::metering::{Measurement, quantity};
 use serde_json::{Map, Value};
 
+/// Bounds for supplier reconciliation only. Missing counters remain unknown.
+/// Retain the actual requested output cap even in a crash-recovered intent.
+pub(super) fn progress(record: &BillingRecord, cap: u64) -> Vec<Measurement> {
+    let read = record.cached_input_tokens;
+    let write = record.cache_creation_input_tokens;
+    let ordinary = record
+        .input_tokens
+        .and_then(|n| n.checked_sub(read.unwrap_or(0)))
+        .and_then(|n| n.checked_sub(write.unwrap_or(0)));
+    [
+        ("text.input.uncached_tokens", "request", ordinary),
+        ("text.input.cache_read_tokens", "request", read),
+        ("text.input.cache_write_tokens", "default", write),
+        ("text.output.tokens", "request", record.output_tokens),
+    ]
+    .into_iter()
+    .filter(|(meter, _, n)| n.is_some() || *meter == "text.output.tokens")
+    .map(|(meter, asset, n)| Measurement {
+        meter: meter.into(),
+        asset: asset.into(),
+        unit: "token".into(),
+        quantity: n.map(|v| v.to_string()),
+        source: "gateway".into(),
+        dimensions: Map::new(),
+        evidence: if meter == "text.output.tokens" {
+            format!("progress:cap={cap}")
+        } else {
+            "progress".into()
+        },
+    })
+    .collect()
+}
+
 pub(super) fn validate_profile(m: &Model) -> Result<()> {
     let p = m.metered_plan.as_ref().ok_or_else(unavailable)?;
     let (kinds, meters): (&[&str], &[&str]) = match m.metering_profile.as_deref() {
+        Some("moderation-request-v1") => (&["text", "other"], &["moderation.requests"]),
+        Some("rerank-tokens-v1") => (&["text", "other"], &["usage.input.tokens"]),
+        Some("rerank-search-v1") => (&["text", "other"], &["retrieval.search_units"]),
         Some("text-tokens-v1") => (
             &["text", "other"],
             &[
@@ -13,6 +49,24 @@ pub(super) fn validate_profile(m: &Model) -> Result<()> {
                 "text.input.cache_read_tokens",
                 "text.input.cache_write_tokens",
                 "text.output.tokens",
+            ],
+        ),
+        Some("jev-input-v1" | "clairic-input-v1") => (
+            &["text", "other"],
+            &["usage.input.tokens", "usage.output.tokens"],
+        ),
+        Some("speech-tokens-ws-v1") => (
+            &["asr", "tts"],
+            &["usage.input.tokens", "usage.output.tokens"],
+        ),
+        Some("video-total-v1" | "video-reference-v1") => (&["video"], &["video.billable.duration"]),
+        Some("video-tokens-v1") => (&["video"], &["video.output.tokens"]),
+        Some("video-mixed-v1") => (
+            &["video"],
+            &[
+                "video.input.duration",
+                "video.output.duration",
+                "image.input.count",
             ],
         ),
         Some("image-pixels-v1") => (&["image"], &["image.output.pixels"]),
@@ -54,9 +108,23 @@ pub(super) fn validate_profile(m: &Model) -> Result<()> {
         return Err(unavailable());
     }
     let profile = m.metering_profile.as_deref().ok_or_else(unavailable)?;
+    extended::validate(profile, p, &m.price_version)?;
     for c in &p.components {
-        if matches!(profile, "modality-tokens-v1" | "realtime-tokens-v1" | "tts-characters-ws-v1" | "asr-duration-ws-v1")
-            && (c.scope != "request" || c.max_assets != 1)
+        if profile == "moderation-request-v1"
+            && (c.maximum != "1" || c.quantum != "1" || c.minimum != "0")
+        {
+            return Err(unavailable());
+        }
+        if matches!(
+            profile,
+            "moderation-request-v1"
+                | "modality-tokens-v1"
+                | "rerank-tokens-v1"
+                | "rerank-search-v1"
+                | "realtime-tokens-v1"
+                | "tts-characters-ws-v1"
+                | "asr-duration-ws-v1"
+        ) && (c.scope != "request" || c.max_assets != 1)
         {
             return Err(unavailable());
         }
@@ -78,6 +146,8 @@ pub(super) fn validate_profile(m: &Model) -> Result<()> {
                     "ttlSeconds",
                 ],
                 "image-pixels-v1" => &["width", "height", "resolution"],
+                "video-reference-v1" => &["resolution", "mode", "audio"],
+                "video-total-v1" | "video-mixed-v1" | "video-tokens-v1" => &["resolution", "audio"],
                 "video-duration-v1" => &["resolution"],
                 "veo-duration-v1" => &["width", "height", "resolution", "audio"],
                 _ => &[],
@@ -94,11 +164,31 @@ pub(super) fn validate_profile(m: &Model) -> Result<()> {
 }
 pub(super) fn operation_compatible(m: &Model, protocol: &str) -> Result<()> {
     let ok = match m.metering_profile.as_deref() {
-        Some("text-tokens-v1") => matches!(protocol, "openai-embeddings" | "cohere-embeddings"),
+        Some("text-tokens-v1") => matches!(
+            protocol,
+            "openai-embeddings"
+                | "cohere-embeddings"
+                | "dashscope-embeddings"
+                | "openai-completions"
+                | "bedrock-converse"
+                | "vertex-generate"
+        ),
+        Some("moderation-request-v1") => protocol == "openai-moderations",
+        Some("rerank-search-v1") => protocol == "cohere-rerank",
+        Some("rerank-tokens-v1") => matches!(protocol, "cohere-rerank" | "dashscope-rerank"),
         Some("image-pixels-v1" | "image-count-v1") => matches!(
             protocol,
             "openai-images" | "openai-image-edits" | "imagen-images" | "gemini-images"
         ),
+        Some("jev-input-v1") => protocol == "typesafe-systemone",
+        Some("clairic-input-v1") => protocol == "cloudflare-clairic",
+        Some("speech-tokens-ws-v1") => matches!(
+            (m.kind.as_str(), protocol),
+            ("tts", "dashscope-tts-ws") | ("asr", "dashscope-asr-ws")
+        ),
+        Some(p) if extended::video(p).is_some() => {
+            matches!(protocol, "openai-videos" | "veo-videos")
+        }
         Some("tts-characters-ws-v1") => protocol == "dashscope-tts-ws",
         Some("asr-duration-ws-v1") => protocol == "dashscope-asr-ws",
         Some("tts-characters-v1") => matches!(protocol, "openai-speech" | "gemini-speech"),
@@ -133,66 +223,6 @@ fn measurement(
         source: source.into(),
         evidence: "provider:final-usage".into(),
     }
-}
-pub(super) fn text_measurements(r: &BillingRecord) -> Result<Option<Vec<Measurement>>> {
-    let (Some(input), Some(output)) = (r.input_tokens, r.output_tokens) else {
-        return Ok(None);
-    };
-    let read = r.cached_input_tokens.unwrap_or(0);
-    let write = r.cache_creation_input_tokens.unwrap_or(0);
-    let ttls = r.cache_write_ttls.as_deref().unwrap_or_default();
-    let ttl_sum = ttls
-        .iter()
-        .try_fold(0u64, |s, w| s.checked_add(w.tokens).ok_or_else(unavailable))?;
-    let uncached = input
-        .checked_sub(read)
-        .and_then(|n| n.checked_sub(write))
-        .and_then(|n| n.checked_sub(ttl_sum))
-        .ok_or_else(unavailable)?;
-    let mut values = vec![
-        measurement(
-            "text.input.uncached_tokens",
-            uncached,
-            "request",
-            Map::new(),
-            "provider",
-        ),
-        measurement(
-            "text.input.cache_read_tokens",
-            read,
-            "request",
-            Map::new(),
-            "provider",
-        ),
-        measurement(
-            "text.output.tokens",
-            output,
-            "request",
-            Map::new(),
-            "provider",
-        ),
-    ];
-    if write > 0 || ttls.is_empty() {
-        values.push(measurement(
-            "text.input.cache_write_tokens",
-            write,
-            "default",
-            Map::new(),
-            "provider",
-        ));
-    }
-    for w in ttls {
-        values.push(measurement(
-            "text.input.cache_write_tokens",
-            w.tokens,
-            &format!("ttl-{}", w.ttl_seconds),
-            [("ttlSeconds".into(), Value::from(w.ttl_seconds))]
-                .into_iter()
-                .collect(),
-            "provider",
-        ));
-    }
-    Ok(Some(values))
 }
 fn milliseconds(v: &Value) -> Option<u64> {
     let s = if let Some(s) = v.as_str() {
@@ -230,6 +260,46 @@ pub(super) fn validate_input(m: &Model, protocol: &str, bytes: &[u8], ct: &str) 
         .maximum
         .parse::<u64>()
         .map_err(|_| unavailable())?;
+    if matches!(
+        protocol,
+        "openai-completions" | "openai-moderations" | "bedrock-converse" | "vertex-generate"
+    ) {
+        return super::native_operations::validate(
+            protocol,
+            bytes,
+            m.max_output_tokens.unwrap_or(0),
+        );
+    }
+    if matches!(
+        protocol,
+        "dashscope-embeddings" | "cohere-rerank" | "dashscope-rerank"
+    ) {
+        return crate::json::with_slice(bytes, |v| {
+            crate::json::validate_unique(v)?;
+            let value = v.to_owned();
+            let input = if protocol == "cohere-rerank" {
+                &value
+            } else {
+                &value["input"]
+            };
+            let texts = |v: &Value| {
+                v.as_array()
+                    .is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_string))
+            };
+            let ok = if protocol == "dashscope-embeddings" {
+                input.as_object().is_some_and(|o| o.len() == 1)
+                    && (texts(&input["texts"])
+                        || input["contents"].as_array().is_some_and(|a| {
+                            a.len() == 1
+                                && a[0]["text"].is_string()
+                                && a[0].as_object().is_some_and(|o| o.len() == 1)
+                        }))
+            } else {
+                input["query"].is_string() && texts(&input["documents"])
+            };
+            if ok { Ok(()) } else { Err(denied()) }
+        });
+    }
     if matches!(
         m.metering_profile.as_deref(),
         Some("text-tokens-v1" | "modality-tokens-v1")
@@ -331,25 +401,84 @@ pub(super) fn operation_measurements(
     bytes: &[u8],
     ct: &str,
 ) -> Result<Option<Vec<Measurement>>> {
+    let meter = m
+        .metered_plan
+        .as_ref()
+        .and_then(|p| p.components.first())
+        .ok_or_else(unavailable)?
+        .meter
+        .as_str();
+    operation_evidence(
+        m.metering_profile.as_deref(),
+        meter,
+        protocol,
+        characters,
+        bytes,
+        ct,
+    )
+}
+
+/// Both local previews and Portal consume the same provider success proofs.
+pub(crate) fn operation_evidence(
+    profile: Option<&str>,
+    meter: &str,
+    protocol: &str,
+    characters: Option<u64>,
+    bytes: &[u8],
+    ct: &str,
+) -> Result<Option<Vec<Measurement>>> {
     let json = ct
         .split(';')
         .next()
         .unwrap_or("")
         .trim()
         .eq_ignore_ascii_case("application/json");
-    if m.metering_profile.as_deref() == Some("text-tokens-v1") {
+    if matches!(
+        protocol,
+        "openai-completions" | "openai-moderations" | "bedrock-converse" | "vertex-generate"
+    ) {
+        if !json {
+            return Ok(None);
+        }
+        return Ok(super::native_operations::measure(protocol, bytes)
+            .ok()
+            .flatten());
+    }
+    if matches!(profile, Some("rerank-tokens-v1" | "rerank-search-v1")) {
+        if !json {
+            return Ok(None);
+        }
+        #[cfg(not(feature = "protocol-openai"))]
+        return Ok(None);
+        #[cfg(feature = "protocol-openai")]
+        return Ok(
+            crate::protocol::operations::retrieval_usage::rerank(protocol, bytes)
+                .ok()
+                .map(|mut m| {
+                    // Keep the kernel's local SearchUnits tariff separate from
+                    // this negotiated v3 request-wide meter.
+                    if m.meter == "rerank.search_units" && profile == Some("rerank-search-v1") {
+                        m.meter = "retrieval.search_units".into();
+                    }
+                    m
+                })
+                .filter(|m| m.meter == meter)
+                .map(|m| vec![m]),
+        );
+    }
+    if profile == Some("text-tokens-v1") {
         let mut record = BillingRecord::default();
         if !json || record.observe(protocol, bytes).is_err() {
             return Ok(None);
         }
-        return text_measurements(&record);
+        return crate::billing::rating::aggregate_text(&record);
     }
     let v = if json {
         Some(crate::json::from_slice::<Value>(bytes)?)
     } else {
         None
     };
-    if m.metering_profile.as_deref() == Some("modality-tokens-v1") {
+    if profile == Some("modality-tokens-v1") {
         let Some(v) = v.as_ref() else { return Ok(None) };
         let usage = if matches!(protocol, "openai-images" | "openai-image-edits") {
             crate::protocol::realtime::openai_image_usage(&v["usage"])
@@ -360,7 +489,7 @@ pub(super) fn operation_measurements(
             .and_then(|u| crate::kernel::billing::metering::modality_measurements(&u))
             .ok());
     }
-    if m.metering_profile.as_deref() == Some("image-pixels-v1") {
+    if profile == Some("image-pixels-v1") {
         let Some(v) = v.as_ref() else { return Ok(None) };
         let proof = (|| -> Result<Option<Vec<Measurement>>> {
             let images: Vec<&str> = match protocol {
@@ -405,13 +534,6 @@ pub(super) fn operation_measurements(
         // and do not trigger another generation just because financial evidence is missing.
         return proof.or(Ok(None));
     }
-    let meter = m
-        .metered_plan
-        .as_ref()
-        .and_then(|p| p.components.first())
-        .ok_or_else(unavailable)?
-        .meter
-        .as_str();
     let values = match protocol {
         "openai-images" | "openai-image-edits" => {
             let Some(rows) = v.as_ref().and_then(|v| v["data"].as_array()) else {
@@ -506,18 +628,22 @@ impl Ticket {
     pub(crate) async fn prepare_task(
         &mut self,
         endpoint: &str,
+        protocol: &str,
         keys: &[http::HeaderValue],
         input: &[u8],
     ) -> Result<Option<Value>> {
         let Some(r) = &self.reservation else {
             return Ok(None);
         };
-        if !matches!(
-            r.model.metering_profile.as_deref(),
-            Some("video-duration-v1" | "veo-duration-v1")
-        ) {
+        if !r.model.portal_video_task() {
             return Ok(None);
         }
+        let profile = r.model.metering_profile.as_deref().unwrap_or("");
+        let video_request = if extended::video(profile).is_some() {
+            Some(extended::video_request(&r.model, protocol, input)?)
+        } else {
+            None
+        };
         let key = keys.first().and_then(|k| k.to_str().ok()).filter(|s| {
             !s.is_empty()
                 && s.len() <= 128
@@ -544,9 +670,17 @@ impl Ticket {
             .map(|c| c.model.as_str())
             .unwrap_or(&r.model.model);
         self.task_delivery = Some(delivery.clone());
-        let result=request(&self.portal.client,&self.portal.shared,"tasks/prepare",Some(&serde_json::json!({
-            "batch":delivery.body,"upstream_model":upstream,"client_request_id":key,"input_hash":input_hash
-        }))).await;
+        let mut body = serde_json::json!({"batch":delivery.body,"upstream_model":upstream,"client_request_id":key,"input_hash":input_hash});
+        if let Some(v) = video_request {
+            body["video_request"] = v;
+        }
+        let result = request(
+            &self.portal.client,
+            &self.portal.shared,
+            "tasks/prepare",
+            Some(&body),
+        )
+        .await;
         let result = match result {
             Ok(v) => v,
             Err(e) => {
@@ -567,15 +701,15 @@ impl Ticket {
         self.task_id = Some(id.into());
         Ok(None)
     }
-    pub(crate) async fn bind_task_response(&mut self, bytes: &[u8]) -> Result<()> {
+    pub(crate) async fn bind_task_response(&mut self, protocol: &str, bytes: &[u8]) -> Result<()> {
         let Some(id) = &self.task_id else {
             return Ok(());
         };
-        let value: Value = crate::json::from_slice(bytes)?;
-        let veo = self
-            .reservation
-            .as_ref()
-            .is_some_and(|r| r.model.metering_profile.as_deref() == Some("veo-duration-v1"));
+        let value = crate::json::with_slice(bytes, |v| {
+            crate::json::validate_unique(v)?;
+            Ok(v.to_owned())
+        })?;
+        let veo = protocol == "veo-videos";
         let resource = value[if veo { "name" } else { "id" }]
             .as_str()
             .filter(|s| safe_task_resource(s, veo))
@@ -698,5 +832,45 @@ pub(super) fn inspect_request(
         crate::protocol::inspect_modalities(adapter.name(), v, stream, effective)
     } else {
         adapter.inspect_metered_request(v, stream, effective)
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn missing_usage_preserves_only_the_requested_ceiling() {
+        let values = progress(&BillingRecord::default(), 17);
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].meter, "text.output.tokens");
+        assert_eq!(values[0].quantity, None);
+        assert_eq!(values[0].evidence, "progress:cap=17");
+        assert_eq!(values[0].source, "gateway");
+    }
+
+    #[test]
+    fn partial_input_does_not_double_count_cached_tokens_or_infer_output() {
+        let mut record = BillingRecord {
+            input_tokens: Some(20),
+            cached_input_tokens: Some(4),
+            cache_creation_input_tokens: Some(3),
+            ..Default::default()
+        };
+        let values = progress(&record, 10);
+        assert_eq!(
+            values
+                .iter()
+                .map(|m| m.quantity.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("13"), Some("4"), Some("3"), None]
+        );
+        record.input_tokens = Some(1);
+        let values = progress(&record, 10);
+        assert!(
+            !values
+                .iter()
+                .any(|m| m.meter == "text.input.uncached_tokens")
+        );
     }
 }

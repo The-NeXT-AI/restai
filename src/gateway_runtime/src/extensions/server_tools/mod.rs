@@ -1,5 +1,6 @@
 //! User-defined server tools use HTTP MCP directly. No stdio, shell, JS or ad-hoc REST executor.
 mod config;
+mod content;
 pub(crate) mod conversation;
 pub(crate) mod limits;
 mod mcp;
@@ -393,7 +394,7 @@ impl Catalogue {
                 let r=t.session.call(&t.remote,args,&t.input,max).await?;
                 if r.get("isError").is_some_and(|v|!v.is_boolean()){return Err(Error::Protocol("MCP isError must be boolean".into()));}
                 for c in r.get("content").and_then(Value::as_array).ok_or_else(||Error::Protocol("MCP result content required".into()))? {
-                    if c.get("type").and_then(Value::as_str)!=Some("text") || !c.get("text").is_some_and(Value::is_string){return Err(Error::Unsupported("MCP tool results support text/structuredContent only; resource URLs are not fetched".into()));}
+                    content::validate(c)?;
                 }
                 if let Some(schema)=&t.output && r.get("isError").and_then(Value::as_bool)!=Some(true) {schema.validate(r.get("structuredContent").ok_or_else(||Error::Protocol("MCP structuredContent required by outputSchema".into()))?)?;}
                 let mut result=json!({"content":r["content"],"isError":r.get("isError").and_then(Value::as_bool).unwrap_or(false)});

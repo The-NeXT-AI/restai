@@ -59,7 +59,7 @@ fn tts_parameters_map_to_explicit_pcm_task() {
     assert_eq!(r.continue_task("id")["payload"]["input"]["text"], "你好");
 }
 #[test]
-fn tts_unmapped_optional_fields_are_ignored_without_reaching_provider_commands() {
+fn tts_preserves_speed_and_instruction_but_filters_unmapped_fields() {
     let baseline = tts(input()).unwrap();
     for speed in [0.5, 1.0, 1.5] {
         let mut v = input();
@@ -70,15 +70,18 @@ fn tts_unmapped_optional_fields_are_ignored_without_reaching_provider_commands()
         v["parameters"] = json!({"model":"do-not-forward","format":"mp3"});
         let r = tts(v).unwrap();
         assert_eq!(r.output, baseline.output);
-        assert_eq!(r.run_task("id", "fixed"), baseline.run_task("id", "fixed"));
+        let mut expected = baseline.run_task("id", "fixed");
+        expected["payload"]["parameters"]["rate"] = json!(speed);
+        expected["payload"]["parameters"]["instruction"] = json!("Speak cheerfully");
+        assert_eq!(r.run_task("id", "fixed"), expected);
         assert_eq!(r.continue_task("id"), baseline.continue_task("id"));
     }
 }
 #[test]
-fn tts_rejects_invalid_mapped_fields_stream_and_implicit_codecs() {
+fn tts_rejects_invalid_mapped_fields_and_stream_and_defaults_to_mp3() {
     for (key, value) in [
         ("stream", json!(true)),
-        ("response_format", json!("mp3")),
+        ("response_format", json!("aac")),
         ("speed", json!("fast")),
         ("speed", json!(0)),
         ("speed", json!(-1)),
@@ -95,7 +98,7 @@ fn tts_rejects_invalid_mapped_fields_stream_and_implicit_codecs() {
     }
     let mut v = input();
     v.as_object_mut().unwrap().remove("response_format");
-    assert!(tts(v).is_err());
+    assert_eq!(tts(v).unwrap().output, OutputFormat::Mp3);
 }
 #[test]
 fn duplicate_json_fields_are_rejected() {
@@ -189,7 +192,7 @@ fn asr_unmapped_optional_controls_are_ignored_without_changing_audio_or_task() {
 fn asr_invalid_formats_and_duplicate_fields_are_not_silently_dropped() {
     let base = [("audio_format", "pcm"), ("sample_rate", "16000")];
     for pair in [
-        ("response_format", "srt"),
+        ("response_format", "diarized_json"),
         ("sample_rate", "16000"),
         ("stream", "true"),
         ("model", ""),
@@ -385,8 +388,8 @@ fn gemini_tts_normalizes_text_and_voice_without_changing_the_upstream_model() {
 }
 #[cfg(feature = "protocol-gemini")]
 #[test]
-fn gemini_tts_ignores_unmapped_options_without_changing_provider_commands() {
-    let baseline = gemini(serde_json::to_vec(&gemini_input()).unwrap().into()).unwrap();
+fn gemini_tts_rejects_unmapped_controls_before_dispatch() {
+    gemini(serde_json::to_vec(&gemini_input()).unwrap().into()).unwrap();
     let mut v = gemini_input();
     v["systemInstruction"] = json!({"parts":[{"text":"Speak cheerfully"}]});
     v["metadata"] = json!({"unused":true});
@@ -395,9 +398,7 @@ fn gemini_tts_ignores_unmapped_options_without_changing_provider_commands() {
     v["generationConfig"]["speechConfig"]["multiSpeakerVoiceConfig"] = json!({});
     v["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["unused"] =
         json!({"nested":true});
-    let r = gemini(serde_json::to_vec(&v).unwrap().into()).unwrap();
-    assert_eq!(r.run_task("id", "fixed"), baseline.run_task("id", "fixed"));
-    assert_eq!(r.continue_task("id"), baseline.continue_task("id"));
+    assert!(gemini(serde_json::to_vec(&v).unwrap().into()).is_err());
 }
 #[cfg(feature = "protocol-gemini")]
 #[test]
@@ -461,4 +462,163 @@ fn gemini_tts_response_encodes_pcm_and_bounds_the_complete_json_body() {
     );
     assert_eq!(response(bytes.len()).unwrap().1, bytes);
     assert!(response(bytes.len() - 1).is_err());
+}
+
+#[test]
+fn compressed_http_tts_preserves_supplier_bytes_and_checks_framing_and_duration() {
+    // 50ms mono silence encoded at 24 kHz. No external codec needed to run tests.
+    for (codec, mime, audio) in [
+        (
+            "mp3",
+            "audio/mpeg",
+            &include_bytes!("fixtures/silence.mp3")[..],
+        ),
+        (
+            "opus",
+            "audio/ogg; codecs=opus",
+            &include_bytes!("fixtures/silence.opus")[..],
+        ),
+    ] {
+        let mut v = input();
+        v["response_format"] = json!(codec);
+        let r = tts(v).unwrap();
+        assert_eq!(
+            r.run_task("id", "m")["payload"]["parameters"]["format"],
+            codec
+        );
+        let start = |limit, seconds| {
+            let mut s = Session::for_request(&r, "id".into(), limit, seconds);
+            s.server(&event("task-started")).unwrap();
+            s.input_finished().unwrap();
+            s
+        };
+        let mut s = start(audio.len(), 1);
+        for chunk in audio.chunks(3) {
+            s.binary(chunk).unwrap();
+        }
+        s.server(&event("task-finished")).unwrap();
+        let (kind, bytes) = s.response(r.output, r.sample_rate).unwrap();
+        assert_eq!(kind, mime);
+        assert_eq!(bytes, audio);
+        let mut s = start(audio.len(), 1);
+        s.binary(&audio[..audio.len() - 1]).unwrap();
+        assert!(s.server(&event("task-finished")).is_err());
+        assert!(start(audio.len() - 1, 1).binary(audio).is_err());
+        assert!(start(audio.len(), 0).binary(audio).is_err());
+        assert!(start(100, 1).binary(&[0; 90]).is_err());
+    }
+}
+
+#[cfg(feature = "protocol-gemini")]
+#[test]
+fn gemini_response_format_resamples_and_compands_the_real_pcm() {
+    use base64::Engine;
+    for (kind, rate, mime, len) in [
+        ("AUDIO_L16", 16000, "audio/pcm;rate=16000", 320),
+        ("AUDIO_WAV", 8000, "audio/wav", 204),
+        ("AUDIO_MULAW", 8000, "audio/mulaw;rate=8000", 80),
+        ("AUDIO_ALAW", 8000, "audio/alaw;rate=8000", 80),
+    ] {
+        let value = json!({"contents":[{"parts":[{"text":"Hello"}]}],
+            "generation_config":{"response_format":{"audio":{"mime_type":kind,"sample_rate":rate}},
+            "speech_config":{"voice_config":{"prebuilt_voice_config":{"voice_name":"Kore"}}}}});
+        let request = gemini(serde_json::to_vec(&value).unwrap().into()).unwrap();
+        assert_eq!(request.voice, "Kore");
+        assert_eq!(
+            request.run_task("id", "fixed")["payload"]["parameters"]["format"],
+            "pcm"
+        );
+        let mut s = Session::for_request(&request, "id".into(), 4096, 1);
+        s.server(&event("task-started")).unwrap();
+        s.binary(&[0; 480]).unwrap();
+        s.input_finished().unwrap();
+        s.server(&event("task-finished")).unwrap();
+        let (_, data) = s.response(request.output, 24000).unwrap();
+        let output: Value = serde_json::from_slice(&data).unwrap();
+        let inline = &output["candidates"][0]["content"]["parts"][0]["inlineData"];
+        assert_eq!(inline["mimeType"], mime);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(inline["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(bytes.len(), len);
+        if kind == "AUDIO_WAV" {
+            assert_eq!(read_wav(bytes.into()).unwrap().1, rate);
+        }
+    }
+    assert!(gemini_encoding(&json!({"mimeType":"AUDIO_MULAW","sampleRate":16000}), false).is_err());
+}
+
+#[test]
+fn asr_subtitles_use_final_supplier_milliseconds_in_chronological_order() {
+    for (format, prefix, stamp) in [
+        ("srt", "1\n", "00:00:01,002 --> 00:00:02,345"),
+        ("vtt", "WEBVTT\n\n", "00:00:01.002 --> 00:00:02.345"),
+    ] {
+        let r = asr(
+            &[0, 0],
+            &[
+                ("audio_format", "pcm"),
+                ("sample_rate", "16000"),
+                ("response_format", format),
+            ],
+        )
+        .unwrap();
+        let mut s = Session::new(Backend::Paraformer, "id".into(), 4096);
+        s.server(&event("task-started")).unwrap();
+        let mut later = sentence(5000, "second", true);
+        later["payload"]["output"]["sentence"]["end_time"] = json!(6666);
+        s.server(&later).unwrap();
+        s.server(&sentence(1002, "partial", false)).unwrap();
+        let mut first = sentence(1002, "A&B", true);
+        first["payload"]["output"]["sentence"]["end_time"] = json!(2345);
+        s.server_json(&serde_json::to_vec(&first).unwrap()).unwrap();
+        s.input_finished().unwrap();
+        s.server(&event("task-finished")).unwrap();
+        let (mime, data) = s.response(r.output, 16000).unwrap();
+        let text = String::from_utf8(data).unwrap();
+        assert!(mime.contains(if format == "srt" { "subrip" } else { "vtt" }));
+        assert!(text.starts_with(prefix) && text.contains(stamp), "{text}");
+        assert!(!text.contains("partial"));
+        assert!(text.find("A&amp;B").unwrap() < text.find("second").unwrap());
+    }
+    let mut s = Session::new(Backend::Paraformer, "id".into(), 4096);
+    s.server(&event("task-started")).unwrap();
+    s.server(&sentence(0, "missing end", true)).unwrap();
+    s.input_finished().unwrap();
+    s.server(&event("task-finished")).unwrap();
+    assert!(s.response(OutputFormat::Vtt, 16000).is_err());
+}
+
+#[test]
+fn loose_speech_preserves_asr_text_and_final_times_and_bounds_tts_rate() {
+    use restai_kernel::protocol::operations::{Format, Operation, Spec};
+    let source = Spec { name: "openai-transcriptions", operation: Operation::Transcription, format: Format::Openai };
+    let body = multipart(&[0, 0], &[
+        ("audio_format", "pcm"), ("sample_rate", "16000"), ("response_format", "verbose_json")
+    ]);
+    let parse = |strict| SpeechRequest::parse_client_with_policy(
+        source, Backend::Paraformer, body.clone(), "multipart/form-data; boundary=b", 1, 16000, strict
+    );
+    assert!(parse(true).is_err());
+    let request = parse(false).unwrap();
+    let mut s = Session::new(Backend::Paraformer, "id".into(), 4096);
+    s.server(&event("task-started")).unwrap();
+    s.server(&sentence(3000, "B", true)).unwrap();
+    s.server(&sentence(1002, "partial", false)).unwrap();
+    let mut first = sentence(1002, "A", true);
+    first["payload"]["output"]["sentence"]["end_time"] = json!(2345);
+    s.server(&first).unwrap();
+    s.input_finished().unwrap();
+    s.server(&event("task-finished")).unwrap();
+    let (mime, data) = s.response(request.output, 16000).unwrap();
+    assert_eq!(mime, "application/json");
+    assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(),
+        json!({"task":"transcribe","text":"AB","segments":[{"id":0,"start":1.002,"end":2.345,"text":"A"}]}));
+    let source = Spec {name:"openai-speech", operation: Operation::Speech, format: Format::Openai};
+    let mut v = input();
+    v["speed"] = json!(3);
+    assert!(tts(v.clone()).is_err());
+    let r = SpeechRequest::parse_client_with_policy(source, Backend::Cosyvoice,
+        serde_json::to_vec(&v).unwrap().into(), "application/json", 1, 16000, false).unwrap();
+    assert_eq!(r.speed, Some(2.0));
 }

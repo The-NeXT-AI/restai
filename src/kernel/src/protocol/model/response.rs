@@ -29,13 +29,31 @@ pub enum StopReason {
     Length,
     ToolCalls,
     ContentFilter,
+    PauseTurn,
+    MaxMessages,
+    Steered,
+    ReasoningDeadlineExceeded,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Completion {
+    /// Only provider-reported values. Never infer a served tier from the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_metadata: Option<Box<OpenaiResponseMetadata>>,
     pub id: String,
     pub model: String,
     pub content: Vec<Content>,
     pub reason: StopReason,
     pub usage: Usage,
+}
+
+/// Both OpenAI APIs report serving metadata. Moderation uses the single-result
+/// Responses representation for each side of a single-choice completion.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenaiResponseMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation: Option<serde_json::Value>,
 }

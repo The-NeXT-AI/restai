@@ -6,40 +6,36 @@ use serde_json::{Value, json};
 
 pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
     let mut r = base(v);
+    r.generation_options = super::super::generation::decode(v, "openai")?;
     r.legacy_function_calls = v.get("functions").is_some_and(|f| !f.is_null())
         || v.get("function_call").is_some_and(|f| !f.is_null());
     r.verbosity = verbosity(v.at("verbosity"))?;
-    allowed(
-        v,
-        &[
-            "model",
-            "messages",
-            "stream",
-            "max_tokens",
-            "max_completion_tokens",
-            "temperature",
-            "top_p",
-            "stop",
-            "tools",
-            "tool_choice",
-            "stream_options",
-            "response_format",
-            "verbosity",
-            "parallel_tool_calls",
-            "metadata",
-            "functions",
-            "function_call",
-            "n",
-            "thinking",
-            "reasoning_effort",
-            "reasoning_split",
-            "enable_thinking",
-            "thinking_budget",
-            "reasoning",
-        ],
-    )?;
+    allowed(v, super::super::request_fields::CHAT)?;
     if v.get("n").is_some_and(|v| !v.is_null() && v != 1) {
         return Err(unsupported("n != 1"));
+    }
+    if let Some(options) = v.get("prompt_cache_options").filter(|v| !v.is_null()) {
+        allowed(options, &["mode", "ttl"])?;
+        if options.at("ttl") == "12h" {
+            return Err(unsupported("12h cache TTL requires Responses"));
+        }
+    }
+    for key in ["audio", "prediction", "web_search_options"] {
+        if !v.at(key).is_null() {
+            return Err(unsupported(format!("{key} requires native Chat")));
+        }
+    }
+    if let Some(bias) = v.get("logit_bias").filter(|b| !b.is_null()) {
+        let map = bias.as_object().ok_or_else(|| Error::Invalid("logit_bias must be an object".into()))?;
+        for (id, value) in map.iter() {
+            if !id.bytes().all(|b| b.is_ascii_digit()) || id.parse::<u32>().is_err()
+                || value.as_f64().is_none_or(|v| !(-100.0..=100.0).contains(&v)) {
+                return Err(Error::Invalid("invalid logit_bias token or value".into()));
+            }
+            if value.as_f64() != Some(0.0) {
+                return Err(unsupported("nonzero logit_bias requires native Chat"));
+            }
+        }
     }
     r.reasoning = super::super::reasoning::decode(
         v,
@@ -56,7 +52,7 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
     r.model = string(v, "model")?;
     r.parallel_tool_calls = opt_bool(v, "parallel_tool_calls")?;
     r.output_format = decode_format(v.at("response_format"), true)?;
-    check_metadata(v)?;
+    r.openai_options = openai_options(v)?;
     if !v.at("max_tokens").is_null() && !v.at("max_completion_tokens").is_null() {
         return Err(Error::Invalid("specify only one token limit".into()));
     }
@@ -89,13 +85,18 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
                 "reasoning_content",
                 "reasoning",
                 "reasoning_details",
+                "audio",
+                "refusal",
             ],
         )?;
         let mut role = string(m, "role")?;
         if !["system", "developer", "user", "assistant", "tool", "function"].contains(&role.as_str()) {
             return Err(unsupported(format!("role {role}")));
         }
-        let tool_name = match m.get("name") {
+        if !m.at("audio").is_null() {
+            return Err(unsupported("assistant audio history requires native Chat"));
+        }
+        let tool_name = match m.get("name").filter(|x| !x.is_null()) {
             Some(_) if ["tool", "function"].contains(&role.as_str()) => Some(string(m, "name")?),
             Some(_) => {
                 return Err(unsupported(
@@ -108,14 +109,16 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
         super::super::reasoning::chat_content(m, &mut reasoning)?;
         let cv = m.at("content");
         let mut content = if cv.is_array() {
-            cv.as_array()
-                .unwrap()
-                .iter()
-                .map(super::super::media::decode_openai)
-                .collect::<Result<Vec<_>>>()?
+            openai_parts(cv.as_array().unwrap(), &role)?
         } else {
             texts(cv)?
         };
+        if !m.at("refusal").is_null() {
+            if role != "assistant" || content.iter().any(|c| matches!(c, Content::Refusal(_))) {
+                return Err(Error::Invalid("refusal needs an assistant message and a single representation".into()));
+            }
+            content.push(Content::Refusal(string(m, "refusal")?));
+        }
         if role == "tool" || role == "function" {
             let id = if role == "function" {
                 role = "tool".into();
@@ -226,60 +229,45 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
             ));
         }
         let message_start = messages.len();
+        let structured = m.content.iter().any(|c| matches!(c,
+            Content::Media(_) | Content::Refusal(_) | Content::CacheBreakpoint { .. }));
         let mut text = String::new();
-        if m.content
-            .iter()
-            .any(|c| matches!(c, Content::Media(_) | Content::Refusal(_)))
-        {
-            let mut parts = Vec::new();
-            for c in &m.content {
-                parts.push(match c {
-                    Content::Text(t) => json!({"type":"text","text":t}),
-                    Content::Media(media) => super::super::media::encode_openai(media, false)?,
-                    Content::Refusal(t) => json!({"type":"refusal","refusal":t}),
-                    Content::Reasoning { .. }
-                    | Content::RedactedThinking(_)
-                    | Content::ReasoningDetails(_) => continue,
-                    _ => {
-                        return Err(Error::Unsupported(
-                            "mixed media/tool message must use distinct messages".into(),
-                        ));
-                    }
-                });
-            }
-            let mut msg = json!({"role":m.role,"content":parts});
-            msg.as_object_mut()
-                .unwrap()
-                .extend(fields.as_object().unwrap().clone());
-            messages.push(msg);
-            continue;
-        }
+        let mut parts = Vec::new();
         let mut calls = Vec::new();
-        let flush = |messages: &mut Vec<Value>, text: &mut String, calls: &mut Vec<Value>| {
-            if !text.is_empty() || !calls.is_empty() {
-                let mut msg = json!({"role":if m.role=="tool"{"user"}else{&m.role},"content":std::mem::take(text)});
-                if !calls.is_empty() {
-                    msg["tool_calls"] = json!(std::mem::take(calls));
-                }
-                messages.push(msg);
+        let flush = |messages: &mut Vec<Value>, text: &mut String, parts: &mut Vec<Value>, calls: &mut Vec<Value>| {
+            if text.is_empty() && parts.is_empty() && calls.is_empty() { return; }
+            let content = if structured && !parts.is_empty() {
+                Value::Array(std::mem::take(parts))
+            } else {
+                Value::String(std::mem::take(text))
+            };
+            let mut msg = json!({"role":if m.role=="tool"{"user"}else{&m.role}});
+            msg["content"] = content;
+            if !calls.is_empty() {
+                msg["tool_calls"] = Value::Array(std::mem::take(calls));
             }
+            messages.push(msg);
         };
         let before = messages.len();
         for c in &m.content {
             match c {
+            Content::TextWithLogprobs { .. } => return Err(unsupported("token probabilities require an OpenAI output")),
             Content::Annotations(_) => continue,
             Content::Reasoning{..}|Content::RedactedThinking(_)|Content::ReasoningDetails(_)=>{},
-            Content::Text(t)=>text.push_str(t),
-            Content::Media(_)|Content::Refusal(_)=>unreachable!("handled media branch"),
+            Content::Text(t) if !structured => text.push_str(t),
+            Content::Text(t) => parts.push(json!({"type":"text","text":t})),
+            Content::Media(media) => parts.push(super::super::media::encode_openai(media, false)?),
+            Content::Refusal(t) => parts.push(json!({"type":"refusal","refusal":t})),
+            Content::CacheBreakpoint { ttl } => mark_prefix(&mut parts, ttl.as_deref())?,
             Content::ToolCall { id, name, arguments, thought_signature } => {
                 let mut call = json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::json::to_string(arguments)?}});
                 super::attach_google_tool_signature(&mut call, thought_signature.as_deref());
                 calls.push(call);
             }
-            Content::ToolResult{id,result,is_error,..}=>{flush(&mut messages,&mut text,&mut calls);messages.push(json!({"role":"tool","tool_call_id":id,"content":tool_result_text(result, *is_error)?}));}
+            Content::ToolResult{id,result,is_error,..}=>{flush(&mut messages,&mut text,&mut parts,&mut calls);messages.push(json!({"role":"tool","tool_call_id":id,"content":tool_result_text(result, *is_error)?}));}
         }
         }
-        flush(&mut messages, &mut text, &mut calls);
+        flush(&mut messages, &mut text, &mut parts, &mut calls);
         if messages.len() == before {
             messages.push(json!({"role":m.role,"content":""}));
         }
@@ -334,6 +322,8 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     }
 
     super::super::reasoning::encode(&r.reasoning, "openai", &mut v)?;
+    super::super::generation::write(r, "openai", &mut v)?;
+    write_openai_options(r, &mut v)?;
     super::super::reasoning::normalize_openai_sampling(&r.model, "openai", &mut v);
     Ok(v)
 }

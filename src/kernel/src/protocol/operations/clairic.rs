@@ -16,24 +16,26 @@ fn unique_member<'a>(
     Ok(member)
 }
 
-fn embedded_media(input: json::Ref<'_>, key: &str) -> Result<bool> {
+fn embedded_media(input: json::Ref<'_>, key: &str) -> Result<usize> {
     let invalid = || {
         Error::Invalid(format!(
-            "Clairic {key} must contain at most four embedded items"
+            "Clairic {key} must contain at most 32 embedded items"
         ))
     };
     let Some(media) = unique_member(input, key, invalid)? else {
-        return Ok(false);
+        return Ok(0);
     };
     let items = media
         .as_array()
-        .filter(|v| v.len() <= 4)
+        .filter(|v| v.len() <= 32)
         .ok_or_else(invalid)?;
+    let count = items.len();
     for item in items {
-        if item.as_str().is_some_and(|v| {
+        if let Some(uri) = item.as_str().filter(|v| {
             v.get(..5)
                 .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
         }) {
+            check_media_size(uri.split_once(',').ok_or_else(invalid)?.1)?;
             continue;
         }
         let content_type = unique_member(item, "content_type", invalid)?;
@@ -45,8 +47,17 @@ fn embedded_media(input: json::Ref<'_>, key: &str) -> Result<bool> {
         {
             return Err(invalid());
         }
+        check_media_size(base64.and_then(json::Ref::as_str).ok_or_else(invalid)?)?;
     }
-    Ok(!items.is_empty())
+    Ok(count)
+}
+
+fn check_media_size(encoded: &str) -> Result<()> {
+    let bytes = encoded.trim_end_matches('=').len().saturating_mul(3) / 4;
+    if bytes > 4 * 1024 * 1024 {
+        return Err(Error::Limit("Clairic media exceeds 4 MiB"));
+    }
+    Ok(())
 }
 
 fn validate(input: json::Ref<'_>) -> Result<()> {
@@ -71,12 +82,18 @@ fn validate(input: json::Ref<'_>) -> Result<()> {
         .unwrap_or_default();
     let images = embedded_media(input, "images")?;
     let documents = embedded_media(input, "documents")?;
-    if state.is_empty() && !images && !documents {
+    // Each document costs at least one page. Only the renderer knows the exact page count.
+    if images + documents > 32 {
+        return Err(Error::Invalid(
+            "Clairic accepts at most 32 images and PDF pages combined".into(),
+        ));
+    }
+    if state.is_empty() && images + documents == 0 {
         return Err(Error::Invalid(
             "Clairic requires state, images or documents".into(),
         ));
     }
-    // Field semantics, media formats and decoded-size limits are checked upstream.
+    // The provider validates content types, media bytes and rendered page count.
     Ok(())
 }
 
@@ -86,8 +103,12 @@ pub fn rewrite_json(
     model_json: &Bytes,
     max: usize,
 ) -> Result<BufferChain> {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    if body.len() > LIMIT {
+        return Err(Error::Limit("Clairic request exceeds 16 MiB"));
+    }
     json::with_slice(&body, validate)?;
-    json::raw::rewrite_optional_model(body, model, model_json, max)
+    json::raw::rewrite_optional_model(body, model, model_json, max.min(LIMIT))
 }
 
 pub(crate) fn observe_billing_ref(
@@ -96,10 +117,16 @@ pub(crate) fn observe_billing_ref(
 ) -> Result<()> {
     let invalid = || Error::Protocol("invalid or ambiguous Clairic token usage".into());
     // The model JSON may be direct (e.g. a Worker) or under the Workers AI REST result envelope.
-    if unique_member(input, "success", invalid)?.is_some_and(|v| v.as_bool() != Some(true)) {
-        return Err(invalid());
-    }
     let result = unique_member(input, "result", invalid)?;
+    for body in std::iter::once(input).chain(result) {
+        if unique_member(body, "success", invalid)?.is_some_and(|v| v.as_bool() != Some(true))
+            || unique_member(body, "error", invalid)?.is_some_and(|v| !v.is_null())
+            || unique_member(body, "errors", invalid)?
+                .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+        {
+            return Err(invalid());
+        }
+    }
     let usage = unique_member(input, "usage", invalid)?;
     let usage = match (result, usage) {
         (Some(_), Some(_)) => return Err(invalid()),
@@ -114,9 +141,24 @@ pub(crate) fn observe_billing_ref(
             .and_then(json::Ref::as_u64)
             .ok_or_else(invalid)
     };
+    let actual = unique_member(result.unwrap_or(input), "model", invalid)?
+        .map(|m| {
+            m.as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .map(str::to_owned)
+                .ok_or_else(invalid)
+        })
+        .transpose()?;
     let input = counter("input_tokens")?;
     let output = counter("output_tokens")?;
-    input.checked_add(output).ok_or_else(invalid)?;
+    let sum = input.checked_add(output).ok_or_else(invalid)?;
+    if unique_member(usage, "total_tokens", invalid)?.is_some_and(|n| n.as_u64() != Some(sum)) {
+        return Err(invalid());
+    }
+    previous.provider_details = None;
+    if let Some(actual) = actual {
+        previous.details().served_model = Some(actual);
+    }
     previous.input_tokens = Some(input);
     previous.output_tokens = Some(output);
     previous.cached_input_tokens = None;

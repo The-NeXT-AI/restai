@@ -139,9 +139,7 @@ impl Pricing {
                 let price = rates
                     .get(&modality)
                     .ok_or_else(|| Error::Protocol("missing explicit modality price".into()))?;
-                let amount = u128::from(count)
-                    .checked_mul(super::pricing::rate(price)?)
-                    .ok_or(Error::Limit("realtime price overflow"))?;
+                let amount = super::rating::mul(count, super::pricing::rate(price)?)?;
                 sum = sum
                     .checked_add(amount)
                     .ok_or(Error::Limit("realtime price overflow"))?;
@@ -159,13 +157,6 @@ impl Pricing {
         };
         let input_rate = max_rate(&[&self.input_per_million, &self.cached_input_per_million])?;
         let output_rate = max_rate(&[&self.output_per_million])?;
-        u128::from(input)
-            .checked_mul(input_rate)
-            .and_then(|a| {
-                u128::from(output)
-                    .checked_mul(output_rate)
-                    .and_then(|b| a.checked_add(b))
-            })
-            .ok_or(Error::Limit("realtime price overflow"))
+        super::rating::token_bound(input, input_rate, output, output_rate)
     }
 }

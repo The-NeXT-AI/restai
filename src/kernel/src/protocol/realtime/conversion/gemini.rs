@@ -1,6 +1,7 @@
 use super::*;
 impl RealtimeBridge {
-    pub(super) fn gemini_client(&mut self, v: Value) -> Result<Duplex> {
+    pub(super) fn gemini_client(&mut self, mut v: Value) -> Result<Duplex> {
+        crate::protocol::normalize_generate_content(&mut v)?;
         fields(
             &v,
             &["setup", "clientContent", "realtimeInput", "toolResponse"],
@@ -72,7 +73,7 @@ impl RealtimeBridge {
                     "audioStreamEnd",
                 ],
             )?;
-            if input.get("audioStreamEnd").is_some() {
+            if input.get("audioStreamEnd").is_some_and(|flag| flag != false) {
                 return reject(
                     "audioStreamEnd is not an explicit translated response boundary; use activityEnd",
                 );
@@ -186,6 +187,7 @@ impl RealtimeBridge {
                     "modelTurn",
                     "turnComplete",
                     "generationComplete",
+                    "interactionStatus",
                     "interrupted",
                     "outputTranscription",
                 ],
@@ -244,9 +246,7 @@ impl RealtimeBridge {
             if content["interrupted"] == true {
                 self.cancelled = true;
             }
-            if content["turnComplete"] == true {
-                terminal = true;
-            }
+            terminal = super::super::gemini_turn_finished(&v)?;
         }
         if let Some(call) = v.get("toolCall") {
             if !self.inflight || self.cancelled || self.strict {

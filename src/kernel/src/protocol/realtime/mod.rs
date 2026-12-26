@@ -18,6 +18,7 @@ pub enum Protocol {
     OpenaiRealtime,
     OpenaiResponsesWs,
     GeminiLive,
+    GeminiLiveInteractions,
     OpenaiLive,
 }
 impl Protocol {
@@ -26,6 +27,7 @@ impl Protocol {
             Self::OpenaiRealtime => "openai-realtime",
             Self::OpenaiResponsesWs => "openai-responses-ws",
             Self::GeminiLive => "gemini-live",
+            Self::GeminiLiveInteractions => "gemini-live-interactions",
             Self::OpenaiLive => "openai-live",
         }
     }
@@ -41,14 +43,15 @@ impl Protocol {
             Self::OpenaiRealtime | Self::OpenaiResponsesWs | Self::OpenaiLive => {
                 cfg!(feature = "protocol-openai")
             }
-            Self::GeminiLive => cfg!(feature = "protocol-gemini"),
+            Self::GeminiLive | Self::GeminiLiveInteractions => cfg!(feature = "protocol-gemini"),
         }
     }
-    pub fn all() -> [Self; 4] {
+    pub fn all() -> [Self; 5] {
         [
             Self::OpenaiRealtime,
             Self::OpenaiResponsesWs,
             Self::GeminiLive,
+            Self::GeminiLiveInteractions,
             Self::OpenaiLive,
         ]
     }
@@ -104,7 +107,10 @@ impl ProtocolAdapter for Adapter {
     fn upstream_headers(&self, key: Option<&str>) -> Result<http::HeaderMap> {
         let mut headers = http::HeaderMap::new();
         if let Some(key) = key {
-            let (name, value) = if self.0 == Protocol::GeminiLive {
+            let (name, value) = if matches!(
+                self.0,
+                Protocol::GeminiLive | Protocol::GeminiLiveInteractions
+            ) {
                 (
                     http::header::HeaderName::from_static("x-goog-api-key"),
                     key.to_owned(),
@@ -118,5 +124,27 @@ impl ProtocolAdapter for Adapter {
             headers.insert(name, value);
         }
         Ok(headers)
+    }
+}
+
+/// BidiGenerateContent can report multiple turns during one interaction.
+/// Legacy peers omit interactionStatus. A supplied unknown status cannot prove completion.
+pub fn gemini_turn_finished(event: &Value) -> Result<bool> {
+    let Some(content) = event.get("serverContent") else {
+        return Ok(false);
+    };
+    match content.get("turnComplete") {
+        None | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) => match content.get("interactionStatus") {
+            None => Ok(true),
+            Some(status) if status == "IDLE" => Ok(true),
+            Some(status)
+                if status == "IN_PROGRESS" || status == "INTERACTION_STATUS_UNSPECIFIED" =>
+            {
+                Ok(false)
+            }
+            _ => Err(Error::Protocol("invalid Gemini interactionStatus".into())),
+        },
+        _ => Err(Error::Protocol("invalid Gemini turnComplete".into())),
     }
 }

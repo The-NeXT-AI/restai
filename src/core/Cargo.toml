@@ -8,6 +8,7 @@ license = "Apache-2.0"
 readme = "../../README.md"
 
 [features]
+postgres-ledger = ["restai-gateway-runtime/postgres-ledger"]
 otel = ["restai-gateway-runtime/otel"]
 default = ["protocols", "javascript"]
 local-tokenizers = ["restai-gateway-runtime/local-tokenizers"]

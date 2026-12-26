@@ -7,6 +7,23 @@ pub(crate) fn observe_ref(previous: &mut BillingRecord, v: crate::json::Ref<'_>)
     let mut record = BillingRecord::default();
     let usage = v.at("usage");
     if !usage.is_null() {
+        previous.check_keys(v, &["usage"]);
+        previous.check_keys(
+            usage,
+            &[
+                "prompt_tokens",
+                "completion_tokens",
+                "total_tokens",
+                "prompt_tokens_details",
+                "completion_tokens_details",
+                "prompt_cache_hit_tokens",
+                "prompt_cache_miss_tokens",
+            ],
+        );
+        previous.check_keys(
+            usage.at("prompt_tokens_details"),
+            &["cached_tokens", "cache_write_tokens"],
+        );
         // The detailed inspector requires BOTH detail objects. A plain text
         // counter snapshot cannot yield modality usage, so don't allocate a DOM
         // merely to discover that a mandatory field is missing. Still clear the
@@ -25,6 +42,27 @@ pub(crate) fn observe_ref(previous: &mut BillingRecord, v: crate::json::Ref<'_>)
         crate::billing::count(usage.at("prompt_tokens_details"), "cached_tokens")?;
     record.cache_creation_input_tokens =
         crate::billing::count(usage.at("prompt_tokens_details"), "cache_write_tokens")?;
+    if usage.get("prompt_cache_hit_tokens").is_some()
+        || usage.get("prompt_cache_miss_tokens").is_some()
+    {
+        let details = previous.details();
+        for (key, field) in [
+            ("prompt_cache_hit_tokens", &mut details.cache_hit),
+            ("prompt_cache_miss_tokens", &mut details.cache_miss),
+        ] {
+            if let Some(value) = usage.get(key) {
+                let next = value.as_u64();
+                details.invalid |= next.is_none() || next < *field;
+                *field = next;
+            }
+        }
+    }
+    if let Some(total) = usage.get("total_tokens")
+        && let (Some(i), Some(o)) = (record.input_tokens, record.output_tokens)
+        && (total.as_u64().is_none() || i.checked_add(o) != total.as_u64())
+    {
+        previous.details().invalid = true;
+    }
     previous.merge(record);
     Ok(())
 }

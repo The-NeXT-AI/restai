@@ -62,10 +62,17 @@ pub struct AccountingConfig {
     /// Only these active accounts are funded at startup; cold accounts request background grants.
     #[serde(default)]
     pub prewarm_accounts: Vec<u64>,
-    /// Trusted, exclusive, local durable budget root; not a distributed ledger.
+    /// Node-private local WAL or a PostgreSQL pending settlement outbox.
     pub journal: PathBuf,
+    /// Optional operator-controlled, atomically published local supplier receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation_file: Option<PathBuf>,
     pub accounts: Vec<AccountConfig>,
+    #[serde(default)]
     pub models: Vec<ModelConfig>,
+    /// Only entries here authorize local itemized debits. Observation bindings cannot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tariffs: Vec<super::FundedTariff>,
     #[serde(default)]
     pub video_models: Vec<super::VideoModelConfig>,
     #[serde(default)]
@@ -104,7 +111,7 @@ fn default_block() -> u32 {
 pub struct AccountConfig {
     pub id: u64,
     pub currency: String,
-    /// 10^-9 currency units. Used only when opening a NEW journal account.
+    /// 10^-9 currency units. Applied only when creating a new ledger account.
     pub initial_quanta: u64,
     /// Maximum concurrently frozen grant exposure (includes unknown requests).
     pub grant_quanta: u64,
@@ -211,12 +218,18 @@ impl AccessConfig {
         }
         if let Some(a) = &self.accounting {
             if a.journal.as_os_str().is_empty()
+                || a.reconciliation_file
+                    .as_ref()
+                    .is_some_and(|p| !p.is_absolute() || p == &a.journal)
                 || a.accounts.is_empty()
                 || a.accounts.len() > 100_000
-                || (a.models.is_empty() && a.video_models.is_empty() && a.speech_models.is_empty())
+                || (a.tariffs.is_empty()
+                    && a.models.is_empty()
+                    && a.video_models.is_empty()
+                    && a.speech_models.is_empty())
                 || a.video_models.len() > 4096
                 || !(1..=1_000_000).contains(&a.max_video_tasks)
-                || a.models.len() > 4096
+                || a.models.len() + a.tariffs.len() > 4096
                 || !(1..=1_000_000).contains(&a.max_pending)
                 || !(1..=4096).contains(&a.batch_records)
                 || a.batch_records > a.max_pending
@@ -253,6 +266,32 @@ impl AccessConfig {
             super::accounting::video::validate_models(a)?;
             super::speech::validate_models(a)?;
             let mut models = HashSet::new();
+            let video_prices: Vec<_> = a
+                .video_models
+                .iter()
+                .filter(|m| m.pricing.tariff.is_some())
+                .collect();
+            if (!a.tariffs.is_empty()
+                || !video_prices.is_empty()
+                || a.speech_models.iter().any(|m| m.tariff.is_some()))
+                && serde_json::to_vec(&(&a.models, &a.tariffs, &a.speech_models, &video_prices))?
+                    .len()
+                    > 3 * 1024 * 1024
+            {
+                return Err(fail("local price book exceeds WAL bound"));
+            }
+            for t in &a.tariffs {
+                let contract = t.compile()?;
+                let reserve = contract.upper_bound(t.max_input_tokens, t.max_output_tokens)?;
+                if !models.insert(&t.model)
+                    || !a.accounts.iter().any(|x| {
+                        x.currency == t.price.currency
+                            && u128::from(x.grant_quanta) * super::accounting::QUANTUM >= reserve
+                    })
+                {
+                    return Err(fail("duplicate or unfundable sale tariff"));
+                }
+            }
             for m in &a.models {
                 if !models.insert(&m.model)
                     || m.model.is_empty()
@@ -282,5 +321,125 @@ impl AccessConfig {
             return Err(fail("account binding requires accounting configuration"));
         }
         Ok(())
+    }
+}
+
+/// An omitted selector keeps the existing access/Portal configuration authoritative.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BillingBackend {
+    Local,
+    Portal,
+    Postgres(PostgresLedger),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresLedger {
+    /// A reference resolved by the host, never a connection string.
+    pub url_secret: String,
+    pub ledger_id: String,
+    /// Target slice for each node. Account exposure remains a global ceiling.
+    pub lease_quanta: u64,
+    pub lease_tokens: u64,
+}
+
+impl BillingBackend {
+    pub(crate) fn secret(&self) -> Option<&String> {
+        match self {
+            Self::Postgres(db) => Some(&db.url_secret),
+            _ => None,
+        }
+    }
+    pub(crate) fn validate(&self, c: &crate::config::Config) -> Result<()> {
+        let funded = c.access.as_ref().is_some_and(|a| a.accounting.is_some());
+        match self {
+            Self::Local if funded && c.portal.is_none() => Ok(()),
+            Self::Portal if c.portal.is_some() && c.access.is_none() => Ok(()),
+            Self::Postgres(db) if funded && c.portal.is_none() => {
+                if !cfg!(feature = "postgres-ledger") {
+                    return Err(Error::Config(
+                        "PostgreSQL billing requires the postgres-ledger feature".into(),
+                    ));
+                }
+                let ident = |s: &str| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+                };
+                if !ident(&db.ledger_id)
+                    || !ident(&db.url_secret)
+                    || db.lease_quanta == 0
+                    || db.lease_tokens == 0
+                    || c.access
+                        .iter()
+                        .any(|a| a.secret_refs().any(|k| k == db.url_secret))
+                    || c.routes
+                        .iter()
+                        .any(|r| r.api_key_env.as_ref() == Some(&db.url_secret))
+                    || c.routing
+                        .deployments
+                        .iter()
+                        .any(|r| r.api_key_env.as_ref() == Some(&db.url_secret))
+                    || c.upstream_key_env.values().any(|k| k == &db.url_secret)
+                    || c.observability
+                        .otel
+                        .headers
+                        .values()
+                        .any(|k| k == &db.url_secret)
+                    || c.live_webrtc
+                        .iter()
+                        .flat_map(|l| l.secret_refs())
+                        .any(|k| k == &db.url_secret)
+                    || c.federation
+                        .iter()
+                        .flat_map(|f| f.secret_refs())
+                        .any(|k| k == &db.url_secret)
+                    || c.media_storage
+                        .iter()
+                        .flat_map(|s| s.secret_refs())
+                        .any(|k| k == db.url_secret)
+                {
+                    return Err(Error::Config(
+                        "invalid database ledger, grant size or secret binding".into(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(Error::Config(
+                "billing_backend must select exactly one configured funding authority".into(),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    #[test]
+    fn funding_authorities_must_be_explicit_and_exclusive() {
+        let mut config: crate::config::Config =
+            toml::from_str(include_str!("../../../../core/examples/access.toml")).unwrap();
+        let selector: BillingBackend = toml::from_str(
+            r#"type="postgres"
+url_secret="LEDGER_URL"
+ledger_id="billing"
+lease_quanta=10000000
+lease_tokens=100000"#,
+        )
+        .unwrap();
+        assert_eq!(
+            selector.validate(&config).is_ok(),
+            cfg!(feature = "postgres-ledger")
+        );
+        assert!(BillingBackend::Local.validate(&config).is_ok());
+        assert!(BillingBackend::Portal.validate(&config).is_err());
+        config.portal = Some(Default::default());
+        assert!(selector.validate(&config).is_err());
+        assert!(BillingBackend::Local.validate(&config).is_err());
+        config.access = None;
+        assert!(selector.validate(&config).is_err());
+        assert!(BillingBackend::Portal.validate(&config).is_ok());
     }
 }

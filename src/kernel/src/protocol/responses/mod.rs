@@ -15,6 +15,15 @@ impl ProtocolAdapter for Adapter {
     fn name(&self) -> &str {
         "openai-responses"
     }
+    fn stream_error_body(&self, message: &str) -> Value {
+        serde_json::json!({
+            "type": "response.failed",
+            "response": {
+                "status": "failed",
+                "error": {"code": "upstream_stream_error", "message": message}
+            }
+        })
+    }
     fn builtin_protocol(&self) -> Option<WireProtocol> {
         Some(WireProtocol::Openai)
     }

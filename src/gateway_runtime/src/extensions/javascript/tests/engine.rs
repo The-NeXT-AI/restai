@@ -44,6 +44,7 @@ async fn dropping_a_hook_with_inflight_fetch_closes_the_connection() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, received) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
@@ -59,22 +60,31 @@ async fn dropping_a_hook_with_inflight_fetch_closes_the_connection() {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n{")
             .await
             .unwrap();
-        assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+        sent.send(()).unwrap();
+        // Closing with unread response bytes can send RST instead of FIN.
+        // Both prove cancellation closed this socket. Any data or timeout fails.
+        match stream.read(&mut buf).await {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected connection close after cancellation, got {other:?}"),
+        }
     });
     let mut def = definition(&format!(
         "export const hooks={{async on_request(){{const r=await fetch('{origin}');return await r.json();}}}};"
     ));
+    // This test owns the loopback connection. System proxies may intercept it.
+    def.http = reqwest::Client::builder().no_proxy().build().unwrap();
     Arc::make_mut(&mut def.config).network.allow_origins = vec![origin];
     let mut session = def.session().await.unwrap();
     let weak = session.inner.as_ref().unwrap().runtime.weak();
-    assert!(
-        timeout(
-            Duration::from_millis(100),
-            session.call::<_, Value>("hooks", "on_request", &json!({}), &json!({}))
-        )
-        .await
-        .is_err()
-    );
+    // Drop the pending call only once the peer has sent a partial body.
+    let input = json!({});
+    tokio::select! {
+        result = session.call::<_, Value>("hooks", "on_request", &input, &input) => {
+            panic!("fetch completed before cancellation: {result:?}");
+        }
+        ready = received => ready.unwrap(),
+    }
     drop(session);
     timeout(Duration::from_secs(2), async {
         while weak.try_ref().is_some() {

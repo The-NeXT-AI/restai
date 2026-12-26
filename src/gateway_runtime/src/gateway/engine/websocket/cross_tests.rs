@@ -111,6 +111,9 @@ async fn wait_events(events: &Arc<Mutex<Vec<String>>>, needle: &str) {
 }
 fn plugin_request(protocol: Protocol) -> Value {
     match protocol {
+        Protocol::GeminiLiveInteractions => {
+            json!({"event_type":"interaction.create","model":"model","store":false})
+        }
         Protocol::GeminiLive => json!({"setup":{"model":"model"}}),
         Protocol::OpenaiLive => json!({"type":"session.start","session":{"model":"model"}}),
         _ => json!({"type":"response.create"}),
@@ -124,6 +127,10 @@ async fn websocket_rust_hooks_cover_all_protocols_and_reverse_lifecycle() {
         let provider = tokio::spawn(async move {
             let (s, _) = listener.accept().await.unwrap();
             let mut ws = accept_hdr_async(s, move |request: &WsRequest, response: WsResponse| {
+                if protocol == Protocol::GeminiLiveInteractions {
+                    assert_eq!(request.headers()["x-goog-api-key"], "provider-secret");
+                    assert!(!request.headers().contains_key("authorization"));
+                }
                 if protocol == Protocol::OpenaiLive {
                     assert_eq!(request.headers()["authorization"], "Bearer provider-secret");
                     assert!(request.uri().query().is_none());

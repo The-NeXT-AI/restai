@@ -23,12 +23,23 @@ pub struct PortalConfig {
     pub max_journal_bytes: u64,
     pub grant_amount: String,
     pub grant_tokens: u64,
+    /// Number of separately bound v3 grants to request in one round trip.
+    pub v3_grant_batch: usize,
+    pub request_output_bound: bool,
+    /// Exact upstream URL -> hard pause/credit protocol (opt in only).
+    pub stream_windows: HashMap<String, StreamWindow>,
     pub max_grants: usize,
     pub grant_max_bytes: usize,
     /// Wait for local intent and terminal fsync at request boundaries.
     pub durable_request: bool,
     /// Configured upstream URL -> trusted supplier audit source ID (not client input).
     pub supplier_routes: HashMap<String, String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamWindow {
+    pub step: u64,
+    pub ack_url: String,
 }
 impl Default for PortalConfig {
     fn default() -> Self {
@@ -53,6 +64,9 @@ impl Default for PortalConfig {
             max_journal_bytes: 64 * 1024 * 1024,
             grant_amount: "1".into(),
             grant_tokens: 1_000_000,
+            v3_grant_batch: 1,
+            request_output_bound: false,
+            stream_windows: HashMap::new(),
             max_grants: 4096,
             grant_max_bytes: 64 * 1024 * 1024,
             durable_request: false,
@@ -80,7 +94,33 @@ impl PortalConfig {
                 "portal URL must be HTTPS, or loopback HTTP, origin only".into(),
             ));
         }
-        if !(1..=86400).contains(&self.control_max_stale_secs)
+        for (origin, w) in &self.stream_windows {
+            let url = reqwest::Url::parse(origin)
+                .map_err(|_| Error::Config("invalid stream window origin".into()))?;
+            let ack = reqwest::Url::parse(&w.ack_url)
+                .map_err(|_| Error::Config("invalid stream window acknowledgement URL".into()))?;
+            if !(1..=100_000_000).contains(&w.step)
+                || url.origin() != ack.origin()
+                || url.as_str() != origin
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.fragment().is_some()
+                || url == ack
+                || !ack.username().is_empty()
+                || ack.password().is_some()
+                || ack.query().is_some()
+                || ack.fragment().is_some()
+                || !(ack.scheme() == "https"
+                    || (ack.scheme() == "http"
+                        && matches!(ack.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))))
+            {
+                return Err(Error::Config(
+                    "stream credit requires a trusted same-origin endpoint".into(),
+                ));
+            }
+        }
+        if !(1..=16).contains(&self.v3_grant_batch)
+            || !(1..=86400).contains(&self.control_max_stale_secs)
             || self.control_max_stale_secs < self.catalog_poll_secs
             || !(1..=300).contains(&self.catalog_poll_secs)
             || !(1..=300).contains(&self.status_interval_secs)
@@ -112,7 +152,11 @@ impl PortalConfig {
             || self.max_journal_bytes < 65536
             || self.max_journal_bytes
                 < (self.max_pending as u64)
-                    .saturating_mul(if self.durable_request { 4096 } else { 2048 })
+                    .saturating_mul(if self.durable_request || !self.stream_windows.is_empty() {
+                        4096
+                    } else {
+                        2048
+                    })
                     .saturating_add(65536)
             || !(1..=65536).contains(&self.max_grants)
             || self.grant_max_bytes < 16384

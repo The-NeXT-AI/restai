@@ -60,6 +60,7 @@ fn policy(journal: PathBuf) -> AccessConfig {
             .collect(),
         token_models: vec![],
         accounting: Some(AccountingConfig {
+            reconciliation_file: None,
             prewarm_accounts: vec![42],
             journal,
             accounts: vec![AccountConfig {
@@ -82,6 +83,7 @@ fn policy(journal: PathBuf) -> AccessConfig {
                     .map(str::to_owned)
                     .collect(),
                 pricing: VideoPricing {
+                    tariff: None,
                     model: "fixed-model".into(),
                     provider: VideoProvider::Openai,
                     currency: "USD".into(),
@@ -97,6 +99,7 @@ fn policy(journal: PathBuf) -> AccessConfig {
                     refund_rejected: false,
                 },
             }],
+            tariffs: Vec::new(),
             max_video_tasks: 1000,
             max_pending: 64,
             batch_records: 16,
@@ -135,6 +138,9 @@ fn configuration(url: &str, p: AccessConfig) -> GatewayConfig {
     c
 }
 async fn build(c: GatewayConfig) -> EmbeddedGateway {
+    try_build(c).await.unwrap()
+}
+async fn try_build(c: GatewayConfig) -> Result<EmbeddedGateway> {
     EmbeddedGateway::builder(c)
         .registry(plugin::Registry::builtins())
         .secrets(Arc::new(MapSecrets(HashMap::from([
@@ -144,7 +150,6 @@ async fn build(c: GatewayConfig) -> EmbeddedGateway {
         ]))))
         .build()
         .await
-        .unwrap()
 }
 fn request(method: &str, path: &str, key: u64, v: Option<Value>) -> Request<Full<Bytes>> {
     Request::builder()
@@ -769,8 +774,30 @@ async fn settled_delete_removes_only_owned_metadata_and_does_not_refund() {
     assert_eq!(job.charge_peta.as_deref(), Some("400000000000000"));
     stop(&g).await;
 }
+fn chat_tariff() -> FundedTariff {
+    let lane = |meter: &str| json!({
+        "id":meter, "meter":meter, "unit":"token", "scope":"request", "maxAssets":1,
+        "minimum":"0","maximum":"1","quantum":"1",
+        "rates":[{"when":{},"amount":"5000","per":"1000000"}]
+    });
+    serde_json::from_value(json!({
+        "model":"chat-model","protocol":"openai","max_input_tokens":1,"max_output_tokens":1,
+        "price":{"version":2,"profile":"text-totals","currency":"USD",
+            "components":[lane("usage.input.tokens"),lane("usage.output.tokens")]}
+    })).unwrap()
+}
+
+#[tokio::test]
+async fn itemized_chat_and_video_share_one_wallet() {
+    mixed_wallet(true).await;
+}
+
 #[tokio::test]
 async fn mixed_token_and_video_models_spend_one_wallet_without_media_tpm_tokens() {
+    mixed_wallet(false).await;
+}
+
+async fn mixed_wallet(itemized: bool) {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
     let server=mock(move|r|{let counter=counter.clone();async move{counter.fetch_add(1,Ordering::SeqCst);Response::new(json_body(if r.uri().path()=="/chat" {json!({"id":"c1","model":"chat-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}})}else{completed("video_1",4)}))}}).await;
@@ -779,24 +806,28 @@ async fn mixed_token_and_video_models_spend_one_wallet_without_media_tpm_tokens(
     a.accounts[0].initial_quanta = 410_000_000;
     a.accounts[0].grant_quanta = 410_000_000;
     a.video_models[0].pricing.max_seconds = 4;
-    a.models.push(ModelConfig {
-        model: "chat-model".into(),
-        price_version: 1,
-        max_input_tokens: 1,
-        max_output_tokens: 1,
-        pricing: kernel::Pricing {
-            currency: "USD".into(),
-            input_per_million: Some("5000".into()),
-            output_per_million: Some("5000".into()),
-            cached_input_per_million: None,
-            cache_creation_per_million: None,
-            cache_writes: None,
-            context_tiers: None,
-            media_tiers: None,
-            max_units: None,
-            minimum_units: None,
-        },
-    });
+    if itemized {
+        a.tariffs.push(chat_tariff());
+    } else {
+        a.models.push(ModelConfig {
+            model: "chat-model".into(),
+            price_version: 1,
+            max_input_tokens: 1,
+            max_output_tokens: 1,
+            pricing: kernel::Pricing {
+                currency: "USD".into(),
+                input_per_million: Some("5000".into()),
+                output_per_million: Some("5000".into()),
+                cached_input_per_million: None,
+                cache_creation_per_million: None,
+                cache_writes: None,
+                context_tiers: None,
+                media_tiers: None,
+                max_units: None,
+                minimum_units: None,
+            },
+        });
+    }
     for k in &mut p.keys {
         k.routes.push("/chat".into());
         k.models.push("chat-model".into());
@@ -854,8 +885,11 @@ async fn task_capacity_is_bounded_and_polling_survives_capacity_exhaustion() {
     })
     .await;
     let mut p = policy(path());
-    p.accounting.as_mut().unwrap().max_video_tasks = 1;
-    let g = build(configuration(&server.url, p)).await;
+    let accounting = p.accounting.as_mut().unwrap();
+    accounting.max_video_tasks = 1;
+    // An unused create reservation must not be replayed as the first text tariff.
+    accounting.tariffs.push(chat_tariff());
+    let g = build(configuration(&server.url, p.clone())).await;
     let r = g.handle(create()).await;
     assert_eq!(r.status(), 200);
     body(r).await;
@@ -866,6 +900,7 @@ async fn task_capacity_is_bounded_and_polling_survives_capacity_exhaustion() {
     assert_eq!(r.status(), 200);
     body(r).await;
     stop(&g).await;
+    stop(&build(configuration(&server.url, p)).await).await;
 }
 
 #[tokio::test]
@@ -970,3 +1005,6 @@ async fn reference_upload_is_binary_but_shared_reference_fields_are_not_authoriz
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     stop(&g).await;
 }
+
+#[path="video_billing/itemized.rs"]
+mod itemized;

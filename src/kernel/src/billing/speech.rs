@@ -17,6 +17,7 @@ pub struct Pricing {
     pub currency: String,
     pub price_version: u64,
     /// Currency per billable second/character, <=9 decimal places. No default price.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub per_unit: String,
     /// Whole-task upper bound on the supplier's raw reported units.
     pub max_units: u64,
@@ -29,7 +30,7 @@ fn one() -> u64 {
     1
 }
 impl Pricing {
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate_limits(&self) -> Result<()> {
         if self.model.is_empty()
             || self.model.len() > 256
             || self.price_version == 0
@@ -44,6 +45,10 @@ impl Pricing {
         {
             return Err(Error::Config("invalid speech price/bounds".into()));
         }
+        Ok(())
+    }
+    pub fn validate(&self) -> Result<()> {
+        self.validate_limits()?;
         super::pricing::rate(&self.per_unit)?;
         self.cost_unchecked(self.max_units)?;
         Ok(())
@@ -60,14 +65,10 @@ impl Pricing {
             .ok_or(Error::Limit("speech unit rounding overflow"))
     }
     fn cost_unchecked(&self, units: u64) -> Result<u128> {
-        super::pricing::rate(&self.per_unit)?
-            .checked_mul(1_000_000)
-            .and_then(|r| r.checked_mul(u128::from(self.billed_units(units).ok()?)))
-            .ok_or(Error::Limit("speech price overflow"))
+        super::rating::unit_cost(&self.per_unit, self.billed_units(units)?)
     }
     pub fn cost(&self, units: u64) -> Result<u128> {
         self.validate()?;
-        self.billed_units(units)?;
         self.cost_unchecked(units)
     }
     pub fn upper_bound(&self) -> Result<u128> {
@@ -83,20 +84,29 @@ pub struct Usage {
     pub final_units: Option<u64>,
     pub observed_after_input: bool,
     pub complete: bool,
+    /// Independent of the seconds/characters contract. Never copy progress
+    /// token metadata into a terminal report or the legacy ledger schema.
+    #[serde(skip)]
+    pub terminal_tokens: Option<(u64, u64)>,
 }
 impl Usage {
-    pub fn final_cost(&self, pricing: &Pricing) -> Result<u128> {
-        if self.observed_units.is_none_or(|n| n < self.coverage_floor)
-            || !self.complete
-            || !self.observed_after_input
-            || self.final_units.is_none()
-            || self.final_units != self.observed_units
-        {
-            return Err(Error::Protocol(
-                "speech task lacks final supplier usage".into(),
-            ));
+    /// Only a post-input terminal snapshot can settle a speech task. Missing
+    /// evidence stays pending, while a conflict with the input is an error.
+    pub fn verified_units(&self) -> Result<Option<u64>> {
+        if !self.complete || !self.observed_after_input || self.final_units != self.observed_units {
+            return Ok(None);
         }
-        pricing.cost(self.final_units.expect("checked final usage"))
+        if self.final_units.is_some_and(|n| n < self.coverage_floor) {
+            return Err(Error::Protocol("speech usage below coverage".into()));
+        }
+        Ok(self.final_units)
+    }
+
+    pub fn final_cost(&self, pricing: &Pricing) -> Result<u128> {
+        let units = self
+            .verified_units()?
+            .ok_or_else(|| Error::Protocol("speech task lacks final supplier usage".into()))?;
+        pricing.cost(units)
     }
 }
 /// Cumulative snapshots are replaced, not added. A missing field is never zero.
@@ -181,6 +191,9 @@ impl Meter {
                     ));
                 }
                 self.tokens = Some(tokens);
+                if finished && input_finished {
+                    self.usage.terminal_tokens = Some((tokens.0, tokens.1));
+                }
             }
         }
         if usage.get(other).is_some() {

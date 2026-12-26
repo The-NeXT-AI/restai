@@ -201,7 +201,9 @@ mod native {
         }
         let path = route(protocol).path;
         let canonical = GenerateRequest {
-            reasoning: None,
+            openai_options: None,
+            generation_options: Default::default(),
+        reasoning: None,
             model: "test".into(),
             messages: vec![Message {
                 role: "user".into(),
@@ -233,6 +235,7 @@ mod native {
             .unwrap();
         assert_eq!(sliced.messages[0].content, canonical.messages[0].content);
         let completion = Completion {
+            openai_metadata: None,
             id: "id".into(),
             model: "test".into(),
             content: vec![Content::Text("reply 世界".into())],

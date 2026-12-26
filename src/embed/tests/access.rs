@@ -1,4 +1,6 @@
 #![cfg(feature = "protocol-openai")]
+#[path = "access/stream_evidence.rs"]
+mod stream_evidence;
 mod support;
 use bytes::Bytes;
 use http::{Request, Response};
@@ -90,8 +92,10 @@ fn funded(path: PathBuf) -> AccessConfig {
     p.tenants[0].account_id = Some(42);
     p.tenants[0].tokens_per_minute = Some(10000);
     p.accounting = Some(AccountingConfig {
+        reconciliation_file: None,
         speech_models: vec![],
         video_models: vec![],
+        tariffs: Vec::new(),
         max_video_tasks: 100_000,
         prewarm_accounts: vec![42],
         journal: path,
@@ -232,6 +236,40 @@ async fn final_model_is_authorized_after_alias_rewrite() {
     let g = build(c, policy()).await;
     assert_eq!(g.handle(call(false)).await.status(), 403);
     assert_eq!(server.accepted.load(Ordering::SeqCst), 0);
+}
+#[cfg(feature = "local-tokenizers")]
+#[tokio::test]
+async fn verified_chat_template_funds_a_small_request_with_the_original_tariff() {
+    let path = journal();
+    let server = mock(|_| async { Response::new(json_body(response())) }).await;
+    let mut config = openai_config(&server.url);
+    let tokenizer = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/tokenizers/tiny/tokenizer.json");
+    config.token_counting.tokenizers =
+        serde_json::from_value(json!([{"id":"tiny","path":tokenizer,"models":["client-model"]}]))
+            .unwrap();
+    config
+        .token_counting
+        .verified_input_margin
+        .insert("client-model".into(), 1);
+    let mut policy = funded(path.clone());
+    policy.accounting.as_mut().unwrap().accounts[0].daily_tokens = Some(37);
+    let g = build(config, policy).await;
+    let mut req = call(false);
+    *req.body_mut() = Full::new(Bytes::from(json!({
+        "model":"client-model","messages":[{"role":"user","content":"hello world"}],"max_tokens":32
+    }).to_string()));
+    let reply = g.handle(req).await;
+    assert_eq!(reply.status(), 200);
+    let _ = text(reply).await;
+    until(|| g.control().status().accounting.unwrap().settled == 1).await;
+    let entries = records(&path);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["funded_input"], 5);
+    assert_eq!(entries[0]["reserved_tokens"], 37);
+    assert_eq!(entries[0]["reserved_quanta"], 134250);
+    assert_eq!(entries[0]["charge_peta"], "11000000000");
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
 async fn funded_json_settles_exact_usage_without_a_billing_filter() {
@@ -845,7 +883,9 @@ async fn known_json_usage_survives_inline_and_offloaded_client_encoding_failure(
     for threshold in [1, 1024 * 1024] {
         let server = mock(|_| async {
             let mut value = response();
-            value["choices"][0]["message"] = json!({"role":"assistant","refusal":"cannot comply"});
+            // A plain refusal maps to Messages. Opaque encrypted reasoning cannot.
+            value["choices"][0]["message"] = json!({"role":"assistant","content":"answer",
+                "reasoning_details":[{"type":"reasoning.encrypted","data":"opaque"}]});
             Response::new(json_body(value))
         })
         .await;
@@ -1025,3 +1065,6 @@ async fn funded_reasoning_is_admitted_preserved_and_settled_without_double_count
     let records = records(&path);
     assert_eq!(records[0]["charge_peta"], "11000000000");
 }
+
+#[path = "access/settlement.rs"]
+mod settlement;

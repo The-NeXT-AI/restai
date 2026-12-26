@@ -252,6 +252,9 @@ mod byok_usage {
         for bytes in [
             br#"{"usage":null}"#.as_slice(), br#"{"usage":[]}"#,
             br#"{"usage":{"input_tokens":-1,"output_tokens":2}}"#,
+            br#"{"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":1}}"#,
+            br#"{"error":"failed","usage":{"input_tokens":1,"output_tokens":2}}"#,
+            br#"{"success":true,"success":true,"usage":{"input_tokens":1,"output_tokens":2}}"#,
             br#"{"usage":{"input_tokens":1.5,"output_tokens":2}}"#,
             br#"{"usage":{"input_tokens":"1","output_tokens":2}}"#,
             br#"{"usage":{"input_tokens":true,"output_tokens":2}}"#,

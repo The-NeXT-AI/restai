@@ -429,6 +429,7 @@ fn funded_config(url: &str, asr: bool, journal: &Journal) -> GatewayConfig {
     let mut a = access("fixed");
     a.tenants[0].account_id = Some(42);
     a.accounting = Some(AccountingConfig {
+        reconciliation_file: None,
         journal: journal.0.clone(),
         prewarm_accounts: vec![42],
         accounts: vec![AccountConfig {
@@ -444,6 +445,7 @@ fn funded_config(url: &str, asr: bool, journal: &Journal) -> GatewayConfig {
         models: vec![],
         video_models: vec![],
         speech_models: vec![SpeechModelConfig {
+            tariff: None,
             route: "/ws".into(),
             pricing: Pricing {
                 model: "fixed".into(),
@@ -456,6 +458,7 @@ fn funded_config(url: &str, asr: bool, journal: &Journal) -> GatewayConfig {
                 minimum_units: 0,
             },
         }],
+        tariffs: Vec::new(),
         max_video_tasks: 10,
         max_pending: 32,
         batch_records: 16,
@@ -554,6 +557,68 @@ async fn funded_native_asr_and_tts_settle_real_terminal_usage() {
         host.abort();
     }
 }
+#[tokio::test]
+async fn itemized_native_asr_settles_terminal_tokens_without_duration() {
+    let journal = Journal::new();
+    let (upstream, vendor) = mock(|mut ws| async move {
+        json(&mut ws).await;
+        event(&mut ws, "task-started").await;
+        assert!(matches!(next(&mut ws).await, Message::Binary(_)));
+        assert_eq!(json(&mut ws).await["header"]["action"], "finish-task");
+        let terminal = json!({
+            "header":{"event":"task-finished","task_id":ID},
+            "payload":{"usage":{"input_tokens":84,"output_tokens":4,"total_tokens":88}}
+        });
+        ws.send(Message::Text(terminal.to_string().into()))
+            .await
+            .unwrap();
+        let _ = ws.next().await;
+    })
+    .await;
+    let mut c = funded_config(&upstream, true, &journal);
+    let access = Arc::make_mut(c.access.as_mut().unwrap());
+    access.tenants[0].tokens_per_minute = Some(240);
+    let policy = &mut access.accounting.as_mut().unwrap().speech_models[0];
+    policy.pricing.per_unit.clear();
+    let component = |meter: &str, maximum: &str, amount: &str| {
+        json!({
+            "id":meter,"meter":meter,"unit":"token","minimum":"0","maximum":maximum,
+            "quantum":"1","scope":"request","maxAssets":1,
+            "rates":[{"when":{},"amount":amount,"per":"1000000"}]
+        })
+    };
+    policy.tariff = Some(
+        serde_json::from_value(json!({
+            "version":7,"currency":"CNY","profile":"speech-tokens","components":[
+                component("usage.input.tokens","200","4"),
+                component("usage.output.tokens","40","8")
+            ]
+        }))
+        .unwrap(),
+    );
+    let g = authorized_build(c).await;
+    let (url, host) = host(g.clone()).await;
+    let (mut ws, _) = connect_async(authorized(&url)).await.unwrap();
+    run(&mut ws, true).await;
+    json(&mut ws).await;
+    ws.send(Message::Binary(Bytes::from_static(&[0, 0])))
+        .await
+        .unwrap();
+    command(&mut ws, "finish-task", json!({})).await;
+    assert_eq!(json(&mut ws).await["header"]["event"], "task-finished");
+    let r = record(&g, &journal).await;
+    assert_eq!(r["outcome"], "final");
+    assert_eq!(r["reserved_tokens"], 240);
+    assert_eq!(r["charge_peta"], "368000000000");
+    assert_eq!(
+        r["speech"]["statement"]["lines"].as_array().unwrap().len(),
+        2
+    );
+    vendor.await.unwrap();
+    stop(&g).await;
+    host.abort();
+}
+
 #[tokio::test]
 async fn funded_native_disconnect_and_missing_usage_remain_unknown() {
     for missing in [true, false] {

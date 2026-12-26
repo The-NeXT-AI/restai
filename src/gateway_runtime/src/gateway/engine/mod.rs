@@ -65,6 +65,7 @@ pub type Body<D = Bytes> = UnsyncBoxBody<D, Error>;
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 struct PreparedRoute {
+    billing: Option<Arc<crate::telemetry::PreparedBilling>>,
     byok: bool,
     /// Any reachable channel of this entry path takes a caller key; the header
     /// is interpreted at admission even before the channel is selected.
@@ -100,6 +101,17 @@ struct InferenceTarget<'a> {
     header_timeout: Duration,
 }
 impl PreparedRoute {
+    fn compatible_conversion(&self, strict: bool) -> bool {
+        !strict
+            && self.client.builtin_protocol().is_some()
+            && self.upstream.builtin_protocol().is_some()
+            && Conversion::supports(self.client.name(), self.upstream.name())
+            && self
+                .http_policy
+                .as_ref()
+                .is_none_or(|p| p.compatible_conversion())
+    }
+
     fn authorization_model<'a>(&'a self, requested: &'a str) -> &'a str {
         self.metering_model
             .as_deref()
@@ -110,7 +122,38 @@ impl PreparedRoute {
         &self,
         credential: Option<&crate::config::Credential>,
     ) -> Result<std::borrow::Cow<'_, http::HeaderMap>> {
-        match (self.byok, credential) {
+        self.dispatch_headers(credential)
+            .map(|(headers, _)| headers)
+    }
+    fn dispatch_headers(
+        &self,
+        credential: Option<&crate::config::Credential>,
+    ) -> Result<(std::borrow::Cow<'_, http::HeaderMap>, Option<usize>)> {
+        if let Some(channel) = &self.portal_channel {
+            if !channel.available() {
+                return Err(Error::Policy {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    reason: "channel_unavailable",
+                    retry_after: None,
+                });
+            }
+            if let Some(keys) = &channel.key_pool {
+                if self.byok || credential.is_some() {
+                    return Err(Error::Config("pooled route cannot use BYOK".into()));
+                }
+                let (index, key) = keys.pick().ok_or(Error::Policy {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    reason: "channel_pool_exhausted",
+                    retry_after: None,
+                })?;
+                let mut headers = self.upstream.upstream_headers(Some(key))?;
+                if let Some(nested) = self.headers.get("x-restai-upstream-key") {
+                    headers.insert("x-restai-upstream-key", nested.clone());
+                }
+                return Ok((std::borrow::Cow::Owned(headers), Some(index)));
+            }
+        }
+        let headers = match (self.byok, credential) {
             (true, Some(credential)) => {
                 credential.authorize(&self.urls[0])?;
                 Ok(std::borrow::Cow::Owned(
@@ -123,9 +166,26 @@ impl PreparedRoute {
                 reason: "invalid_byok_key",
                 retry_after: None,
             }),
+        }?;
+        Ok((headers, None))
+    }
+    fn observe_credential(
+        &self,
+        index: Option<usize>,
+        status: StatusCode,
+        headers: &http::HeaderMap,
+    ) {
+        if let (Some(index), Some(keys)) = (
+            index,
+            self.portal_channel
+                .as_ref()
+                .and_then(|c| c.key_pool.as_ref()),
+        ) {
+            keys.observe(index, status, headers.get(header::RETRY_AFTER));
         }
     }
 }
+use crate::protocol::compatibility::Conversion;
 type ForwardedFields = Option<serde_json::Map<String, Value>>;
 
 fn decode_conversion_request(
@@ -134,24 +194,44 @@ fn decode_conversion_request(
     path: &str,
     model_in_path: bool,
     policy: Option<&request_fields::Prepared>,
+    target: Option<&str>,
 ) -> Result<(
     crate::protocol::RequestMetadata,
     crate::protocol::GenerateRequest,
     ForwardedFields,
+    Conversion,
 )> {
-    let Some(policy) = policy else {
+    if policy.is_none() && target.is_none() {
         let (metadata, canonical) = client.decode_request_buffer(input, path)?;
-        return Ok((metadata, canonical, None));
+        return Ok((metadata, canonical, None, Conversion::default()));
     };
     let mut input: Value = crate::json::from_mut_slice(input)?;
-    let forwarded = policy.extract(&mut input)?;
+    let forwarded = policy.map(|p| p.extract(&mut input)).transpose()?;
     let metadata = client.request_metadata(&input, path)?;
     if model_in_path {
         input["model"] = json!(metadata.model);
         input["stream"] = json!(metadata.stream);
     }
+    let conversion = Conversion::prepare(client.name(), target, &mut input)?;
     let canonical = client.decode_request(input)?;
-    Ok((metadata, canonical, Some(forwarded)))
+    Ok((metadata, canonical, forwarded, conversion))
+}
+
+fn finish_conversion(
+    conversion: Conversion,
+    output: Value,
+    forwarded: ForwardedFields,
+    shared: bool,
+) -> Result<Value> {
+    if shared && conversion.uses_hosted_tools() {
+        return Err(Error::Unsupported(
+            "hosted tools require an authorized native endpoint".into(),
+        ));
+    }
+    if !conversion.adjustments().is_empty() {
+        tracing::debug!(fields = ?conversion.adjustments(), "omitted or approximated cross-protocol options");
+    }
+    merge_forwarded(conversion.finish(output)?, forwarded)
 }
 
 fn merge_forwarded(mut output: Value, fields: ForwardedFields) -> Result<Value> {
@@ -289,6 +369,7 @@ impl Drop for Lifecycle {
                 && !self.server_tool_run
             {
                 o.report.usage_complete = false;
+                o.reset_preview();
             }
         }
         if let Some(deployment) = &mut self.deployment {
@@ -421,6 +502,9 @@ impl Lifecycle {
         }
         if let Some(o) = &mut self.observation {
             o.usage(record, complete);
+            if complete && o.report.billing_preview.is_some() {
+                o.preview(crate::billing::rating::UsageFacts::Tokens(record));
+            }
         }
         Ok(())
     }
@@ -668,6 +752,7 @@ impl PreparedGateway {
             &resources.routing,
             Some(secrets),
         )?;
+        let prices = config.observability.prepare_billing(&registry)?;
         let operation_prices: std::collections::HashMap<_, _> = config
             .observability
             .operation_prices
@@ -739,7 +824,30 @@ impl PreparedGateway {
                             .cloned()
                     })
                 };
+                let effective_model: Option<Arc<str>> =
+                    r.upstream_model.as_deref().map(Arc::from).or_else(|| {
+                        upstream
+                            .path_metadata(urls[0].path())
+                            .ok()
+                            .flatten()
+                            .map(|m| Arc::from(m.model))
+                    });
+                let billing = effective_model
+                    .as_deref()
+                    .filter(|_| !prices.is_empty())
+                    .and_then(|model| {
+                        prices
+                            .get(&(
+                                upstream.name(),
+                                model,
+                                urls[0].origin().ascii_serialization(),
+                            ))
+                            .and_then(|p| {
+                                p.for_model(routing.metering_model(route_index).unwrap_or(model))
+                            })
+                    });
                 Ok(PreparedRoute {
+                    billing,
                     operation_price,
                     reverse_federation: None,
                     byok: r.byok,
@@ -774,13 +882,7 @@ impl PreparedGateway {
                         .deployment_id(route_index)
                         .and_then(|id| config.portal_channels.get(id))
                         .cloned(),
-                    effective_model: r.upstream_model.as_deref().map(Arc::from).or_else(|| {
-                        upstream
-                            .path_metadata(urls[0].path())
-                            .ok()
-                            .flatten()
-                            .map(|m| Arc::from(m.model))
-                    }),
+                    effective_model,
                     pools: [http.origin(&urls[0]), http.origin(&urls[1])],
                     urls,
                     admission: resources.route(&r.path),
@@ -872,6 +974,7 @@ impl PreparedGateway {
             .map(|a| {
                 crate::access::PreparedAccess::prepare(
                     a,
+                    config.billing_backend.as_ref(),
                     secrets,
                     &resources.access,
                     access_lane,
@@ -988,9 +1091,11 @@ impl PreparedGateway {
             }
         }
         #[cfg(feature = "otel")]
-        let otel = resources
-            .otel
-            .prepare(&config.observability.otel, secrets, resources.telemetry.clone())?;
+        let otel = resources.otel.prepare(
+            &config.observability.otel,
+            secrets,
+            resources.telemetry.clone(),
+        )?;
         let has_reverse_edge = config
             .federation
             .as_ref()
@@ -1060,7 +1165,9 @@ impl PreparedGateway {
         // This private state has exactly one engine owner. Move it through the
         // internal call chain instead of boxing it in Extensions, looking it up
         // three times and cloning it again into the response lifecycle.
-        let response = self.handle_inner(req, observer, id, Some(log.state())).await?;
+        let response = self
+            .handle_inner(req, observer, id, Some(log.state()))
+            .await?;
         Ok(log.response(response))
     }
     async fn handle_inner<B>(
@@ -1129,7 +1236,8 @@ impl PreparedGateway {
             (req, None)
         };
         if let Some(live) = self.live_webrtc.as_deref()
-            && let Some(endpoint) = live_webrtc::Endpoint::for_request(req.method(), req.uri().path())
+            && let Some(endpoint) =
+                live_webrtc::Endpoint::for_request(req.method(), req.uri().path())
         {
             return Ok(Box::pin(live.handle(&self, endpoint, req, id)).await);
         }
@@ -1324,10 +1432,9 @@ impl PreparedGateway {
                     "failed"
                 };
             }
-            response.headers_mut().insert(
-                "x-request-id",
-                crate::logging::request_id_header(id),
-            );
+            response
+                .headers_mut()
+                .insert("x-request-id", crate::logging::request_id_header(id));
             return Ok(observe_response(response, &mut observation));
         }
         if is_models {
@@ -1350,10 +1457,9 @@ impl PreparedGateway {
                     "failed"
                 };
             }
-            response.headers_mut().insert(
-                "x-request-id",
-                crate::logging::request_id_header(id),
-            );
+            response
+                .headers_mut()
+                .insert("x-request-id", crate::logging::request_id_header(id));
             return Ok(observe_response(response, &mut observation));
         }
         let Some(index) = index else {
@@ -1470,10 +1576,9 @@ impl PreparedGateway {
             }
         };
         if !response.headers().contains_key("x-request-id") {
-            response.headers_mut().insert(
-                "x-request-id",
-                crate::logging::request_id_header(id),
-            );
+            response
+                .headers_mut()
+                .insert("x-request-id", crate::logging::request_id_header(id));
         }
         #[cfg(feature = "otel")]
         let response = if let Some(request) = otel_request {
@@ -1772,11 +1877,14 @@ impl PreparedGateway {
             .transpose()?;
         let (parts, body) = req.into_parts();
         let manual_requested = self.routing.manual_requested(&parts.headers);
-        let replay_identity = self.gemini_replay.then(|| gemini_history::request_identity(&parts.headers));
-        let client_head = route
-            .http_policy
-            .is_some()
-            .then_some((parts.uri, parts.headers));
+        let replay_identity = self
+            .gemini_replay
+            .then(|| gemini_history::request_identity(&parts.headers));
+        let client_head = (route.http_policy.is_some()
+            || route.config.upstream_protocol == "anthropic"
+            || route.config.client_protocol == "anthropic"
+            || self.routing.has_path(index))
+        .then_some((parts.uri, parts.headers));
         drop(parts.extensions);
         let mut body = Box::pin(body);
         let mut lease = self.pool.checkout();
@@ -2009,24 +2117,32 @@ impl PreparedGateway {
                 if let Some(limit) = body.remove("max_tokens") {
                     body.entry("max_completion_tokens").or_insert(limit);
                 }
-                let disabled = body.remove("thinking").is_some_and(|thinking| {
-                    thinking["type"].as_str() == Some("disabled")
-                });
-                let functions = body.get("tools").and_then(Value::as_array).is_some_and(|tools| {
-                    tools.iter().any(|tool| tool["type"].as_str() == Some("function"))
-                });
+                let disabled = body
+                    .remove("thinking")
+                    .is_some_and(|thinking| thinking["type"].as_str() == Some("disabled"));
+                let functions = body
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tools| {
+                        tools
+                            .iter()
+                            .any(|tool| tool["type"].as_str() == Some("function"))
+                    });
                 if without_reasoning && (disabled || functions) {
                     body.remove("reasoning");
                     body.insert("reasoning_effort".into(), json!("none"));
                 }
                 if required_reasoning
-                    && (disabled || body.get("reasoning_effort").and_then(Value::as_str) == Some("none"))
+                    && (disabled
+                        || body.get("reasoning_effort").and_then(Value::as_str) == Some("none"))
                 {
                     body.remove("reasoning");
                     body.insert("reasoning_effort".into(), json!("low"));
                 }
                 if body.get("reasoning_effort").and_then(Value::as_str) != Some("none")
-                    && body.get("temperature").is_some_and(|value| value.as_f64() != Some(1.0))
+                    && body
+                        .get("temperature")
+                        .is_some_and(|value| value.as_f64() != Some(1.0))
                 {
                     // Preserve the requested reasoning level with the supported default sampler.
                     body.remove("temperature");
@@ -2094,6 +2210,22 @@ impl PreparedGateway {
                 if let Some(meta) = &route.path_metadata {
                     input["model"] = json!(meta.model);
                     input["stream"] = json!(meta.stream);
+                }
+                // Fixed MCP routes have a known destination. Do not infer an
+                // output ceiling or allow hosted tools alongside the MCP catalog.
+                if !self.routing.has_path(index)
+                    && route.compatible_conversion(c.strict_protocol_conversion)
+                {
+                    let conversion = Conversion::prepare(
+                        route.client.name(),
+                        Some(route.upstream.name()),
+                        &mut input,
+                    )?;
+                    if conversion.uses_hosted_tools() || conversion.synthesized_limit() {
+                        return Err(Error::Invalid(
+                            "server_tools requires an explicit output limit and no client hosted tools".into(),
+                        ));
+                    }
                 }
                 let request = route.client.decode_request(input)?;
                 drop(lease);
@@ -2229,7 +2361,11 @@ impl PreparedGateway {
                                     .or_else(|| scanned.as_ref().map(|m| m.stream))
                                     .unwrap_or(false)
                             }),
-                            session: life.ctx.metadata.get("routing_session").and_then(Value::as_str),
+                            session: life
+                                .ctx
+                                .metadata
+                                .get("routing_session")
+                                .and_then(Value::as_str),
                         },
                         |target| {
                             if allowed.is_some_and(|allowed| !allowed.contains(&target)) {
@@ -2244,6 +2380,10 @@ impl PreparedGateway {
                                 && target.portal_channel.as_ref().is_none_or(|c| c.available())
                                 && life.access.as_ref().is_none_or(|a| {
                                     a.allows_channel(target.authorization_model(model), target.byok)
+                                        && a.allows_provider(
+                                            target.authorization_model(model),
+                                            target.portal_channel.as_deref(),
+                                        )
                                 })
                         },
                         |target| match self.routes[target]
@@ -2370,26 +2510,50 @@ impl PreparedGateway {
                     .as_ref()
                     .is_some_and(|d| d.requires_metering()));
         let mut request_owner = None;
-        let replay = replay_identity.filter(|_| convert && route.upstream.name() == "gemini")
-            .map(|identity| gemini_history::Session::new(
-                self.resources.gemini_history.clone(), &route.config.path,
-                &route.config.upstream_url, &identity, &route.headers,
-            ));
+        let replay = replay_identity
+            .filter(|_| convert && route.upstream.name() == "gemini")
+            .map(|identity| {
+                gemini_history::Session::new(
+                    self.resources.gemini_history.clone(),
+                    &route.config.path,
+                    &route.config.upstream_url,
+                    &identity,
+                    &route.headers,
+                )
+            });
         let mut replay_scope = None;
+        let compatible = route.compatible_conversion(c.strict_protocol_conversion);
+        // Financial evidence must always reach the meter as supplied by the provider.
+        let compatible_response = compatible && !life.strict_metering() && !life.byok_active;
+        let shared_credentials = self.access.is_some() || self.portal.is_some();
+        let modern_claude = route.urls[0].host_str() == Some("api.anthropic.com");
         let mut compat = response_compat::Options::default();
         let mut local_stop = Vec::new();
         let upstream_name = route.upstream.name().to_owned();
-        let prepare = move |session: Option<&gemini_history::Session>, request: &mut crate::protocol::GenerateRequest| {
+        let client_name = route.client.name().to_owned();
+        let prepare = move |session: Option<&gemini_history::Session>,
+                            request: &mut crate::protocol::GenerateRequest| {
+            if compatible {
+                Conversion::adapt_request(&upstream_name, request, modern_claude);
+            }
             let replay = if let Some(session) = session {
                 session.restore(request)?;
                 Some(session.scope(&request.model))
-            } else { None };
-            let provider_serial = matches!(upstream_name.as_str(), "gemini" | "gemini-interactions");
+            } else {
+                None
+            };
+            let context = crate::protocol::ResponseContext::new(&client_name, request);
+            let provider_serial =
+                matches!(upstream_name.as_str(), "gemini" | "gemini-interactions");
             let legacy_chat = request.legacy_function_calls;
-            let serial_tools = legacy_chat || (provider_serial && request.parallel_tool_calls == Some(false));
+            let serial_tools =
+                legacy_chat || (provider_serial && request.parallel_tool_calls == Some(false));
             if provider_serial {
                 request.parallel_tool_calls = None;
-                if serial_tools && !request.tools.is_empty() {
+                if serial_tools
+                    && !request.tools.is_empty()
+                    && !request.tool_choice.as_ref().is_some_and(|c| c == "none")
+                {
                     request.messages.insert(0, crate::protocol::Message {
                         role: "system".into(),
                         content: vec![crate::protocol::Content::Text(
@@ -2402,14 +2566,44 @@ impl PreparedGateway {
             }
             let model = request.model.rsplit('/').next().unwrap_or_default();
             let no_upstream_stop = upstream_name == "openai-responses"
-                || (upstream_name == "openai" && (model == "o3" || model.starts_with("o3-")
-                    || model == "o4-mini" || model.starts_with("o4-mini-")));
-            let stop = if no_upstream_stop { std::mem::take(&mut request.stop) } else { Vec::new() };
+                || (request.stop.len() > 4
+                    && matches!(
+                        upstream_name.as_str(),
+                        "openai" | "gemini" | "gemini-interactions"
+                    ))
+                || (upstream_name == "openai"
+                    && (model == "o3"
+                        || model.starts_with("o3-")
+                        || model == "o4-mini"
+                        || model.starts_with("o4-mini-")
+                        || ["gpt-6-luna", "gpt-6.3-astra"].iter().any(|family| {
+                            model == *family
+                                || model
+                                    .strip_prefix(family)
+                                    .is_some_and(|s| s.starts_with('-'))
+                        })));
+            let stop = if no_upstream_stop {
+                std::mem::take(&mut request.stop)
+            } else {
+                Vec::new()
+            };
             let validate_json = upstream_name == "anthropic"
-                && matches!(request.output_format, Some(crate::protocol::OutputFormat::JsonObject));
-            Ok::<_, Error>((replay, stop, response_compat::Options { legacy_chat, serial_tools, validate_json }))
+                && matches!(
+                    request.output_format,
+                    Some(crate::protocol::OutputFormat::JsonObject)
+                );
+            Ok::<_, Error>((
+                replay,
+                stop,
+                response_compat::Options {
+                    context,
+                    legacy_chat,
+                    serial_tools,
+                    validate_json,
+                },
+            ))
         };
-        let (metadata, chain) = if let Some(mut canonical) = routing_canonical.take() {
+        let (metadata, mut chain) = if let Some(mut canonical) = routing_canonical.take() {
             let metadata = crate::protocol::RequestMetadata {
                 model: canonical.model.clone(),
                 stream: canonical.stream,
@@ -2452,9 +2646,16 @@ impl PreparedGateway {
                 if model_in_path {
                     None
                 } else {
-                    peer_alias.as_ref().map(|alias| (alias.remote_id.as_ref(), &alias.json)).or_else(|| {
-                        route.config.upstream_model.as_deref().zip(route.model_json.as_ref())
-                    })
+                    peer_alias
+                        .as_ref()
+                        .map(|alias| (alias.remote_id.as_ref(), &alias.json))
+                        .or_else(|| {
+                            route
+                                .config
+                                .upstream_model
+                                .as_deref()
+                                .zip(route.model_json.as_ref())
+                        })
                 },
                 if model_in_path {
                     None
@@ -2498,59 +2699,70 @@ impl PreparedGateway {
                     .tasks
                     .enter(crate::integrations::tasks::Kind::Json);
                 let replay_for_job = replay.clone();
-                let (metadata, chain, budget, scope, stop, options) = tokio::task::spawn_blocking(move || {
-                    let _activity = activity;
-                    let _job = job;
-                    let (metadata, mut canonical, forwarded) = decode_conversion_request(
-                        client.as_ref(),
-                        lease.data_mut(),
-                        &config.path,
-                        model_in_path,
-                        policy.as_deref(),
-                    )?;
-                    canonical.stream = config.stream.unwrap_or(metadata.stream);
-                    canonical.include_usage |= force_upstream_usage;
-                    if let Some(model) = config.upstream_model {
-                        canonical.model = model;
-                    }
-                    let (scope, stop, options) = prepare(replay_for_job.as_ref(), &mut canonical)?;
-                    let output = merge_forwarded(upstream.encode_request(&canonical)?, forwarded)?;
-                    let output = Bytes::from(crate::json::to_vec(&output)?);
-                    drop(lease);
-                    drop(canonical);
-                    request_budget.resize(output.len())?;
-                    Ok::<_, Error>((
-                        metadata,
-                        crate::buffer::BufferChain::from(output),
-                        request_budget,
-                        scope,
-                        stop,
-                        options,
-                    ))
-                })
-                .await
-                .map_err(|_| Error::Protocol("request conversion task failed".into()))??;
+                let (metadata, chain, budget, scope, stop, options) =
+                    tokio::task::spawn_blocking(move || {
+                        let _activity = activity;
+                        let _job = job;
+                        let (metadata, mut canonical, forwarded, conversion) =
+                            decode_conversion_request(
+                                client.as_ref(),
+                                lease.data_mut(),
+                                &config.path,
+                                model_in_path,
+                                policy.as_deref(),
+                                compatible.then_some(upstream.name()),
+                            )?;
+                        canonical.stream = config.stream.unwrap_or(metadata.stream);
+                        canonical.include_usage |= force_upstream_usage;
+                        if let Some(model) = config.upstream_model {
+                            canonical.model = model;
+                        }
+                        let (scope, stop, options) =
+                            prepare(replay_for_job.as_ref(), &mut canonical)?;
+                        let output = finish_conversion(
+                            conversion,
+                            upstream.encode_request(&canonical)?,
+                            forwarded,
+                            shared_credentials,
+                        )?;
+                        let output = Bytes::from(crate::json::to_vec(&output)?);
+                        drop(lease);
+                        drop(canonical);
+                        request_budget.resize(output.len())?;
+                        Ok::<_, Error>((
+                            metadata,
+                            crate::buffer::BufferChain::from(output),
+                            request_budget,
+                            scope,
+                            stop,
+                            options,
+                        ))
+                    })
+                    .await
+                    .map_err(|_| Error::Protocol("request conversion task failed".into()))??;
                 request_budget = budget;
                 local_stop = stop;
                 replay_scope = scope;
                 compat = options;
                 (metadata, chain)
             } else {
-                let (metadata, mut canonical, forwarded) = if route.client.asynchronous() {
-                    let (metadata, canonical) = route
-                        .client
-                        .decode_request_buffer_async(lease.data_mut(), &route.config.path)
-                        .await?;
-                    (metadata, canonical, None)
-                } else {
-                    decode_conversion_request(
-                        route.client.as_ref(),
-                        lease.data_mut(),
-                        &route.config.path,
-                        model_in_path,
-                        route.request_fields.as_deref(),
-                    )?
-                };
+                let (metadata, mut canonical, forwarded, conversion) =
+                    if route.client.asynchronous() {
+                        let (metadata, canonical) = route
+                            .client
+                            .decode_request_buffer_async(lease.data_mut(), &route.config.path)
+                            .await?;
+                        (metadata, canonical, None, Conversion::default())
+                    } else {
+                        decode_conversion_request(
+                            route.client.as_ref(),
+                            lease.data_mut(),
+                            &route.config.path,
+                            model_in_path,
+                            route.request_fields.as_deref(),
+                            compatible.then_some(route.upstream.name()),
+                        )?
+                    };
                 canonical.stream = route.config.stream.unwrap_or(metadata.stream);
                 canonical.include_usage |= force_upstream_usage;
                 if let Some(model) = &route.config.upstream_model {
@@ -2562,13 +2774,14 @@ impl PreparedGateway {
                 } else {
                     route.upstream.encode_request(&canonical)?
                 };
-                let output = merge_forwarded(output, forwarded)?;
+                let output = finish_conversion(conversion, output, forwarded, shared_credentials)?;
                 let mut chain = crate::buffer::BufferChain::default();
                 chain.push(Bytes::from(crate::json::to_vec(&output)?));
                 drop(lease);
                 (metadata, chain)
             }
         } else {
+            let mut conversion = Conversion::default();
             let mut input = filtered_input.take().expect("filtered request JSON");
             let forwarded = route
                 .request_fields
@@ -2598,6 +2811,11 @@ impl PreparedGateway {
                 let mut canonical = if let Some(request) = decoded.take() {
                     request
                 } else {
+                    conversion = Conversion::prepare(
+                        route.client.name(),
+                        compatible.then_some(route.upstream.name()),
+                        &mut input,
+                    )?;
                     route.client.decode_request(input)?
                 };
                 canonical.stream = stream;
@@ -2622,7 +2840,11 @@ impl PreparedGateway {
                     input["stream_options"]["include_usage"] = json!(true);
                 }
                 if !model_in_path {
-                    if let Some(model) = peer_alias.as_ref().map(|alias| alias.remote_id.as_ref()).or(route.config.upstream_model.as_deref()) {
+                    if let Some(model) = peer_alias
+                        .as_ref()
+                        .map(|alias| alias.remote_id.as_ref())
+                        .or(route.config.upstream_model.as_deref())
+                    {
                         input["model"] = json!(model);
                     }
                     if route.config.stream.is_some() {
@@ -2631,7 +2853,7 @@ impl PreparedGateway {
                 }
                 input
             };
-            let output = merge_forwarded(output, forwarded)?;
+            let output = finish_conversion(conversion, output, forwarded, shared_credentials)?;
             let mut chain = crate::buffer::BufferChain::default();
             chain.push(Bytes::from(crate::json::to_vec(&output)?));
             drop(lease);
@@ -2641,18 +2863,32 @@ impl PreparedGateway {
         let model = metadata.model;
         let stream = route.config.stream.unwrap_or(metadata.stream);
         let include_usage = metadata.include_usage;
-        let check_candidates = (stream && !convert && route.reverse_federation.is_some()
-            && route.upstream.name() == "openai" && !life.strict_metering() && !life.byok_active
-            && !life.filters.iter().any(|f| f.needs_billing() || f.needs_sse_events()))
-            .then(|| chat_integrity::candidates(&chain));
+        let check_candidates = (stream
+            && !convert
+            && route.reverse_federation.is_some()
+            && route.upstream.name() == "openai"
+            && !life.strict_metering()
+            && !life.byok_active
+            && !life
+                .filters
+                .iter()
+                .any(|f| f.needs_billing() || f.needs_sse_events()))
+        .then(|| chat_integrity::candidates(&chain));
         #[cfg(feature = "otel")]
         let mut promoted_stream = if stream {
-            let allow_terminal = check_candidates.is_none() && c.observability.otel.performance.stream_usage_terminal
-                && !convert && !life.strict_metering() && !life.byok_active
-                && life.filters.is_empty() && life.access.is_none();
+            let allow_terminal = check_candidates.is_none()
+                && c.observability.otel.performance.stream_usage_terminal
+                && !convert
+                && !life.strict_metering()
+                && !life.byok_active
+                && life.filters.is_empty()
+                && life.access.is_none();
             life.observation.as_mut().is_some_and(|o| {
-                let eligible = allow_terminal && o.usage_enabled
-                    && o.owned.as_ref().is_some_and(|owned| owned.supports_terminal_sse(c.max_event_bytes));
+                let eligible = allow_terminal
+                    && o.usage_enabled
+                    && o.owned
+                        .as_ref()
+                        .is_some_and(|owned| owned.supports_terminal_sse(c.max_event_bytes));
                 !eligible && o.promote_owned()
             })
         } else {
@@ -2674,7 +2910,10 @@ impl PreparedGateway {
             });
         }
         if let Some(o) = &mut life.observation {
-            o.report.upstream_model = peer_alias.as_ref().map(|alias| alias.remote_id.clone()).or_else(|| route.effective_model.clone());
+            o.report.upstream_model = peer_alias
+                .as_ref()
+                .map(|alias| alias.remote_id.clone())
+                .or_else(|| route.effective_model.clone());
             o.report.metering_model = route
                 .metering_model
                 .clone()
@@ -2696,19 +2935,26 @@ impl PreparedGateway {
                 }
             }
         }
-        let output_len = chain.byte_len();
-        if output_len > c.max_request_bytes {
-            return Err(Error::Limit("upstream request bytes"));
-        }
-        request_budget.resize(output_len)?;
         let exchange = client_head.as_ref().map(|(uri, headers)| {
             http_policy::Exchange::new(route, &route.config.client_protocol, uri, headers)
         });
-        let http = exchange
+        let mut http = exchange
             .as_ref()
             .map(|exchange| exchange.request(&route.urls[usize::from(stream)]))
             .transpose()?
             .unwrap_or_default();
+        if let Some(exchange) = &exchange {
+            exchange.prepare(&mut http, &mut chain).await?;
+        }
+        let output_len = chain.byte_len();
+        if output_len > c.max_request_bytes {
+            return Err(Error::Limit("upstream request bytes"));
+        }
+        #[cfg(feature = "protocol-anthropic")]
+        if route.upstream.name() == "anthropic" {
+            http.validate_claude(&chain, route.effective_model.as_deref().unwrap_or(&model))?;
+        }
+        request_budget.resize(output_len)?;
         if let Some(d) = &mut life.deployment {
             d.reserve_tokens(
                 &chain,
@@ -2720,6 +2966,19 @@ impl PreparedGateway {
         if let Some(access) = &mut life.access {
             access.bind_runtime_channel(route.portal_channel.clone());
             if !life.byok_active {
+                let input = self
+                    .verified_input(
+                        &chain,
+                        route.effective_model.as_deref().unwrap_or(&model),
+                        route.upstream.name(),
+                    )
+                    .await?;
+                match access {
+                    RequestTicket::Local(t) => t.verified_input = input,
+                    RequestTicket::Portal(t) => {
+                        t.configure_funding(input, stream.then_some(&route.urls[1]))
+                    }
+                }
                 access.bind_supplier(
                     &route.config.upstream_url,
                     route.effective_model.as_deref().unwrap_or(&model),
@@ -2738,7 +2997,9 @@ impl PreparedGateway {
                 .await?;
         }
         life.ctx.state.advance(Phase::Connecting)?;
-        if route.reverse_federation.is_none() && let Some(access) = &mut life.access {
+        if route.reverse_federation.is_none()
+            && let Some(access) = &mut life.access
+        {
             access.dispatched();
         }
         let protocol = &route.config.upstream_protocol;
@@ -2755,9 +3016,10 @@ impl PreparedGateway {
             c.inference_retry
                 .retry_limit(protocol, self.routing.retry_override(index, &model))
         };
-        let max_retries = life.schedule.as_ref().map_or(max_retries, |s| {
-            max_retries.min((s.max_attempts - 1) as u8)
-        });
+        let max_retries = life
+            .schedule
+            .as_ref()
+            .map_or(max_retries, |s| max_retries.min((s.max_attempts - 1) as u8));
         let (response, winning_route) = match self
             .dispatch_inference(
                 inference_retry::Dispatch {
@@ -2785,6 +3047,12 @@ impl PreparedGateway {
             inference_retry::Outcome::Rejected(response) => return Ok(response),
         };
         let route = winning_route.map_or(route, |i| &self.routes[i]);
+        if let Some(o) = &mut life.observation
+            && route.reverse_federation.is_none()
+            && (!stream || route.urls[0].origin() == route.urls[1].origin())
+        {
+            o.bind_billing(route.billing.as_ref());
+        }
         let http_response = exchange
             .as_ref()
             .map(|exchange| exchange.response(response.status(), response.headers()))
@@ -2823,30 +3091,66 @@ impl PreparedGateway {
             let emit_usage = include_usage || life.strict_metering() || life.byok_active;
             let codecs = if convert {
                 let mut upstream = route.upstream.stream_decoder(c.max_event_bytes);
+                if compatible_response {
+                    upstream =
+                        crate::protocol::compatibility::decoder(upstream, route.upstream.name());
+                }
                 if let Some((session, scope)) = replay.zip(replay_scope) {
-                    upstream = Box::new(gemini_history::Decoder { upstream, session, scope });
+                    upstream = Box::new(gemini_history::Decoder {
+                        upstream,
+                        session,
+                        scope,
+                    });
                 }
                 let decoder: Box<dyn StreamDecoder> = if local_stop.is_empty() {
                     upstream
                 } else {
-                    Box::new(stop_sequences::Decoder { upstream, stop: stop_sequences::StopSequences::new(local_stop) })
+                    Box::new(stop_sequences::Decoder {
+                        upstream,
+                        stop: stop_sequences::StopSequences::new(local_stop),
+                    })
                 };
                 let decoder = if compat.serial_tools || compat.validate_json {
-                    Box::new(response_compat::Decoder::new(decoder, compat, c.max_event_bytes)) as Box<dyn StreamDecoder>
-                } else { decoder };
-                let encoder = route.client.stream_encoder_at(
-                    &model, emit_usage, c.max_event_bytes, crate::integrations::epoch_seconds(),
+                    Box::new(response_compat::Decoder::new(
+                        decoder,
+                        compat.clone(),
+                        c.max_event_bytes,
+                    )) as Box<dyn StreamDecoder>
+                } else {
+                    decoder
+                };
+                let mut encoder = route.client.stream_encoder_at(
+                    &model,
+                    emit_usage,
+                    c.max_event_bytes,
+                    crate::integrations::epoch_seconds(),
                 );
+                encoder.set_response_context(compat.context.clone());
                 let encoder = if compat.legacy_chat {
                     Box::new(response_compat::LegacyEncoder(encoder)) as Box<dyn StreamEncoder>
-                } else { encoder };
+                } else {
+                    encoder
+                };
+                let encoder = if compatible && route.client.name() == "openai-responses" {
+                    Box::new(crate::protocol::compatibility::ResponsesEncoder(
+                        encoder,
+                        route.upstream.name().into(),
+                    )) as Box<dyn StreamEncoder>
+                } else {
+                    encoder
+                };
                 Some((decoder, encoder))
             } else {
                 None
             };
             #[cfg(feature = "otel")]
             if let Some(o) = &mut life.observation
-                && o.owned.as_ref().is_some_and(|owned| owned.eligible_sse_length(response.content_length(), c.max_event_bytes).is_none())
+                && (o.report.billing_preview.is_some()
+                    || o.owned.as_ref().is_some_and(|owned| {
+                        owned
+                            .eligible_sse_length(response.content_length(), c.max_event_bytes)
+                            .is_none()
+                    }))
                 && o.promote_owned()
             {
                 promoted_stream = true;
@@ -2860,20 +3164,39 @@ impl PreparedGateway {
             };
             let life = slot.take().expect("request lifecycle");
             #[cfg(feature = "otel")]
-            let owned_fixed = life.observation.as_ref().and_then(|o| o.owned.as_ref()).and_then(|o|
-                o.eligible_sse_length(response.content_length(), c.max_event_bytes));
+            let owned_fixed = life
+                .observation
+                .as_ref()
+                .and_then(|o| o.owned.as_ref())
+                .and_then(|o| o.eligible_sse_length(response.content_length(), c.max_event_bytes));
             #[cfg(feature = "otel")]
             let stream_body = if let Some(len) = owned_fixed {
-                debug_assert!(codecs.is_none() && life.filters.is_empty() && life.access.is_none() && !life.strict_metering() && !life.byok_active);
+                debug_assert!(
+                    codecs.is_none()
+                        && life.filters.is_empty()
+                        && life.access.is_none()
+                        && !life.strict_metering()
+                        && !life.byok_active
+                );
                 self.fixed_owned_sse_body(response, life, route.upstream.clone(), len)
             } else {
                 self.clone().stream_body(
-                    response, life, codecs, route.config.upstream_protocol.clone(), route.client.clone(), check_candidates,
+                    response,
+                    life,
+                    codecs,
+                    route.config.upstream_protocol.clone(),
+                    route.client.clone(),
+                    check_candidates,
                 )
             };
             #[cfg(not(feature = "otel"))]
             let stream_body = self.clone().stream_body(
-                response, life, codecs, route.config.upstream_protocol.clone(), route.client.clone(), check_candidates,
+                response,
+                life,
+                codecs,
+                route.config.upstream_protocol.clone(),
+                route.client.clone(),
+                check_candidates,
             );
             #[cfg(feature = "otel")]
             let stream_body = if let Some(request) = downstream {
@@ -2914,7 +3237,7 @@ impl PreparedGateway {
                     .any(|f| f.needs_response_json() || f.needs_billing())
                 && response.content_length().is_some()
                 && life.observation.as_mut().is_some_and(|o| {
-                    if !o.usage_enabled {
+                    if !o.usage_enabled || o.report.billing_preview.is_some() {
                         return false;
                     }
                     if let Some(owned) = &mut o.owned {
@@ -2977,6 +3300,12 @@ impl PreparedGateway {
             .await
             .map_err(|_| Error::Timeout("upstream response body"))??;
             // When converting, reuse one parsed provider object for canonical decode + trusted usage.
+            if compatible_response {
+                crate::protocol::compatibility::provider_buffer(
+                    route.upstream.name(),
+                    lease.data_mut(),
+                )?;
+            }
             let mut metered_completion = None;
             let strict_metering = life.strict_metering();
             let meter_in_job = life.wants_usage()
@@ -3088,7 +3417,16 @@ impl PreparedGateway {
                         .encode_response_at(&completion, crate::integrations::epoch_seconds())
                         .map_err(|e| Error::Protocol(e.to_string()))
                         .and_then(|mut value| {
-                            if compat.legacy_chat { response_compat::legacy_chat(&mut value); }
+                            compat.context.apply(&mut value);
+                            if compat.legacy_chat {
+                                response_compat::legacy_chat(&mut value);
+                            }
+                            if compatible {
+                                crate::protocol::compatibility::response(
+                                    &mut value,
+                                    upstream.name(),
+                                );
+                            }
                             crate::json::to_vec(&value).map(Bytes::from)
                         })
                         .and_then(|output| {
@@ -3130,7 +3468,8 @@ impl PreparedGateway {
                             session.complete(scope, &mut completion)?;
                         }
                         if !local_stop.is_empty() {
-                            stop_sequences::StopSequences::new(local_stop).complete(&mut completion);
+                            stop_sequences::StopSequences::new(local_stop)
+                                .complete(&mut completion);
                         }
                         compat.complete(&mut completion)?;
                         completion.model = model;
@@ -3143,7 +3482,16 @@ impl PreparedGateway {
                             )
                         }
                         .map_err(|e| Error::Protocol(e.to_string()))?;
-                        if compat.legacy_chat { response_compat::legacy_chat(&mut converted); }
+                        compat.context.apply(&mut converted);
+                        if compat.legacy_chat {
+                            response_compat::legacy_chat(&mut converted);
+                        }
+                        if compatible {
+                            crate::protocol::compatibility::response(
+                                &mut converted,
+                                route.upstream.name(),
+                            );
+                        }
                         converted
                     } else {
                         let value = crate::json::from_mut_slice(lease.data_mut())
@@ -3229,7 +3577,9 @@ impl PreparedGateway {
         #[cfg(feature = "otel")]
         let trace = if let Some(owned) = observation.as_mut().and_then(|o| o.owned.as_mut()) {
             let identity = owned.begin(&http::Method::POST, &url, &route.config.upstream_protocol);
-            if stream { owned.mark_stream(); }
+            if stream {
+                owned.mark_stream();
+            }
             identity.or(trace)
         } else {
             call.as_ref().and_then(|c| c.trace()).or(trace)
@@ -3237,7 +3587,7 @@ impl PreparedGateway {
         let (client, pool_lease) = self
             .http
             .select(&url, route.pools[usize::from(stream)].as_ref());
-        let route_headers = route.request_headers(credential)?;
+        let (route_headers, selected_key) = route.dispatch_headers(credential)?;
         // Reserve before propagation: four explicit headers, HTTP/1 Host and
         // one vacant slot. HeaderMap::entry reserves BEFORE looking up even an
         // existing Content-Length, so a completely full table still grows.
@@ -3245,7 +3595,10 @@ impl PreparedGateway {
         let mut request = client.post(url).body(output).build().map_err(Error::http)?;
         let headers = request.headers_mut();
         headers.reserve(
-            route_headers.len() + 6 + usize::from(trace.is_some()) + usize::from(correlation.is_some()),
+            route_headers.len()
+                + 6
+                + usize::from(trace.is_some())
+                + usize::from(correlation.is_some()),
         );
         let (length, trace_header) = if let Some(trace) = trace {
             let (length, parent) = trace.header_with_length(output_len as u64);
@@ -3277,6 +3630,9 @@ impl PreparedGateway {
         if let Some(parent) = trace_header {
             headers.append(http::header::HeaderName::from_static("traceparent"), parent);
         }
+        if let Some(RequestTicket::Portal(t)) = access.as_deref() {
+            t.credit_headers(headers)?;
+        }
         let request = append_correlation(client, request, correlation)?;
         let response = if let Some(peer) = &route.reverse_federation {
             let send = peer.send(request, None, || {
@@ -3297,6 +3653,7 @@ impl PreparedGateway {
                     Error::http(error)
                 })?
         };
+        route.observe_credential(selected_key, response.status(), response.headers());
         #[cfg(feature = "otel")]
         if let Some(owned) = observation.as_mut().and_then(|o| o.owned.as_mut()) {
             owned.headers(response.status().as_u16());
@@ -3320,7 +3677,12 @@ impl PreparedGateway {
         let idle = Duration::from_secs(self.config.stream_idle_timeout_secs);
         let lifetime = Duration::from_secs(self.config.max_stream_secs);
         let max_event = self.config.max_event_bytes;
-        let wait_ms = self.config.observability.otel.performance.stream_credit_wait_ms;
+        let wait_ms = self
+            .config
+            .observability
+            .otel
+            .performance
+            .stream_credit_wait_ms;
         frames(async_stream::try_stream! {
             let mut upstream = response.bytes_stream();
             let total = Instant::now() + lifetime;
@@ -3405,7 +3767,8 @@ impl PreparedGateway {
             #[cfg(feature="otel")]
             let terminal_len=life.observation.as_ref().and_then(|o|o.owned.as_ref()).and_then(|o|o.eligible_sse_length(response.content_length(),c.max_event_bytes));
             let mut upstream=response.bytes_stream();
-            let filter_sse=life.filters.iter().any(|f|f.needs_sse_events());
+            let windowed=matches!(life.access.as_ref(),Some(RequestTicket::Portal(t)) if t.windowed());
+            let filter_sse=windowed||life.filters.iter().any(|f|f.needs_sse_events());
             let billing=life.filters.iter().any(|f|f.needs_billing());
             let funded=life.strict_metering()||life.byok_active;
             let observe_only=life.observation.as_ref().is_some_and(|o|o.usage_enabled)&&!funded;
@@ -3432,7 +3795,9 @@ impl PreparedGateway {
             if (parse || observe_only) && let Some(call)=&otel_call {call.prefer_existing_decoder();}
 
             #[cfg(feature="otel")]
-            let mut deferred_usage=if observe_only && !parse {
+            // Deferred OTel reports retain aggregate counters only. Keep the
+            // original provider details for a bound itemized price.
+            let mut deferred_usage=if observe_only && !parse && life.observation.as_ref().is_none_or(|o|o.report.billing_preview.is_none()) {
                 life.observation.as_ref().and_then(|o|o.otel.as_ref()).filter(|o|
                     o.defer_usage(usage_adapter.as_ref().expect("usage adapter").clone(),true,c.max_event_bytes,0)).cloned()
             } else { None };
@@ -3569,6 +3934,12 @@ impl PreparedGateway {
                         }
                         for event in input_events.drain(..){
                             life.upstream_complete=false;
+                            if windowed && event.event.as_deref()==Some("restai.credit") {
+                                if let Some(RequestTicket::Portal(t))=life.access.as_mut(){
+                                    Box::pin(t.advance(&event.data)).await?;
+                                }
+                                continue;
+                            }
                             if let Some(adapter)=&usage_adapter && let Ok(complete)=adapter.observe_stream_usage(&mut observed_record,&event) {life.observe_usage(&observed_record,complete)?;}
                             // Retain raw data only for subscribed hooks. Trusted source
                             // decoding/metering precedes fallible presentation hooks.
@@ -3666,8 +4037,13 @@ fn stream_error_for(error: &Error, adapter: Option<&dyn ProtocolAdapter>) -> Byt
         || json!({"type":"error","error":{"type":"gateway_error","message":message}}),
         |adapter| adapter.stream_error_body(&message),
     );
+    let event = if body.get("type").and_then(serde_json::Value::as_str) == Some("response.failed") {
+        "response.failed"
+    } else {
+        "error"
+    };
     Bytes::from(format!(
-        "event: error\ndata: {}\n\n",
+        "event: {event}\ndata: {}\n\n",
         crate::json::to_string(&body).expect("serializable stream error")
     ))
 }
@@ -3761,7 +4137,10 @@ api_key_env = "ORIGINAL"
         assert_eq!(dynamic.as_ref(), "client-alias");
         assert!(!Arc::ptr_eq(&dynamic, &upstream));
         assert!(!Arc::ptr_eq(&dynamic, &metering));
-        assert_eq!(report_client_model("dynamic", None, None).as_ref(), "dynamic");
+        assert_eq!(
+            report_client_model("dynamic", None, None).as_ref(),
+            "dynamic"
+        );
     }
 
     #[test]
@@ -3794,29 +4173,60 @@ api_key_env = "ORIGINAL"
                 for correlation in [false, true] {
                     let mut headers = http::HeaderMap::new();
                     let route_headers = usize::from(authenticated);
-                    headers.reserve(route_headers + 6 + usize::from(trace) + usize::from(correlation));
-                    for name in ["content-length", "content-type", "accept-encoding", "accept"] {
-                        headers.append(http::header::HeaderName::from_static(name), http::HeaderValue::from_static("value"));
+                    headers
+                        .reserve(route_headers + 6 + usize::from(trace) + usize::from(correlation));
+                    for name in [
+                        "content-length",
+                        "content-type",
+                        "accept-encoding",
+                        "accept",
+                    ] {
+                        headers.append(
+                            http::header::HeaderName::from_static(name),
+                            http::HeaderValue::from_static("value"),
+                        );
                     }
-                    if authenticated { headers.append(header::AUTHORIZATION, http::HeaderValue::from_static("value")); }
-                    if trace { headers.append("traceparent", http::HeaderValue::from_static("value")); }
-                    if correlation { headers.append("x-client-request-id", http::HeaderValue::from_static("value")); }
+                    if authenticated {
+                        headers.append(
+                            header::AUTHORIZATION,
+                            http::HeaderValue::from_static("value"),
+                        );
+                    }
+                    if trace {
+                        headers.append("traceparent", http::HeaderValue::from_static("value"));
+                    }
+                    if correlation {
+                        headers.append(
+                            "x-client-request-id",
+                            http::HeaderValue::from_static("value"),
+                        );
+                    }
                     let before = headers.capacity();
                     let default_lookup = allocation_counter::measure(|| {
-                        headers.entry(header::ACCEPT).or_insert(http::HeaderValue::from_static("*/*"));
+                        headers
+                            .entry(header::ACCEPT)
+                            .or_insert(http::HeaderValue::from_static("*/*"));
                     });
                     assert_eq!(default_lookup.count_total, 0);
                     assert_eq!(headers.capacity(), before);
                     // reqwest clones the map; Vec::clone compacts the entries.
                     let mut wire = headers.clone();
-                    wire.entry(header::HOST).or_insert(http::HeaderValue::from_static("example.test"));
+                    wire.entry(header::HOST)
+                        .or_insert(http::HeaderValue::from_static("example.test"));
                     let before = wire.capacity();
                     let existing_lookup = allocation_counter::measure(|| {
-                        wire.entry(header::CONTENT_LENGTH).or_insert(http::HeaderValue::from_static("0"));
+                        wire.entry(header::CONTENT_LENGTH)
+                            .or_insert(http::HeaderValue::from_static("0"));
                     });
-                    assert_eq!(existing_lookup.count_total, 0, "occupied entry must not rehash a full propagation table");
+                    assert_eq!(
+                        existing_lookup.count_total, 0,
+                        "occupied entry must not rehash a full propagation table"
+                    );
                     assert_eq!(wire.capacity(), before);
-                    assert_eq!(wire.len(), route_headers + 5 + usize::from(trace) + usize::from(correlation));
+                    assert_eq!(
+                        wire.len(),
+                        route_headers + 5 + usize::from(trace) + usize::from(correlation)
+                    );
                     assert_eq!(wire[header::CONTENT_LENGTH], "value");
                 }
             }

@@ -558,3 +558,30 @@ async fn upstream_count_error_keeps_provider_message_and_retry_after() {
     );
     assert_eq!(g.control().status().buffered_body_bytes, 0);
 }
+
+#[cfg(feature = "protocol-anthropic")]
+#[tokio::test]
+async fn messages_count_uses_selected_version_and_beta() {
+    for version in ["2023-06-01", "2026-10-21"] {
+        let server = mock(move |req| async move {
+            assert_eq!(req.uri().path(), "/v1/messages/count_tokens");
+            assert_eq!(req.headers()["anthropic-version"], version);
+            assert_eq!(req.headers()["anthropic-beta"], "example-2026-10-21");
+            Response::new(json_body(json!({"input_tokens":7})))
+        })
+        .await;
+        let g = build(config_for(
+            &format!("{}/v1/messages", server.url),
+            "anthropic",
+        ))
+        .await;
+        let mut req = call("/v1/messages/count_tokens", chat());
+        req.headers_mut()
+            .insert("anthropic-version", version.parse().unwrap());
+        req.headers_mut()
+            .insert("anthropic-beta", "example-2026-10-21".parse().unwrap());
+        let response = g.handle(req).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(value(response).await["input_tokens"], 7);
+    }
+}

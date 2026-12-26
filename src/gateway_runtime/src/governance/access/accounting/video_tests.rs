@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 static TEMP: AtomicU64 = AtomicU64::new(0);
 fn config() -> AccountingConfig {
     AccountingConfig {
+        reconciliation_file: None,
         prewarm_accounts: vec![1],
         journal: std::env::temp_dir().join(format!(
             "restai-video-ledger-{}-{}.jsonl",
@@ -23,6 +24,7 @@ fn config() -> AccountingConfig {
         models: vec![],
         speech_models: vec![],
         video_models: vec![],
+        tariffs: Vec::new(),
         max_video_tasks: 16,
         max_pending: 32,
         batch_records: 32,
@@ -32,6 +34,7 @@ fn config() -> AccountingConfig {
 }
 fn quote() -> VideoQuote {
     VideoPricing {
+        tariff: None,
         model: "m".into(),
         provider: VideoProvider::Openai,
         currency: "USD".into(),
@@ -60,6 +63,8 @@ async fn reserve(a: &Arc<Accounting>) -> video::VideoJob {
         "scope".into(),
         quote(),
         Some(("key".into(), "hash".into())),
+        "legacy",
+        |_| Ok(()),
     )
     .await
     .unwrap()
@@ -232,4 +237,34 @@ async fn process_exit_preserves_video_identity_and_only_releases_proven_old_boot
             .sum::<u64>(),
         60
     );
+}
+
+#[cfg(feature = "postgres-ledger")]
+#[test]
+#[ignore = "requires isolated RESTAI_LEDGER_TEST_URL"]
+fn postgres_ledger_video_submission_and_cross_node_poll_are_exactly_once() {
+    let mut fixture = super::postgres_ledger::TestDb::create();
+    let a = Accounting::start_with(&config(), fixture.db.clone()).unwrap();
+    let b = Accounting::start_with(&config(), fixture.db.clone()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (first, second) = tokio::join!(reserve(&a), reserve(&b));
+        assert_eq!(first.reservation_id, second.reservation_id);
+        let id = &first.reservation_id;
+        let (one, two) = tokio::join!(
+            b.video_observe(id, result("completed", 2)),
+            a.video_observe(id, result("completed", 2))
+        );
+        assert_eq!(one.unwrap().charge_peta.as_deref(), Some("20000000"));
+        assert_eq!(two.unwrap().charge_peta.as_deref(), Some("20000000"));
+        assert!(a.video_observe(id, result("completed", 3)).await.is_err());
+        stop(&a).await;
+        stop(&b).await;
+    });
+    // The competing reservation is acknowledged as unsent.
+    let (spent, held, available, _) = fixture.balances();
+    assert_eq!((spent, held, available), (20, 0, 80));
 }

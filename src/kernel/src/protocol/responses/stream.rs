@@ -1,4 +1,5 @@
 use super::super::adapter::ParsedStreamUsage;
+use super::super::response_support::{token_probs, with_probs};
 use super::super::{Completion, Content, Delta, StopReason, StreamDecoder, StreamEncoder, Usage};
 use crate::{Error, Result, billing::BillingRecord, json::Ref, sse::Event};
 use serde_json::{Value, json};
@@ -36,6 +37,7 @@ struct TrackedPart {
     text_done: bool,
     part_done: bool,
     annotations: Vec<Value>,
+    logprobs: Vec<Value>,
     annotation_events: usize,
 }
 struct TrackedItem {
@@ -63,7 +65,7 @@ impl TrackedItem {
         } else {
             let mut content = Vec::new();
             for part in &self.parts {
-                content.push(part.value.clone());
+                content.push(with_probs(part.value.clone(), part.logprobs.clone())?);
                 if !part.annotations.is_empty() {
                     content.push(Content::Annotations(part.annotations.clone()));
                 }
@@ -113,7 +115,8 @@ impl TrackedItem {
                 return Ok(false);
             }
             for (raw, stored) in parts.iter().zip(&self.parts) {
-                if super::super::media::decode_openai(raw)? != stored.value
+                if super::super::media::decode_output_part(raw)? != stored.value
+                    || token_probs(raw.at("logprobs"))? != stored.logprobs
                     || super::super::media::annotations(raw.at("annotations"))? != stored.annotations
                 {
                     return Ok(false);
@@ -235,17 +238,6 @@ impl StreamDecoder for Decoder {
             if event.event.as_deref().is_some_and(|k| k != kind) {
                 return Err(invalid("Responses SSE event/type mismatch"));
             }
-            if matches!(
-                kind,
-                "response.output_text.delta" | "response.output_text.done"
-            ) && v
-                .get("logprobs")
-                .is_some_and(|p| !p.is_null() && p.as_array().is_none_or(|a| !a.is_empty()))
-            {
-                return Err(Error::Unsupported(
-                    "Responses logprobs require native passthrough".into(),
-                ));
-            }
             let mut out = Vec::new();
             if self.identity.is_none() {
                 if kind != "response.created" {
@@ -334,11 +326,19 @@ impl StreamDecoder for Decoder {
                         text_done: false,
                         part_done: false,
                         annotations: Vec::new(),
+                        logprobs: Vec::new(),
                         annotation_events: 0,
                     });
                 }
                 "response.output_text.delta" | "response.refusal.delta" => {
                     let text = string(v, "delta")?;
+                    let logprobs = token_probs(v.at("logprobs"))?;
+                    if !logprobs.is_empty() {
+                        if kind != "response.output_text.delta" {
+                            return Err(invalid("unexpected refusal logprobs"));
+                        }
+                        self.retain(crate::json::to_vec(&logprobs)?.len())?;
+                    }
                     self.retain(text.len())?;
                     self.content |= !text.is_empty();
                     let p = index(v, "content_index")?;
@@ -353,7 +353,12 @@ impl StreamDecoder for Decoder {
                     match &mut part.value {
                         Content::Text(all) if kind == "response.output_text.delta" => {
                             all.push_str(text);
-                            out.push(Delta::Text(text.into()));
+                            if logprobs.is_empty() {
+                                out.push(Delta::Text(text.into()));
+                            } else {
+                                part.logprobs.extend_from_slice(&logprobs);
+                                out.push(Delta::TextWithLogprobs { text: text.into(), logprobs });
+                            }
                         }
                         Content::Refusal(all) if kind == "response.refusal.delta" => {
                             all.push_str(text);
@@ -372,6 +377,13 @@ impl StreamDecoder for Decoder {
                     if part.text_done || part.part_done {
                         return Err(invalid("duplicate Responses done content"));
                     }
+                    let mut probs = token_probs(v.at("logprobs"))?;
+                    if !probs.is_empty() {
+                        if kind != "response.output_text.done" || !probs.starts_with(&part.logprobs) {
+                            return Err(invalid("Responses output_text.done logprobs mismatch"));
+                        }
+                        probs.drain(..part.logprobs.len());
+                    }
                     let (full, existing, refusal) = match &mut part.value {
                         Content::Text(text) if kind == "response.output_text.done" => (string(v, "text")?, text, false),
                         Content::Refusal(text) if kind == "response.refusal.done" => (string(v, "refusal")?, text, true),
@@ -379,12 +391,21 @@ impl StreamDecoder for Decoder {
                     };
                     let suffix = full.strip_prefix(existing.as_str())
                         .ok_or_else(|| invalid("Responses done content mismatch"))?;
+                    let mut extra = suffix.len();
                     if !suffix.is_empty() {
                         existing.push_str(suffix);
-                        out.push(if refusal { Delta::Refusal(suffix.into()) } else { Delta::Text(suffix.into()) });
+                        if probs.is_empty() {
+                            out.push(if refusal { Delta::Refusal(suffix.into()) } else { Delta::Text(suffix.into()) });
+                        } else {
+                            extra = extra.saturating_add(crate::json::to_vec(&probs)?.len());
+                            part.logprobs.extend_from_slice(&probs);
+                            out.push(Delta::TextWithLogprobs { text: suffix.into(), logprobs: probs });
+                        }
+                    } else if !probs.is_empty() {
+                        return Err(invalid("Responses done probabilities have no corresponding text"));
                     }
                     part.text_done = true;
-                    self.retain(suffix.len())?;
+                    self.retain(extra)?;
                     self.content |= !suffix.is_empty();
                 }
                 "response.output_text.annotation.added" => {
@@ -406,12 +427,15 @@ impl StreamDecoder for Decoder {
                 "response.content_part.done" => {
                     let p = index(v, "content_index")?;
                     let raw = v.at("part");
-                    let content = super::super::media::decode_openai(raw)?;
+                    let content = super::super::media::decode_output_part(raw)?;
+                    let logprobs = token_probs(raw.at("logprobs"))?;
                     let annotations = super::super::media::annotations(raw.at("annotations"))?;
                     self.retain(crate::json::to_vec(&annotations)?.len())?;
                     let part = self.item(v)?.parts.get_mut(p)
                         .ok_or_else(|| invalid("unknown Responses done part"))?;
-                    if part.part_done || !annotations.starts_with(&part.annotations) {
+                    if part.part_done || !annotations.starts_with(&part.annotations)
+                        || logprobs != part.logprobs
+                    {
                         return Err(invalid("Responses content_part.done mismatch"));
                     }
                     let mut extra = 0;
@@ -459,6 +483,7 @@ impl StreamDecoder for Decoder {
                         text_done: false,
                         part_done: false,
                         annotations: Vec::new(),
+                        logprobs: Vec::new(),
                         annotation_events: 0,
                     });
                 }
@@ -608,6 +633,9 @@ impl StreamDecoder for Decoder {
                         super::response::usage(b, r)?;
                         self.final_usage = b.input_tokens.is_some() && b.output_tokens.is_some();
                     }
+                    if let Some(metadata) = c.openai_metadata {
+                        out.push(Delta::OpenaiMetadata(metadata));
+                    }
                     out.extend([Delta::Usage(c.usage), Delta::Finish(c.reason), Delta::End]);
                     self.ended = true;
                 }
@@ -634,8 +662,11 @@ struct Item {
     part: Content,
     args: String,
     annotations: Vec<Value>,
+    logprobs: Vec<Value>,
 }
 pub(super) struct Encoder {
+    context: super::super::ResponseContext,
+    metadata: Option<Box<super::super::OpenaiResponseMetadata>>,
     model: String,
     id: String,
     created: u64,
@@ -658,6 +689,8 @@ impl Encoder {
             model: model.into(),
             id: String::new(),
             created: crate::clock::now(),
+            context: Default::default(),
+            metadata: None,
             max,
             retained: model.len(),
             sequence: 0,
@@ -680,16 +713,30 @@ impl Encoder {
         Ok(())
     }
     fn event(&mut self, kind: &str, mut v: Value) -> Result<Event> {
+        if matches!(
+            kind,
+            "response.output_text.delta" | "response.output_text.done"
+        ) && v.get("logprobs").is_none() {
+            v["logprobs"] = json!([]);
+        }
+        if let Some(response) = v.get_mut("response") {
+            self.context.apply(response);
+        }
         v["type"] = json!(kind);
         v["sequence_number"] = json!(self.sequence);
         self.sequence = self
             .sequence
             .checked_add(1)
             .ok_or(Error::Limit("Responses sequence"))?;
-        Event::json(Some(kind), &v)
+        let event = Event::json(Some(kind), &v)?;
+        Ok(if kind.ends_with(".delta") {
+            self.context.pad_delta(event)
+        } else {
+            event
+        })
     }
     fn response(&self, status: &str, output: Vec<Value>) -> Value {
-        json!({"id":self.id,"object":"response","created_at":self.created,"status":status,"error":null,"incomplete_details":null,"model":self.model,"output":output,"usage":null})
+        json!({"id":self.id,"object":"response","created_at":self.created,"status":status,"error":null,"incomplete_details":null,"model":self.model,"output":output,"usage":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true})
     }
     fn item_value(&self, index: usize, done: bool) -> Result<Value> {
         let item = &self.items[index];
@@ -698,7 +745,7 @@ impl Encoder {
                 json!({"type":"message","id":format!("msg_{}_{}",self.id,index),"status":if done{"completed"}else{"in_progress"},"role":"assistant","content":if done{vec![json!({"type":"refusal","refusal":text})]}else{vec![]}}),
             ),
             Content::Text(text) => Ok(
-                json!({"type":"message","id":format!("msg_{}_{}",self.id,index),"status":if done{"completed"}else{"in_progress"},"role":"assistant","content":if done{vec![json!({"type":"output_text","text":text,"annotations":item.annotations})]}else{vec![]}}),
+                json!({"type":"message","id":format!("msg_{}_{}",self.id,index),"status":if done{"completed"}else{"in_progress"},"role":"assistant","content":if done{vec![json!({"type":"output_text","text":text,"annotations":item.annotations,"logprobs":item.logprobs})]}else{vec![]}}),
             ),
             Content::ToolCall { id, name, .. } => Ok(
                 json!({"type":"function_call","id":format!("fc_{}_{}",self.id,index),"status":if done{"completed"}else{"in_progress"},"call_id":id,"name":name,"arguments":if done{item.args.as_str()}else{""}}),
@@ -727,6 +774,9 @@ impl Encoder {
     }
 }
 impl StreamEncoder for Encoder {
+    fn set_response_context(&mut self, context: super::super::ResponseContext) {
+        self.context = context;
+    }
     fn encode(&mut self, delta: Delta) -> Result<Vec<Event>> {
         if self.ended {
             return Err(invalid("Responses encode after terminal"));
@@ -757,6 +807,7 @@ impl StreamEncoder for Encoder {
                             },
                             args: String::new(),
                             annotations: Vec::new(),
+                            logprobs: Vec::new(),
                         });
                         self.reasoning = Some(index);
                         self.text = None;
@@ -809,10 +860,11 @@ impl StreamEncoder for Encoder {
                 comments: vec![" restai heartbeat".into()],
                 ..Default::default()
             }),
-            delta @ (Delta::Text(_) | Delta::Refusal(_)) => {
-                let (text, refusal) = match delta {
-                    Delta::Text(t) => (t, false),
-                    Delta::Refusal(t) => (t, true),
+            delta @ (Delta::Text(_) | Delta::TextWithLogprobs { .. } | Delta::Refusal(_)) => {
+                let (text, refusal, logprobs) = match delta {
+                    Delta::Text(t) => (t, false, Vec::new()),
+                    Delta::TextWithLogprobs { text, logprobs } => (text, false, logprobs),
+                    Delta::Refusal(t) => (t, true, Vec::new()),
                     _ => unreachable!(),
                 };
                 let kind = if refusal { "refusal" } else { "output_text" };
@@ -837,6 +889,7 @@ impl StreamEncoder for Encoder {
                         },
                         args: String::new(),
                             annotations: Vec::new(),
+                            logprobs: Vec::new(),
                     });
                     if refusal {
                         self.refusal = Some(index);
@@ -857,9 +910,23 @@ impl StreamEncoder for Encoder {
                     _ => unreachable!(),
                 };
                 all.push_str(&text);
-                out.push(self.event(&format!("response.{kind}.delta"),json!({"item_id":format!("msg_{}_{}",self.id,index),"output_index":index,"content_index":0,"delta":text}))?);
+                let mut payload = json!({"item_id":format!("msg_{}_{}",self.id,index),"output_index":index,"content_index":0,"delta":text});
+                if !logprobs.is_empty() {
+                    self.retain(crate::json::to_vec(&logprobs)?.len())?;
+                    self.items[index].logprobs.extend_from_slice(&logprobs);
+                    payload["logprobs"] = Value::Array(logprobs);
+                }
+                out.push(self.event(&format!("response.{kind}.delta"), payload)?);
             }
             Delta::Annotations(annotations) => {
+                if annotations
+                    .iter()
+                    .any(|a| a["type"].as_str().is_some_and(|s| s.ends_with("_location")))
+                {
+                    return Err(Error::Unsupported(
+                        "document citation requires native Messages offsets".into(),
+                    ));
+                }
                 let index = self.text.or_else(|| self.items.iter().rposition(|item| matches!(item.part, Content::Text(_))));
                 if let Some(index) = index {
                     for annotation in annotations {
@@ -894,6 +961,7 @@ impl StreamEncoder for Encoder {
                     },
                     args: String::new(),
                             annotations: Vec::new(),
+                            logprobs: Vec::new(),
                 });
                 out.push(self.event(
                     "response.output_item.added",
@@ -914,6 +982,21 @@ impl StreamEncoder for Encoder {
                     "response.function_call_arguments.delta",
                     json!({"item_id":format!("fc_{}_{}",self.id,i),"output_index":i,"delta":args}),
                 )?);
+            }
+            Delta::OpenaiMetadata(metadata) => {
+                if !self.started {
+                    return Err(invalid("serving metadata before start"));
+                }
+                if let Some(moderation) = &metadata.moderation {
+                    self.retain(crate::json::to_vec(moderation)?.len())?;
+                }
+                let current = self.metadata.get_or_insert_with(Default::default);
+                if metadata.service_tier.is_some() {
+                    current.service_tier = metadata.service_tier;
+                }
+                if metadata.moderation.is_some() {
+                    current.moderation = metadata.moderation;
+                }
             }
             Delta::Usage(usage) => self.usage = usage,
             Delta::Finish(reason) => {
@@ -939,8 +1022,11 @@ impl StreamEncoder for Encoder {
                             let kind = if refusal { "refusal" } else { "output_text" };
                             let mut done = json!({"item_id":format!("msg_{}_{}",self.id,i),"output_index":i,"content_index":0});
                             done[if refusal { "refusal" } else { "text" }] = json!(text);
+                            if !refusal {
+                                done["logprobs"] = json!(self.items[index].logprobs);
+                            }
                             out.push(self.event(&format!("response.{kind}.done"), done)?);
-                            out.push(self.event("response.content_part.done",json!({"item_id":format!("msg_{}_{}",self.id,i),"output_index":i,"content_index":0,"part":if refusal {json!({"type":"refusal","refusal":text})} else {json!({"type":"output_text","text":text,"annotations":self.items[index].annotations})}}))?);
+                            out.push(self.event("response.content_part.done",json!({"item_id":format!("msg_{}_{}",self.id,i),"output_index":i,"content_index":0,"part":if refusal {json!({"type":"refusal","refusal":text})} else {json!({"type":"output_text","text":text,"annotations":self.items[index].annotations,"logprobs":self.items[index].logprobs})}}))?);
                             canonical.push(content);
                         }
                         content @ Content::Reasoning { .. } => {
@@ -984,6 +1070,7 @@ impl StreamEncoder for Encoder {
                     output.push(self.item_value(index, true)?);
                 }
                 let mut response = super::response::encode(&Completion {
+                    openai_metadata: self.metadata.take(),
                     id: self.id.clone(),
                     model: self.model.clone(),
                     content: canonical,
@@ -992,7 +1079,7 @@ impl StreamEncoder for Encoder {
                 })?;
                 response["created_at"] = json!(self.created);
                 response["output"] = json!(output);
-                let kind = if reason == StopReason::Length || reason == StopReason::ContentFilter {
+                let kind = if response["status"] == "incomplete" {
                     "response.incomplete"
                 } else {
                     "response.completed"

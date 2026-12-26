@@ -11,6 +11,11 @@ pub enum Delta {
         usage: Usage,
     },
     Text(String),
+    /// Alternative tokens belong to this exact text segment, never to a later chunk.
+    TextWithLogprobs {
+        text: String,
+        logprobs: Vec<serde_json::Value>,
+    },
     /// Provider annotations carried separately from answer text.
     Annotations(Vec<serde_json::Value>),
     Refusal(String),
@@ -30,6 +35,7 @@ pub enum Delta {
         index: usize,
         json: String,
     },
+    OpenaiMetadata(Box<super::OpenaiResponseMetadata>),
     Usage(Usage),
     Finish(StopReason),
     End,

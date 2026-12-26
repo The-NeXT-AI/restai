@@ -1,0 +1,58 @@
+# Demo tariff and bounds only. Install the SQL schema and create the root first.
+# Build with --features postgres-ledger and provide the three secrets via the host.
+listen = "127.0.0.1:8080"
+workers = 2
+
+[billing_backend]
+type = "postgres"
+url_secret = "RESTAI_LEDGER_URL"
+ledger_id = "example"
+# Per-node target slices. The account below limits total exposure across nodes.
+lease_quanta = 240000
+lease_tokens = 240
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+upstream_protocol = "openai"
+upstream_url = "http://127.0.0.1:9090/v1/chat/completions"
+upstream_model = "demo"
+
+[access]
+pepper_secret = "RESTAI_ACCESS_PEPPER"
+
+[[access.tenants]]
+id = 1
+account_id = 42
+max_reading = 32
+max_inflight = 16
+
+[[access.keys]]
+id = 7
+tenant_id = 1
+secret_ref = "RESTAI_CLIENT_SECRET"
+routes = ["/v1/chat/completions"]
+models = ["demo"]
+
+[access.accounting]
+prewarm_accounts = [42]
+# Persistent, private to this process. Never reuse a local account journal.
+journal = "node-a.pg-outbox"
+
+[[access.accounting.accounts]]
+id = 42
+currency = "USD"
+initial_quanta = 1000000000
+grant_quanta = 10000000
+daily_tokens = 1000000
+
+[[access.accounting.models]]
+model = "demo"
+price_version = 1
+max_input_tokens = 16
+max_output_tokens = 8
+
+[access.accounting.models.pricing]
+currency = "USD"
+input_per_million = "1"
+output_per_million = "1"

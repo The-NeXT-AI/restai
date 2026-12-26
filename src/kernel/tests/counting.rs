@@ -177,3 +177,18 @@ fn local_or_cross_protocol_counting_never_silently_ignores_provider_state_or_med
     .unwrap();
     assert_eq!(native["previous_response_id"], "private");
 }
+
+#[cfg(all(feature = "protocol-openai", feature = "protocol-anthropic"))]
+#[test]
+fn count_projection_matches_default_and_strict_conversion_policy() {
+    let input = json!({"model":"client","messages":[{"role":"user","content":"hello"}],
+        "n":3,"prediction":{"type":"content","content":"secret"},"extension":true});
+    let counted = upstream_request(CountProtocol::Openai, &input, "anthropic", "actual").unwrap();
+    assert_eq!(counted["messages"][0]["content"][0]["text"], "hello");
+    assert_eq!(counted["model"], "actual");
+    assert!(!counted.to_string().contains("secret"));
+    assert!(
+        upstream_request_with_policy(CountProtocol::Openai, &input, "anthropic", "actual", true)
+            .is_err()
+    );
+}

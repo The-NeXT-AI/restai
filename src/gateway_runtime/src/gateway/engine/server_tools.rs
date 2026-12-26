@@ -114,6 +114,8 @@ impl PreparedGateway {
         let timeout_ms = selection.profile.max_run_timeout_ms;
         let request_id = life.ctx.id.to_string();
         let include_usage = request.include_usage;
+        let context =
+            crate::protocol::ResponseContext::new(self.routes[index].client.name(), &request);
         if stream {
             let mut life = slot.take().expect("MCP stream lifecycle");
             // Lazy body polling owns and cancels the entire run; no detached task or unbounded channel.
@@ -136,6 +138,7 @@ impl PreparedGateway {
                 life.ctx.state.advance(Phase::Streaming)?;
                 let route=&self.routes[index];
                 let mut encoder=route.client.stream_encoder_at(&completion.model,include_usage,self.config.max_event_bytes,crate::integrations::epoch_seconds());
+                encoder.set_response_context(context);
                 let mut deltas=vec![Delta::Start{id:completion.id.clone(),model:completion.model.clone(),usage:Usage{output:0,..completion.usage}}];
                 for part in completion.content {match part{Content::Text(t)=>{
                     let limit=(self.config.max_event_bytes/8).clamp(4,16*1024);
@@ -174,6 +177,7 @@ impl PreparedGateway {
             let mut value = self.routes[index]
                 .client
                 .encode_response_at(&completion, crate::integrations::epoch_seconds())?;
+            context.apply(&mut value);
             for filter in &mut life.filters {
                 if filter.needs_response_json() {
                     if filter.asynchronous() {
@@ -259,6 +263,10 @@ impl PreparedGateway {
                         && life.access.as_ref().is_none_or(|a| {
                             let route = &self.routes[target];
                             a.allows_channel(route.authorization_model(&client_model), route.byok)
+                                && a.allows_provider(
+                                    route.authorization_model(&client_model),
+                                    route.portal_channel.as_deref(),
+                                )
                         })
                 };
                 let origin = |target: usize| match self.routes[target]
@@ -364,6 +372,13 @@ impl PreparedGateway {
                     .unwrap_or(&client_model)
                     .into();
                 request.max_tokens = Some(cap);
+                if route.compatible_conversion(self.config.strict_protocol_conversion) {
+                    Conversion::adapt_request(
+                        route.upstream.name(),
+                        &mut request,
+                        route.urls[0].host_str() == Some("api.anthropic.com"),
+                    );
+                }
                 wire = Some(route.upstream.encode_request(&request)?);
             }
             let wire = wire.as_mut().expect("upstream conversation");

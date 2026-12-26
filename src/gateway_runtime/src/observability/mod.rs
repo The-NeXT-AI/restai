@@ -1,5 +1,8 @@
 //! Optional observation, bounded reports and asynchronous file export.
 //! No per-token exporter I/O or additional shared quota work.
+mod billing;
+pub use billing::{BillingBinding, BillingPreview, Estimate};
+pub(crate) use billing::PreparedBilling;
 mod config;
 #[cfg(feature = "otel")]
 pub(crate) mod otel;

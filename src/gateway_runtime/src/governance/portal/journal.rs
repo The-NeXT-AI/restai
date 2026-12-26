@@ -61,6 +61,18 @@ impl Journal {
         }
         let mut pending = HashMap::<String, Delivery>::new();
         let mut order = Vec::new();
+        // A pending delivery may supersede a pre-dispatch intent exactly once.
+        // Never allow a duplicate terminal or a delayed intent to revive an ACK.
+        let mut intents = HashSet::new();
+        let mut acknowledged = HashMap::<String, [u8; 32]>::new();
+        let fingerprint = |d: &Delivery| -> Result<[u8; 32]> {
+            Ok(
+                ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(d)?)
+                    .as_ref()
+                    .try_into()
+                    .expect("SHA256 length"),
+            )
+        };
         let mut reader = BufReader::new(journal.file.try_clone()?);
         let mut line = String::new();
         loop {
@@ -74,9 +86,10 @@ impl Journal {
                     "torn or oversized portal WAL; preserve for recovery".into(),
                 ));
             }
-            match serde_json::from_str::<WalRecord>(&line)
-                .map_err(|_| Error::Config("corrupt portal WAL".into()))?
-            {
+            let entry = serde_json::from_str::<WalRecord>(&line)
+                .map_err(|_| Error::Config("corrupt portal WAL".into()))?;
+            let intent = matches!(&entry, WalRecord::Intent { .. });
+            match entry {
                 WalRecord::Intent { delivery } | WalRecord::Pending { delivery } => {
                     if !matches!(delivery.path.as_str(), "settle" | "returns" | "tasks/bind")
                         || delivery.body["node_id"].as_str() != Some(config.node_id.as_str())
@@ -85,15 +98,39 @@ impl Journal {
                             "portal WAL producer/endpoint mismatch".into(),
                         ));
                     }
-                    if pending
-                        .insert(delivery.id.clone(), delivery.clone())
-                        .is_none()
-                    {
-                        order.push(delivery.id);
+                    if let Some(previous) = acknowledged.get(&delivery.id) {
+                        if !intent && *previous != fingerprint(&delivery)? {
+                            return Err(Error::Config(
+                                "conflicting acknowledged Portal event".into(),
+                            ));
+                        }
+                        continue;
                     }
+                    if let Some(old) = pending.get(&delivery.id) {
+                        if !intents.contains(&delivery.id) && intent {
+                            continue;
+                        }
+                        let transition = intents.contains(&delivery.id) && !intent;
+                        if old.path != delivery.path || (!transition && old.body != delivery.body) {
+                            return Err(Error::Config(
+                                "conflicting Portal delivery identity".into(),
+                            ));
+                        }
+                    } else {
+                        order.push(delivery.id.clone());
+                    }
+                    if intent {
+                        intents.insert(delivery.id.clone());
+                    } else {
+                        intents.remove(&delivery.id);
+                    }
+                    pending.insert(delivery.id.clone(), delivery);
                 }
                 WalRecord::Ack { id } => {
-                    pending.remove(&id);
+                    intents.remove(&id);
+                    if let Some(old) = pending.remove(&id) {
+                        acknowledged.insert(id, fingerprint(&old)?);
+                    }
                 }
             }
         }
@@ -289,6 +326,10 @@ pub(super) fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<(
                 ));
             }
         }
+        // Use one stop snapshot for retirement and termination. If the host
+        // signals stop between these phases we must run another pass before
+        // observing an empty delivery queue as a completed shutdown.
+        let draining = s.stop.load(Acquire);
         let result = (|| -> Result<bool> {
             let mut appended = false;
             let mut confirmations = Vec::new();
@@ -589,7 +630,7 @@ pub(super) fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<(
                 ));
             }
             // Retire only proven free credit. Expiry itself NEVER refunds unresolved credit.
-            if s.stop.load(Acquire) || last_retire.elapsed() >= Duration::from_millis(100) {
+            if draining || last_retire.elapsed() >= Duration::from_millis(100) {
                 let grants = s
                     .grants
                     .lock()
@@ -599,8 +640,10 @@ pub(super) fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<(
                     .cloned()
                     .collect::<Vec<_>>();
                 for g in grants {
-                    if (s.stop.load(Acquire)
+                    if (draining
                         || g.retire.load(Acquire)
+                        || (g.idle_until.is_some_and(|end| end <= Instant::now())
+                            && !g.claimed.load(Acquire))
                         || g.wire.expires_at_ms <= millis())
                         && s.pending.load(Acquire) & PENDING_MASK < s.config.max_pending
                     {
@@ -662,9 +705,9 @@ pub(super) fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<(
             s.healthy.store(false, Release);
             break;
         }
-        if s.stop.load(Acquire) {
+        if draining {
             let start = stop_since.get_or_insert_with(Instant::now);
-            if s.pending.load(Acquire) & PENDING_MASK == 0 {
+            if s.pending.load(Acquire) & PENDING_MASK == 0 && s.grant_slots.load(Acquire) == 0 {
                 break;
             }
             if start.elapsed() > Duration::from_secs(30) {

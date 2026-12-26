@@ -23,25 +23,39 @@ fn fields(input: &Value, allowed: &[&str]) -> Result<()> {
 
 pub(super) fn embed_request(input: &Value, model: &str) -> Result<Value> {
     fields(input, &["model", "input", "encoding_format", "dimensions"])?;
-    if input
-        .get("encoding_format")
-        .is_some_and(|format| format != "float")
+    super::embeddings::encoding(input)?;
+    let texts = match &input["input"] {
+        Value::String(_) => std::slice::from_ref(&input["input"]),
+        Value::Array(values) => values.as_slice(),
+        _ => return Err(invalid("embedding input must contain text")),
+    };
+    if texts.is_empty()
+        || texts
+            .iter()
+            .any(|t| t.as_str().is_none_or(|s| s.trim().is_empty()))
     {
-        return Err(invalid("DashScope retrieval requires float embeddings"));
+        return Err(invalid("embedding text is empty or invalid"));
     }
-    let text = match &input["input"] {
-        Value::String(text) => Some(text.as_str()),
-        Value::Array(values) if values.len() == 1 => values[0].as_str(),
+    let limit = match model {
+        "text-embedding-v1" | "text-embedding-v2" => Some(25),
+        "text-embedding-v3" | "text-embedding-v4" => Some(10),
+        "qwen3.7-text-embedding" | "qwen3.7-text-embedding-flash" => Some(20),
         _ => None,
-    }
-    .ok_or_else(|| {
-        invalid("DashScope multimodal embeddings require exactly one text input; no batch fusion")
-    })?;
-    if text.trim().is_empty() {
-        return Err(invalid("embedding text is empty"));
-    }
-    let mut request = json!({"model":model,"input":{"contents":[{"text":text}]}});
-    if let Some(dimensions) = input.get("dimensions") {
+    };
+    let mut request = if let Some(limit) = limit {
+        if texts.len() > limit {
+            return Err(invalid("DashScope text embedding batch too large"));
+        }
+        json!({"model":model,"input":{"texts":texts}})
+    } else {
+        if texts.len() != 1 {
+            return Err(invalid(
+                "multimodal embeddings require one text, never fuse a batch",
+            ));
+        }
+        json!({"model":model,"input":{"contents":[{"text":texts[0]}]}})
+    };
+    if let Some(dimensions) = input.get("dimensions").filter(|v| !v.is_null()) {
         let dimensions = dimensions
             .as_u64()
             .filter(|n| *n > 0)
@@ -51,23 +65,18 @@ pub(super) fn embed_request(input: &Value, model: &str) -> Result<Value> {
     Ok(request)
 }
 
-pub(super) fn embed_response(value: &Value, model: &str) -> Result<Value> {
-    let vectors = value["output"]["embeddings"]
-        .as_array()
-        .filter(|items| items.len() == 1)
-        .ok_or_else(bad_response)?;
-    let vector = &vectors[0];
-    if vector["index"].as_u64() != Some(0)
-        || vector["embedding"].as_array().is_none_or(|values| {
-            values.is_empty()
-                || values
-                    .iter()
-                    .any(|n| n.as_f64().is_none_or(|f| !f.is_finite()))
-        })
-    {
-        return Err(bad_response());
+pub(super) fn embed_response(value: &Value, model: &str, request: &Value) -> Result<Value> {
+    let vectors = value["output"]["embeddings"].as_array().ok_or_else(bad_response)?;
+    let mut batch = super::embeddings::Batch::new(request, vectors.len())?;
+    for vector in vectors {
+        let index = vector["index"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(bad_response)?;
+        if vector.get("type").is_some_and(|kind| kind != "text") {
+            return Err(bad_response());
+        }
+        batch.insert(index, &vector["embedding"])?;
     }
-    let mut response = json!({"object":"list","model":model,"data":[{"object":"embedding","index":0,"embedding":vector["embedding"]}]});
+    let mut response = json!({"object":"list","model":model});
+    response["data"] = batch.finish()?;
     let mut usage = crate::billing::BillingRecord::default();
     if usage
         .observe_ref("dashscope-embeddings", crate::json::Ref::Compat(value))
@@ -82,8 +91,17 @@ pub(super) fn embed_response(value: &Value, model: &str) -> Result<Value> {
 pub(super) fn rerank_request(input: &Value, model: &str) -> Result<Value> {
     fields(
         input,
-        &["model", "query", "documents", "top_n", "return_documents"],
+        &["model", "query", "documents", "top_n", "return_documents", "priority", "relevant_spans", "max_tokens_per_doc"],
     )?;
+    if !input["priority"].is_null() && input["priority"] != 0 {
+        return Err(Error::Unsupported("Cohere priority requires native scheduling".into()));
+    }
+    if !input["max_tokens_per_doc"].is_null() {
+        return Err(Error::Unsupported("max_tokens_per_doc requires the Cohere tokenizer".into()));
+    }
+    if !input["relevant_spans"].is_null() && input["relevant_spans"] != json!({"enabled":false}) {
+        return Err(Error::Unsupported("relevant_spans requires model attribution".into()));
+    }
     let query = input["query"]
         .as_str()
         .filter(|text| !text.trim().is_empty())
@@ -104,11 +122,13 @@ pub(super) fn rerank_request(input: &Value, model: &str) -> Result<Value> {
     let max = texts.len() as u64;
     let top = input
         .get("top_n")
+        .filter(|n| !n.is_null())
         .map_or(Some(max), Value::as_u64)
-        .filter(|n| (1..=max).contains(n))
-        .ok_or_else(|| invalid("rerank top_n outside document range"))?;
+        .filter(|n| *n > 0)
+        .ok_or_else(|| invalid("rerank top_n must be positive"))?
+        .min(max);
     let mut parameters = json!({"top_n":top});
-    if let Some(value) = input.get("return_documents") {
+    if let Some(value) = input.get("return_documents").filter(|v| !v.is_null()) {
         parameters["return_documents"] = json!(
             value
                 .as_bool()
@@ -142,8 +162,42 @@ pub(super) fn rerank_response(value: &Value, request: &Value) -> Result<Value> {
         }
     }
     let mut response = json!({"results":results});
-    if let Some(tokens) = value["usage"]["input_tokens"].as_u64() {
-        response["meta"] = json!({"billed_units":{"input_tokens":tokens}});
+    if let Some(top) = request["top_n"].as_u64() {
+        response["results"].as_array_mut().unwrap().truncate(usize::try_from(top).unwrap_or(usize::MAX));
+    }
+    for result in response["results"].as_array_mut().unwrap() {
+        if request["return_documents"] == true {
+            let index = result["index"].as_u64().unwrap() as usize;
+            let doc = request["documents"].get(index).ok_or_else(bad_response)?;
+            result["document"] = if doc.is_string() { json!({"text":doc}) } else { doc.clone() };
+        } else {
+            result.as_object_mut().unwrap().remove("document");
+        }
+    }
+    if let Some(id) = value["request_id"].as_str() {
+        response["id"] = json!(id);
+    }
+    let usage = &value["usage"];
+    let input = usage["input_tokens"]
+        .as_u64()
+        .or_else(|| usage["prompt_tokens"].as_u64());
+    let total = usage["total_tokens"].as_u64();
+    if let Some(tokens) = input.or(total) {
+        if total.is_some_and(|n| tokens > n)
+            || usage["input_tokens"]
+                .as_u64()
+                .zip(usage["prompt_tokens"].as_u64())
+                .is_some_and(|(a, b)| a != b)
+        {
+            return Err(bad_response());
+        }
+        // The provider reports token counts, never a Cohere search-unit count.
+        response["meta"]["billed_units"]["input_tokens"] = json!(total.unwrap_or(tokens));
+        // Preserve the original response shape on legacy input_tokens-only APIs.
+        if total.is_some() || usage.get("prompt_tokens").is_some() {
+            response["meta"]["tokens"]["input_tokens"] = json!(tokens);
+            response["restai"]["provider_usage"] = usage.clone();
+        }
     }
     Ok(response)
 }

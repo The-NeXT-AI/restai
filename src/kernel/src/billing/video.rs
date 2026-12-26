@@ -3,6 +3,8 @@
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+mod itemized;
+pub use itemized::{VideoSale, VideoTariff};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,11 +20,14 @@ pub struct VideoRate {
     pub resolution: String,
     /// None means the model fixes audio; Some requires an explicit matching flag.
     pub audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub per_second: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VideoPricing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tariff: Option<Box<VideoTariff>>,
     pub model: String,
     pub provider: VideoProvider,
     pub currency: String,
@@ -40,6 +45,8 @@ pub struct VideoPricing {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VideoQuote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sale: Option<Box<VideoSale>>,
     pub model: String,
     pub provider: VideoProvider,
     pub currency: String,
@@ -60,6 +67,8 @@ pub enum VideoState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VideoResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Box<super::rating::VideoFacts>>,
     /// Full native operation name for Veo, safe single-segment ID for OpenAI.
     pub resource: String,
     pub state: VideoState,
@@ -87,12 +96,7 @@ fn integer(v: &Value) -> Option<u64> {
             .and_then(|s| s.parse().ok())
     })
 }
-fn cost(rate: &str, units: u64) -> Result<u128> {
-    super::pricing::rate(rate)?
-        .checked_mul(1_000_000)
-        .and_then(|r| r.checked_mul(u128::from(units)))
-        .ok_or(Error::Limit("video price overflow"))
-}
+use super::rating::unit_cost as cost;
 impl VideoPricing {
     pub fn validate(&self) -> Result<()> {
         if self.model.is_empty()
@@ -109,6 +113,9 @@ impl VideoPricing {
         {
             return Err(Error::Config("invalid video pricing bounds".into()));
         }
+        if let Some(t) = &self.tariff {
+            t.validate(self)?;
+        }
         for (i, r) in self.rates.iter().enumerate() {
             if r.resolution.is_empty()
                 || r.resolution.len() > 64
@@ -121,7 +128,13 @@ impl VideoPricing {
                     "invalid/duplicate video price dimension".into(),
                 ));
             }
-            cost(&r.per_second, self.max_seconds * u64::from(self.max_videos))?;
+            if self.tariff.is_some() {
+                if !r.per_second.is_empty() {
+                    return Err(invalid());
+                }
+            } else {
+                cost(&r.per_second, self.max_seconds * u64::from(self.max_videos))?;
+            }
         }
         Ok(())
     }
@@ -143,6 +156,13 @@ impl VideoPricing {
             .ok_or_else(invalid)?
             .clone();
         Ok(VideoQuote {
+            sale: self.tariff.as_deref().map(|t| {
+                Box::new(VideoSale {
+                    tariff: t.clone(),
+                    has_reference: false,
+                    input_images: 0,
+                })
+            }),
             model: self.model.clone(),
             provider: self.provider,
             currency: self.currency.clone(),
@@ -155,7 +175,7 @@ impl VideoPricing {
         })
     }
     pub fn quote_request(&self, v: &Value) -> Result<VideoQuote> {
-        match self.provider {
+        let mut quote = match self.provider {
             VideoProvider::Openai => {
                 fields(
                     v,
@@ -209,11 +229,18 @@ impl VideoPricing {
                     audio,
                 )
             }
+        }?;
+        if let Some(sale) = &mut quote.sale {
+            sale.bind(self.provider, v)?;
         }
+        Ok(quote)
     }
 }
 impl VideoQuote {
     pub fn reserved_peta(&self) -> Result<u128> {
+        if let Some(sale) = &self.sale {
+            return sale.reserve(self);
+        }
         cost(
             &self.rate.per_second,
             self.seconds
@@ -221,27 +248,51 @@ impl VideoQuote {
                 .ok_or(Error::Limit("video units overflow"))?,
         )
     }
+    pub(super) fn completed_seconds(&self, r: &VideoResult) -> Result<u64> {
+        let seconds = r.seconds.unwrap_or(self.seconds);
+        if r.state != VideoState::Completed
+            || seconds == 0
+            || seconds > self.seconds
+            || r.count == 0
+            || r.count > self.count
+            || r.resolution
+                .as_ref()
+                .is_some_and(|s| *s != self.rate.resolution)
+            || (self.provider == VideoProvider::Openai
+                && (r.seconds.is_none() || r.resolution.is_none()))
+        {
+            return Err(protocol());
+        }
+        Ok(seconds)
+    }
+
     pub fn charge(&self, r: &VideoResult) -> Result<Option<u128>> {
+        Ok(self.settle(r)?.map(|c| c.peta))
+    }
+
+    pub fn settle(&self, r: &VideoResult) -> Result<Option<super::rating::Charge>> {
+        if let Some(sale) = &self.sale
+            && r.state == VideoState::Completed
+        {
+            return sale.settle(self, r);
+        }
+        Ok(self.legacy_charge(r)?.map(|peta| super::rating::Charge {
+            peta,
+            statement: None,
+        }))
+    }
+
+    fn legacy_charge(&self, r: &VideoResult) -> Result<Option<u128>> {
         match r.state {
             VideoState::Pending => Ok(None),
             VideoState::Failed => Ok(self.refund_failed.then_some(0)),
             VideoState::Completed => {
-                let seconds = r.seconds.unwrap_or(self.seconds);
-                if seconds == 0
-                    || seconds > self.seconds
-                    || r.count == 0
-                    || r.count > self.count
-                    || r.resolution
-                        .as_ref()
-                        .is_some_and(|s| *s != self.rate.resolution)
-                    || (self.provider == VideoProvider::Openai
-                        && (r.seconds.is_none() || r.resolution.is_none()))
-                {
-                    return Err(protocol());
-                }
+                let seconds = self.completed_seconds(r)?;
                 Ok(Some(cost(
                     &self.rate.per_second,
-                    seconds * u64::from(r.count),
+                    seconds
+                        .checked_mul(u64::from(r.count))
+                        .ok_or_else(protocol)?,
                 )?))
             }
         }
@@ -261,6 +312,7 @@ impl VideoResult {
                     _ => return Err(protocol()),
                 };
                 Self {
+                    usage: None,
                     resource: v["id"].as_str().ok_or_else(protocol)?.into(),
                     state,
                     seconds: integer(&v["seconds"]),
@@ -281,6 +333,7 @@ impl VideoResult {
                             return Err(protocol());
                         }
                         Self {
+                            usage: None,
                             resource,
                             state: VideoState::Failed,
                             seconds: None,
@@ -312,6 +365,7 @@ impl VideoResult {
                             return Err(protocol());
                         }
                         Self {
+                            usage: None,
                             resource,
                             state: if samples.is_empty() {
                                 VideoState::Failed
@@ -325,6 +379,7 @@ impl VideoResult {
                     }
                 } else {
                     Self {
+                        usage: None,
                         resource,
                         state: VideoState::Pending,
                         seconds: None,

@@ -7,20 +7,17 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
+    let normalized = super::super::google_fields::normalized(v)?;
+    let v = normalized.as_ref().map(Ref::Compat).unwrap_or(v);
     let mut r = base(v);
-    allowed(
-        v,
-        &[
-            "model",
-            "contents",
-            "systemInstruction",
-            "generationConfig",
-            "tools",
-            "toolConfig",
-            "stream",
-        ],
-    )?;
-    if let Some(sys) = v.get("systemInstruction") {
+    r.generation_options = super::super::generation::decode(v, "gemini")?;
+    allowed(v, super::super::request_fields::GEMINI)?;
+    for key in ["cachedContent", "continuationToken"] {
+        if !v.at(key).is_null() {
+            return Err(unsupported(format!("{key} requires native GenerateContent state")));
+        }
+    }
+    if let Some(sys) = v.get("systemInstruction").filter(|s| !s.is_null()) {
         allowed(sys, &["parts", "role"])?;
         r.messages.push(Message {
             role: "system".into(),
@@ -79,49 +76,34 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             content,
         });
     }
-    if let Some(g) = v.get("generationConfig") {
-        allowed(
-            g,
-            &[
-                "maxOutputTokens",
-                "temperature",
-                "topP",
-                "stopSequences",
-                "candidateCount",
-                "thinkingConfig",
-                "responseMimeType",
-                "responseSchema",
-                "responseJsonSchema",
-            ],
-        )?;
-        if g.get("candidateCount").is_some() && g.at("candidateCount") != 1 {
+    if let Some(g) = v.get("generationConfig").filter(|x| !x.is_null()) {
+        allowed(g, super::super::request_fields::GEMINI_GENERATION)?;
+        for key in ["enableEnhancedCivicAnswers", "enableAffectiveDialog"] {
+            if opt_bool(g, key)? == Some(true) {
+                return Err(unsupported(format!("{key} requires native GenerateContent")));
+            }
+        }
+        if !g.at("mediaResolution").is_null() && g.at("mediaResolution") != "MEDIA_RESOLUTION_UNSPECIFIED"
+            && r.messages.iter().flat_map(|m| &m.content).any(|c| matches!(c, Content::Media(_))) {
+            return Err(unsupported("mediaResolution requires native media processing"));
+        }
+        if !g.at("mediaResolution").is_null() && !matches!(g.at("mediaResolution").as_str(),
+            Some("MEDIA_RESOLUTION_UNSPECIFIED" | "MEDIA_RESOLUTION_LOW" | "MEDIA_RESOLUTION_MEDIUM" | "MEDIA_RESOLUTION_HIGH")) {
+            return Err(Error::Invalid("invalid mediaResolution".into()));
+        }
+        if !g.at("candidateCount").is_null() && g.at("candidateCount") != 1 {
             return Err(unsupported("candidateCount != 1"));
         }
         r.reasoning = super::super::reasoning::decode(g, "gemini", &["thinkingConfig"])?;
-        let old_schema = g.at("responseSchema");
-        let json_schema = g.at("responseJsonSchema");
-        if !old_schema.is_null() && !json_schema.is_null() {
-            return Err(Error::Invalid("specify only one Gemini response schema".into()));
-        }
-        let schema = if json_schema.is_null() { old_schema } else { json_schema };
-        match g.at("responseMimeType").as_str() {
-            Some("application/json") if schema.is_null() => r.output_format = Some(OutputFormat::JsonObject),
-            Some("application/json") => {
-                let mut normalized = schema.to_owned();
-                if json_schema.is_null() { normalize_gemini_schema_types(&mut normalized); }
-                r.output_format = Some(schema_format(Ref::Compat(&normalized), Ref::Compat(&Value::Null))?);
-            }
-            None | Some("text/plain") if schema.is_null() => {}
-            _ => return Err(unsupported("Gemini response MIME type")),
-        }
+        r.output_format = output_format(g)?;
         r.max_tokens = opt_u64(g, "maxOutputTokens")?;
         r.temperature = opt_f64(g, "temperature")?;
         r.top_p = opt_f64(g, "topP")?;
-        if let Some(s) = g.get("stopSequences") {
+        if let Some(s) = g.get("stopSequences").filter(|x| !x.is_null()) {
             r.stop = crate::json::string_vec(s)?;
         }
     }
-    if let Some(tools) = v.get("tools") {
+    if let Some(tools) = v.get("tools").filter(|x| !x.is_null()) {
         for group in tools
             .as_array()
             .ok_or_else(|| Error::Invalid("tools must be array".into()))?
@@ -137,12 +119,13 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
             }
         }
     }
-    if let Some(config) = v.get("toolConfig") {
+    if let Some(config) = v.get("toolConfig").filter(|x| !x.is_null()) {
         allowed(config, &["functionCallingConfig"])?;
         let t = config.at("functionCallingConfig");
         allowed(t, &["mode", "allowedFunctionNames"])?;
         let mode = match t.at("mode").as_str() {
-            Some("AUTO") => "auto",
+            None if t.at("mode").is_null() => "auto",
+            Some("AUTO" | "MODE_UNSPECIFIED") => "auto",
             Some("VALIDATED") => {
                 for tool in &mut r.tools {
                     tool.strict = Some(true);
@@ -259,6 +242,44 @@ pub(super) fn gemini_parts(parts: Array<'_>) -> Result<Vec<Content>> {
         .collect()
 }
 
+fn output_format(g: Ref<'_>) -> Result<Option<OutputFormat>> {
+    if let Some(format) = g.get("responseFormat").filter(|v| !v.is_null()) {
+        if ["responseMimeType", "responseSchema", "responseJsonSchema", "responseModalities"]
+            .iter().any(|k| !g.at(k).is_null())
+        {
+            return Err(Error::Invalid("cannot mix responseFormat and legacy output fields".into()));
+        }
+        allowed(format, &["text"])?;
+        let text = format.at("text");
+        allowed(text, &["mimeType", "schema"])?;
+        let schema = text.at("schema");
+        return match text.at("mimeType").as_str() {
+            Some("APPLICATION_JSON") if schema.is_null() => Ok(Some(OutputFormat::JsonObject)),
+            Some("APPLICATION_JSON") => schema_format(schema, Ref::Compat(&Value::Null)).map(Some),
+            Some("TEXT_PLAIN" | "MIME_TYPE_UNSPECIFIED") if schema.is_null() => Ok(None),
+            None if text.at("mimeType").is_null() && schema.is_null() => Ok(None),
+            _ => Err(unsupported("Gemini responseFormat.text MIME type or schema")),
+        };
+    }
+    let old_schema = g.at("responseSchema");
+    let json_schema = g.at("responseJsonSchema");
+    if !old_schema.is_null() && !json_schema.is_null() {
+        return Err(Error::Invalid("specify only one Gemini response schema".into()));
+    }
+    let schema = if json_schema.is_null() { old_schema } else { json_schema };
+    match g.at("responseMimeType").as_str() {
+        Some("application/json") if schema.is_null() => Ok(Some(OutputFormat::JsonObject)),
+        Some("application/json") => {
+            let mut normalized = schema.to_owned();
+            if json_schema.is_null() { normalize_gemini_schema_types(&mut normalized); }
+            schema_format(Ref::Compat(&normalized), Ref::Compat(&Value::Null)).map(Some)
+        }
+        Some("text/plain") if schema.is_null() => Ok(None),
+        None if g.at("responseMimeType").is_null() && schema.is_null() => Ok(None),
+        _ => Err(unsupported("Gemini response MIME type")),
+    }
+}
+
 pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     let mut v;
     let mut system = Vec::new();
@@ -271,7 +292,9 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         let mut parts = Vec::new();
         for c in &m.content {
             parts.push(match c {
-                Content::Annotations(_) => continue,
+                Content::TextWithLogprobs { .. } => return Err(unsupported("token probabilities require an OpenAI output")),
+                Content::CacheBreakpoint { .. } => return Err(unsupported("prompt_cache_breakpoint requires an OpenAI target")),
+            Content::Annotations(_) => continue,
                 Content::Reasoning {
                     text,
                     signature: None,
@@ -359,7 +382,7 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         }
     }
     if !r.tools.is_empty() {
-        if r.parallel_tool_calls == Some(false) {
+        if r.parallel_tool_calls == Some(false) && !r.tool_choice.as_ref().is_some_and(|c| c == "none") {
             return Err(unsupported("Gemini route cannot enforce the requested tool constraints"));
         }
         v["tools"] = json!([{"functionDeclarations":r.tools.iter().map(|t|
@@ -381,6 +404,7 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     }
 
     super::super::reasoning::encode(&r.reasoning, "gemini", &mut v)?;
+    super::super::generation::write(r, "gemini", &mut v)?;
     Ok(v)
 }
 

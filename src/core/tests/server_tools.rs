@@ -103,7 +103,10 @@ let v:Value=serde_json::from_slice(&req.into_body().collect().await.unwrap().to_
     if o.delay{tokio::time::sleep(Duration::from_secs(60)).await;}
     if o.input_required{json!({"resultType":"input_required","inputRequests":{"approve":{"method":"elicitation/create","params":{}}}})}
     else if o.bad_result{json!({"content":[{"type":"text","text":"broken"}],"structuredContent":{"answer":42},"isError":false})}
-    else{json!({"content":[{"type":"text","text":format!("found {}",v["params"]["arguments"]["q"].as_str().unwrap())}],"structuredContent":{"answer":"found"},"isError":false})}
+    else{json!({"content":[{"type":"text","text":format!("found {}",v["params"]["arguments"]["q"].as_str().unwrap())},
+        {"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="},
+        {"type":"audio","mimeType":"audio/wav","data":"AQID"},
+        {"type":"resource_link","uri":"repo://example/reference","name":"document"}],"structuredContent":{"answer":"found"},"isError":false})}
    },_=>panic!("unexpected MCP method {method}"),
   };
   if !o.legacy && result.get("resultType").is_none(){result["resultType"]=json!("complete");}
@@ -276,13 +279,25 @@ async fn server_tools_json_protocol_matrix_and_per_round_usage() {
             let m = mcp(McpOptions::default()).await;
             let model = model(upstream, ModelOptions::default()).await;
             let g = gateway(&model.server.url, client, upstream, settings(&m.server.url)).await;
-            let (status, bytes) = request(&g, input(client, false)).await;
+            let mut body = input(client, false);
+            if client != upstream {
+                body["private_hint"] = json!("do-not-forward");
+            }
+            let (status, bytes) = request(&g, body).await;
             assert_eq!(
                 status,
                 StatusCode::OK,
                 "{client}->{upstream}: {}",
                 String::from_utf8_lossy(&bytes)
             );
+            assert!(model.seen.lock().unwrap().iter().all(|v| v.get("private_hint").is_none()));
+            let result = model.seen.lock().unwrap()[1].to_string();
+            for marker in ["iVBORw0KGgo=", "audio/wav", "repo://example/reference"] {
+                assert!(
+                    result.contains(marker),
+                    "{client}->{upstream} lost {marker}"
+                );
+            }
             let v: Value = serde_json::from_slice(&bytes).unwrap();
             assert!(
                 bytes
@@ -526,6 +541,13 @@ async fn server_tools_client_cannot_expand_allowlist_or_mix_tools() {
     let mut v = input("openai", false);
     v["tools"] = json!([{"type":"function","function":{"name":"client_tool","description":"client tool","parameters":{"type":"object"}}}]);
     assert_eq!(request(&g, v).await.0, 400);
+    let g = gateway(&model.server.url, "anthropic", "openai", settings(&m.server.url)).await;
+    let mut missing_cap = input("anthropic", false);
+    missing_cap.as_object_mut().unwrap().remove("max_tokens");
+    assert_eq!(request(&g, missing_cap).await.0, 400);
+    let mut hosted = input("anthropic", false);
+    hosted["tools"] = json!([{"type":"web_search_20250305","name":"web_search"}]);
+    assert_eq!(request(&g, hosted).await.0, 400);
     assert!(m.seen.lock().unwrap().is_empty());
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);
 }
@@ -616,8 +638,10 @@ async fn server_tools_requires_explicit_http_private_and_read_only_grants() {
 fn auth_policy(path: Option<std::path::PathBuf>) -> restai_embed::access::AccessConfig {
     use restai_embed::access::*;
     let accounting = path.map(|journal| AccountingConfig {
+        reconciliation_file: None,
         speech_models: vec![],
         video_models: vec![],
+        tariffs: Vec::new(),
         max_video_tasks: 100_000,
         prewarm_accounts: vec![42],
         journal,

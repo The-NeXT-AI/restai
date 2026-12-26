@@ -204,7 +204,14 @@ fn bridged_reasoning_surfaces_as_summary_items_on_a_responses_client() {
         .decode_response(wire.clone())
         .unwrap();
     assert_eq!(again.content, c.content);
-    assert_eq!(again.usage, c.usage);
+    assert_eq!(
+        again.usage,
+        Usage {
+            cached_input: Some(0),
+            reasoning_output: Some(0),
+            ..c.usage
+        }
+    );
 
     // Reasoning history echoed as input items becomes assistant reasoning and
     // re-encodes back to native items (multi-turn round-trip).

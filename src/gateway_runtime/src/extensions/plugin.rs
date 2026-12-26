@@ -195,10 +195,60 @@ pub enum HttpErrorBody {
     UpstreamJson,
 }
 
-/// Synchronous HTTP metadata hooks for chat inference and remote token counts.
-/// The shared policy must be nonblocking. It is called once per dispatched
-/// request/received response and never participates in body or SSE processing.
+/// An optional replacement for a fully encoded inference request. Only a
+/// trusted in-process policy can supply credentials. Destination, proxy and
+/// framing remain under gateway control.
+pub struct PreparedInference {
+    pub body: bytes::Bytes,
+    pub headers: HeaderMap,
+}
+
+/// Per-request observer for raw bytes before decoding, including SSE. Must
+/// not block. Dropped at EOF, error or cancellation.
+pub trait InferenceObserver: Send + Sync {
+    fn headers(&mut self, status: StatusCode, headers: &HeaderMap);
+    fn chunk(&mut self, data: &[u8]);
+}
+
+/// HTTP policy hooks for inference and remote token counts.
 pub trait HttpPolicy: Send + Sync {
+    /// Return false to require strict conversion on this route. The host
+    /// must resolve stateful references before dispatch in either mode.
+    fn compatible_conversion(&self) -> bool {
+        true
+    }
+
+    /// Trusted handshake credentials and application headers only. The gateway
+    /// retains ownership of the URI, upgrade negotiation and transport headers.
+    fn websocket_headers(
+        &self,
+        _context: &HttpContext<'_>,
+        _client_headers: &HeaderMap,
+        _output: &mut HeaderMap,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Runs after conversion, before request limits, accounting and dispatch.
+    /// Only invoked for inference. Keep model and streaming semantics intact.
+    fn prepare_inference<'a>(
+        &'a self,
+        _context: &'a HttpContext<'_>,
+        _client_headers: &'a HeaderMap,
+        _body: &'a crate::buffer::BufferChain,
+    ) -> Option<BoxFuture<'a, Result<PreparedInference>>> {
+        None
+    }
+
+    fn observe_inference(
+        &self,
+        _context: &HttpContext<'_>,
+        _client_headers: &HeaderMap,
+        _body: &crate::buffer::BufferChain,
+    ) -> Option<Box<dyn InferenceObserver>> {
+        None
+    }
+
     /// The query starts with the configured upstream query. Returned headers
     /// overlay adapter defaults, subject to gateway transport and auth rules.
     fn request(

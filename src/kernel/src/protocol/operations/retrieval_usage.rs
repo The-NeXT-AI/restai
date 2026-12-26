@@ -55,18 +55,51 @@ pub fn observe(protocol: &str, previous: &mut BillingRecord, value: Ref<'_>) -> 
             let Some(usage) = member(value, "usage")? else {
                 return Ok(());
             };
-            let Some(input) = member(usage, "input_tokens")? else {
-                return Ok(());
-            };
-            // Do not produce a complete text price when separate media units are present.
-            if usage.as_object().ok_or_else(invalid)?.iter().any(|(k, v)| {
-                !matches!(k, "input_tokens" | "total_tokens" | "text_tokens")
-                    && v.as_u64() != Some(0)
-            }) {
-                return Err(invalid());
+            if let Some(output) = member(value, "output")?
+                && let Some(vectors) = member(output, "embeddings")?
+            {
+                for item in vectors.as_array().ok_or_else(invalid)? {
+                    if member(item, "type")?.is_some_and(|kind| kind != "text") {
+                        return Err(invalid());
+                    }
+                }
             }
-            let input = input.as_u64().ok_or_else(invalid)?;
-            if member(usage, "total_tokens")?.is_some_and(|n| n.as_u64() != Some(input)) {
+            let mut count = None;
+            for key in [
+                "input_tokens",
+                "prompt_tokens",
+                "text_tokens",
+                "total_tokens",
+            ] {
+                if let Some(field) = member(usage, key)? {
+                    let n = field.as_u64().ok_or_else(invalid)?;
+                    if count.replace(n).is_some_and(|previous| previous != n) {
+                        return Err(invalid());
+                    }
+                }
+            }
+            let Some(input) = count else { return Ok(()) };
+            if let Some(details) = member(usage, "input_tokens_details")? {
+                if member(details, "text_tokens")?.is_none_or(|t| t.as_u64() != Some(input))
+                    || details
+                        .as_object()
+                        .ok_or_else(invalid)?
+                        .iter()
+                        .any(|(k, v)| k != "text_tokens" && v.as_u64() != Some(0))
+                {
+                    return Err(invalid());
+                }
+            }
+            if usage.as_object().ok_or_else(invalid)?.iter().any(|(k, v)| {
+                !matches!(
+                    k,
+                    "input_tokens"
+                        | "prompt_tokens"
+                        | "total_tokens"
+                        | "text_tokens"
+                        | "input_tokens_details"
+                ) && v.as_u64() != Some(0)
+            }) {
                 return Err(invalid());
             }
             input
@@ -79,4 +112,38 @@ pub fn observe(protocol: &str, previous: &mut BillingRecord, value: Ref<'_>) -> 
         ..Default::default()
     });
     Ok(())
+}
+
+/// A ranker's billed search units never stand in for tokens (or vice versa).
+/// Reject mixed units and duplicate keys before reducing the native response.
+pub fn rerank(protocol: &str, bytes: &[u8]) -> Result<crate::billing::metering::Measurement> {
+    crate::json::with_slice(bytes, |v| {
+        let units = match protocol {
+            "cohere-rerank" => member(member(v, "meta")?.ok_or_else(invalid)?, "billed_units")?
+                .ok_or_else(invalid)?,
+            "dashscope-rerank" => member(v, "usage")?.ok_or_else(invalid)?,
+            _ => return Err(invalid()),
+        };
+        let mut fields = units.as_object().ok_or_else(invalid)?.iter();
+        let (key, value) = fields.next().ok_or_else(invalid)?;
+        if fields.next().is_some() {
+            return Err(invalid());
+        }
+        let (meter, unit) = match (protocol, key) {
+            ("cohere-rerank", "search_units") => ("rerank.search_units", "search_unit"),
+            ("cohere-rerank", "input_tokens") | ("dashscope-rerank", "total_tokens") => {
+                ("usage.input.tokens", "token")
+            }
+            _ => return Err(invalid()),
+        };
+        Ok(crate::billing::metering::Measurement {
+            meter: meter.into(),
+            unit: unit.into(),
+            quantity: Some(value.as_u64().ok_or_else(invalid)?.to_string()),
+            asset: "request".into(),
+            dimensions: Default::default(),
+            source: "provider".into(),
+            evidence: "provider:rerank-usage".into(),
+        })
+    })
 }

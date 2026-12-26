@@ -9,6 +9,9 @@ impl Ticket {
         model: &str,
         policy: Option<&ModelPolicy>,
     ) -> Result<()> {
+        if self.reservation.is_some() || self.token_hold.is_some() {
+            return Err(Rejection::InvalidRequest.error());
+        }
         if !self.allows_model(model) {
             return Err(Rejection::Forbidden.error());
         }
@@ -44,6 +47,15 @@ impl Ticket {
             if account_config.currency != policy.pricing.currency {
                 return Err(Rejection::Forbidden.error());
             }
+            // A WS policy supplies its own session price. An HTTP tariff can
+            // never authorize, or be used to replay, a WS debit.
+            let model_index = self
+                .snapshot
+                .model_bindings
+                .get(model)
+                .and_then(|b| b.priced)
+                .filter(|&i| self.snapshot.models[i].binding.is_none())
+                .ok_or_else(|| Rejection::Forbidden.error())?;
             let mut reservation = accounting
                 .reserve(
                     account,
@@ -56,12 +68,7 @@ impl Ticket {
             let record = reservation.record_mut();
             record.tenant_id = key.tenant.config.id;
             record.credential_id = key.id;
-            record.model_index =
-                self.snapshot
-                    .model_bindings
-                    .get(model)
-                    .and_then(|b| b.priced)
-                    .ok_or_else(|| Rejection::Forbidden.error())? as u32;
+            record.model_index = model_index as u32;
             record.price_version = policy.price_version;
             record.realtime = Some(Box::new(BillingEvidence {
                 policy: policy.clone(),
@@ -81,6 +88,28 @@ impl Ticket {
         responses: usize,
         complete: bool,
     ) -> Result<()> {
+        if self.invalidated {
+            return Ok(());
+        }
+        if self.final_usage {
+            if self
+                .reservation
+                .as_mut()
+                .and_then(|r| r.record_mut().realtime.as_deref())
+                .is_some_and(|e| {
+                    complete
+                        && e.completed_responses == responses
+                        && &e.observed == usage
+                        && &e.policy == policy
+                })
+            {
+                return Ok(());
+            }
+            self.invalidate_usage();
+            return Err(Error::Protocol(
+                "conflicting terminal realtime usage".into(),
+            ));
+        }
         let input = usage.input.total()?;
         let output = usage.output.total()?;
         let cost = policy.pricing.cost(usage)?;

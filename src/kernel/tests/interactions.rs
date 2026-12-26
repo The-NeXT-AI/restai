@@ -16,6 +16,8 @@ fn adapter() -> protocol::interactions::Adapter {
 }
 fn request() -> GenerateRequest {
     GenerateRequest {
+        openai_options: None,
+        generation_options: Default::default(),
         reasoning: None,
         model: "test".into(),
         messages: vec![Message {
@@ -38,6 +40,7 @@ fn request() -> GenerateRequest {
 }
 fn completion() -> Completion {
     Completion {
+        openai_metadata: None,
         id: "int_1".into(),
         model: "test".into(),
         content: vec![Content::Text("你好".into())],
@@ -165,7 +168,7 @@ fn unsupported_state_agents_reasoning_hosted_tools_and_media_fail_closed_in_conv
         ("store", json!(true)),
         ("agent", json!("research")),
         ("response_format", json!({"type":"json"})),
-        ("generation_config", json!({"thinking_level":"high"})),
+        ("generation_config", json!({"thinking_level":"unknown"})),
         ("tools", json!([{"type":"google_search"}])),
         (
             "input",

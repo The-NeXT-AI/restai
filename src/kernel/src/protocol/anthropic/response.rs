@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
     let mut c = Completion {
+        openai_metadata: None,
         id: v.at("id").as_str().unwrap_or("restai").into(),
         model: v.at("model").as_str().unwrap_or_default().into(),
         content: Vec::new(),
@@ -13,8 +14,17 @@ pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
     };
     c.id = string(v, "id")?;
     c.model = string(v, "model")?;
-    c.content = super::request::anthropic_content(v.at("content"))?;
     c.reason = parse_reason(&string(v, "stop_reason")?)?;
+    if v.at("incomplete_content")
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+        || v.at("stop_details").at("resumption").get("token").is_some()
+    {
+        return Err(Error::Unsupported(
+            "resumable output requires native Anthropic Messages".into(),
+        ));
+    }
+    c.content = super::request::anthropic_content(v.at("content"))?;
     if c.reason == StopReason::ContentFilter {
         for part in &mut c.content {
             if let Content::Text(text) = part {
@@ -36,6 +46,9 @@ fn string(v: Ref<'_>, field: &str) -> Result<String> {
 }
 
 pub(super) fn encode(c: &Completion) -> Result<Value> {
+    if c.openai_metadata.as_ref().is_some_and(|m| m.moderation.is_some()) {
+        return Err(Error::Unsupported("moderation results require an OpenAI client".into()));
+    }
     if c.content
         .iter()
         .any(|part| matches!(part, Content::ToolResult { .. }))
@@ -56,7 +69,11 @@ pub(crate) fn parse_reason(s: &str) -> Result<StopReason> {
     match s {
         "end_turn" => Ok(StopReason::Stop),
         "stop_sequence" => Ok(StopReason::Stop),
-        "max_tokens" | "model_context_window_exceeded" | "pause_turn" => Ok(StopReason::Length),
+        "max_tokens" | "model_context_window_exceeded" => Ok(StopReason::Length),
+        "pause_turn" => Ok(StopReason::PauseTurn),
+        "schema_enforcement_failed" => Err(Error::Protocol(
+            "Claude schema enforcement failed; discard all output and tool calls".into(),
+        )),
         "refusal" => Ok(StopReason::ContentFilter),
         "tool_use" => Ok(StopReason::ToolCalls),
         _ => Err(Error::Unsupported(format!("finish reason {s}"))),
@@ -66,6 +83,12 @@ pub(crate) fn wire_reason(reason: StopReason) -> Result<&'static str> {
     match reason {
         StopReason::Stop => Ok("end_turn"),
         StopReason::Length => Ok("max_tokens"),
+        StopReason::PauseTurn => Ok("pause_turn"),
+        StopReason::MaxMessages | StopReason::Steered | StopReason::ReasoningDeadlineExceeded => {
+            Err(Error::Unsupported(
+                "incomplete reason requires a Responses client".into(),
+            ))
+        }
         StopReason::ToolCalls => Ok("tool_use"),
         StopReason::ContentFilter => Ok("refusal"),
     }

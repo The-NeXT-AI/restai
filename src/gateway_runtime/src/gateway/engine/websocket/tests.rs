@@ -10,6 +10,68 @@ use tokio_tungstenite::{
     tungstenite::handshake::server::{Request as WsRequest, Response as WsResponse},
 };
 static TEMP: AtomicUsize = AtomicUsize::new(0);
+
+#[tokio::test]
+async fn websocket_proxy_auth_and_invalid_upgrade() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    for secure in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://user:pass@{}", listener.local_addr().unwrap());
+        let mut config = Config::default();
+        let uri = if secure {
+            config.upstream_proxy.https = Some(proxy);
+            "wss://socket.invalid/v1/responses"
+        } else {
+            config.upstream_proxy.http = Some(proxy);
+            "ws://socket.invalid/v1/responses"
+        };
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut headers).await.unwrap(), 0);
+            }
+            let response = if secure {
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+            } else {
+                // A proxy cannot turn an unverified 101 into a socket.
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: incorrect\r\n\r\n"
+            };
+            reader
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            headers
+        });
+        let mut request = uri.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", "Bearer origin".parse().unwrap());
+        let result = connect_websocket(request, WebSocketConfig::default(), &config).await;
+        assert!(result.is_err());
+        let headers = tokio::time::timeout(Duration::from_secs(3), peer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(headers.lines().any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("proxy-authorization")
+                    && value.trim() == "Basic dXNlcjpwYXNz"
+            })
+        }));
+        let headers = headers.to_ascii_lowercase();
+        if secure {
+            assert!(headers.starts_with("connect socket.invalid:443 "));
+            assert!(!headers.contains("bearer origin"));
+        } else {
+            assert!(headers.starts_with("get http://socket.invalid/v1/responses "));
+            assert!(headers.contains("\r\nauthorization: bearer origin\r\n"));
+        }
+    }
+}
+
 fn policy(protocol: Protocol) -> ModelPolicy {
     ModelPolicy {
         metered_plan: None,
@@ -170,7 +232,10 @@ fn config(url: &str, protocol: Protocol) -> GatewayConfig {
         filters: vec![],
         portal_models: false,
     });
-    if protocol != Protocol::OpenaiLive {
+    if !matches!(
+        protocol,
+        Protocol::OpenaiLive | Protocol::GeminiLiveInteractions
+    ) {
         c.websocket.models.push(policy(protocol));
     }
     c.stream_idle_timeout_secs = 5;
@@ -201,6 +266,7 @@ fn access(path: PathBuf) -> AccessConfig {
         }],
         token_models: vec![],
         accounting: Some(AccountingConfig {
+            reconciliation_file: None,
             prewarm_accounts: vec![42],
             journal: path,
             accounts: vec![AccountConfig {
@@ -233,6 +299,7 @@ fn access(path: PathBuf) -> AccessConfig {
             }],
             speech_models: vec![],
             video_models: vec![],
+            tariffs: Vec::new(),
             max_video_tasks: 10,
             max_pending: 16,
             batch_records: 8,
@@ -371,7 +438,7 @@ async fn funded_roundtrip(protocol: Protocol, drop_early: bool) -> (Value, PathB
             return;
         }
         match protocol {
-            Protocol::OpenaiLive => unreachable!("Live does not use token accounting"),
+            Protocol::OpenaiLive | Protocol::GeminiLiveInteractions => unreachable!("Live does not use token accounting"),
             Protocol::OpenaiResponsesWs=>send(&mut ws,json!({"type":"response.completed","response":{"id":"response-1","usage":response_usage()}})).await,
             Protocol::OpenaiRealtime=>send(&mut ws,json!({"type":"response.done","response":{"id":"response-1","status":"completed","usage":realtime_usage()}})).await,
             Protocol::GeminiLive=>{
@@ -402,7 +469,9 @@ async fn funded_roundtrip(protocol: Protocol, drop_early: bool) -> (Value, PathB
     let (mut ws, response) = tokio_tungstenite::connect_async(req).await.unwrap();
     assert_eq!(response.status(), 101);
     match protocol {
-        Protocol::OpenaiLive => unreachable!("Live does not use token accounting"),
+        Protocol::OpenaiLive | Protocol::GeminiLiveInteractions => {
+            unreachable!("Live does not use token accounting")
+        }
         Protocol::OpenaiResponsesWs => {
             send(&mut ws, json!({"type":"response.create","input":"hi"})).await
         }
@@ -950,4 +1019,78 @@ fn v3_session_uses_disjoint_modality_plan_and_retains_unknown_on_interruption() 
         .client(&mut json!({"type":"input_audio_buffer.append","audio":"AAAA"}))
         .unwrap();
     assert!(!meter.complete()); // completed response != completed session
+}
+
+#[test]
+fn nonfunded_request_scoped_errors_do_not_end_other_lanes() {
+    let mut responses = Meter::new(Protocol::OpenaiResponsesWs, "model", None, false, false);
+    let mut realtime = Meter::new(Protocol::OpenaiRealtime, "model", None, false, false);
+    let error =
+        json!({"type":"error","error":{"type":"invalid_request_error","message":"bad request"}});
+    realtime.server(&error).unwrap();
+    let mut scoped = error.clone();
+    scoped["stream_id"] = json!("a");
+    responses.server(&scoped).unwrap();
+    responses
+        .server(&json!({"type":"response.completed","stream_id":"b","response":{"id":"r"}}))
+        .unwrap();
+    assert!(responses.server(&error).is_err());
+    assert!(meter(Protocol::OpenaiResponsesWs).server(&scoped).is_err());
+}
+
+#[test]
+fn gemini_background_reasoning_awaits_idle_and_final_snapshot() {
+    let mut m = meter(Protocol::GeminiLive);
+    m.client(&mut json!({"setup":{"model":"models/model"}}))
+        .unwrap();
+    m.client(&mut json!({"clientContent":{"turns":[{"role":"user","parts":[{"text":"hello"}]}],"turnComplete":true}})).unwrap();
+    m.server(&json!({"serverContent":{"interactionStatus":"IN_PROGRESS","turnComplete":true},"usageMetadata":google_usage(10,2)})).unwrap();
+    assert!(!m.complete());
+    m.server(&json!({"serverContent":{"modelTurn":{"parts":[{"text":"answer"}]}}}))
+        .unwrap();
+    m.server(&json!({"serverContent":{"interactionStatus":"IDLE","turnComplete":true}}))
+        .unwrap();
+    assert!(!m.complete());
+    m.server(&json!({"usageMetadata":google_usage(10,5)}))
+        .unwrap();
+    assert!(m.complete());
+    assert_eq!(m.completed, 1);
+    assert_eq!(m.usage.output.audio, 5);
+}
+
+#[test]
+fn live_interactions_requires_a_single_authorized_handshake() {
+    let meter = |tenant| {
+        Meter::new(
+            Protocol::GeminiLiveInteractions,
+            "model",
+            None,
+            false,
+            tenant,
+        )
+    };
+    let mut shared = meter(true);
+    for mut event in [
+        json!({"event_type":"interaction.connect","id":"foreign"}),
+        json!({"event_type":"interaction.create","model":"model","store":true}),
+        json!({"event_type":"interaction.create","model":"other","store":false}),
+        json!({"event_type":"interaction.update","tools":[]}),
+    ] {
+        assert!(shared.client(&mut event).is_err());
+    }
+    shared
+        .client(&mut json!({"event_type":"interaction.create","model":"model","store":false}))
+        .unwrap();
+    shared
+        .client(&mut json!({"event_type":"interaction.update","tools":[]}))
+        .unwrap();
+    assert!(
+        shared
+            .client(&mut json!({"event_type":"interaction.update","model":"other"}))
+            .is_err()
+    );
+    let mut host = meter(false);
+    let mut attach = json!({"event_type":"interaction.connect","id":"session"});
+    host.client(&mut attach).unwrap();
+    assert!(host.client(&mut attach).is_err());
 }

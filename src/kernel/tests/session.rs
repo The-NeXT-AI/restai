@@ -312,3 +312,59 @@ fn responses_client_json_sse_and_native_terminal_are_supported_without_runtime()
     s.push_response(b": heartbeat\n\n").unwrap();
     assert!(s.finish().is_err());
 }
+
+#[test]
+fn compatible_session_preserves_shared_options_and_supports_explicit_strict_mode() {
+    let input = json!({"model":"alias","messages":[{"role":"user","content":"hi","name":"alice"}],
+        "n":4,"vendor_hint":"private","seed":17,"max_output_tokens":64,"temperature":0.25,
+        "presence_penalty":0.75,"frequency_penalty":0.5,"logprobs":true,"top_logprobs":2,
+        "metadata":{"user_id":"id","hint":"shared"},"service_tier":"default"});
+    let bytes = serde_json::to_vec(&input).unwrap();
+    for target in [
+        "gemini",
+        "gemini-interactions",
+        "anthropic",
+        "openai-responses",
+    ] {
+        let mut c = config(target);
+        if target == "gemini-interactions" {
+            c.upstream_url = "https://example.test/v1beta/interactions".into();
+        }
+        let mut session = Session::new(c.clone()).unwrap();
+        let output: Value =
+            serde_json::from_str(&session.prepare_request(&bytes).unwrap().body).unwrap();
+        assert!(!output.to_string().contains("private"));
+        assert!(output.get("n").is_none());
+        match target {
+            "gemini" => {
+                assert_eq!(output["generationConfig"]["maxOutputTokens"], 64);
+                assert_eq!(output["generationConfig"]["seed"], 17);
+                assert_eq!(output["generationConfig"]["presencePenalty"], 0.75);
+                assert_eq!(output["generationConfig"]["frequencyPenalty"], 0.5);
+            }
+            "gemini-interactions" => {
+                assert_eq!(output["generation_config"]["seed"], 17);
+                assert_eq!(output["generation_config"]["max_output_tokens"], 64);
+                assert!(
+                    output["generation_config"]
+                        .get("presence_penalty")
+                        .is_none()
+                );
+            }
+            "anthropic" => {
+                assert_eq!(output["metadata"], json!({"user_id":"id"}));
+                assert_eq!(output["max_tokens"], 64);
+                assert_eq!(output["messages"][0]["content"][0]["text"], "hi");
+                assert_eq!(output["service_tier"], "standard_only");
+            }
+            _ => {
+                assert_eq!(output["metadata"], input["metadata"]);
+                assert_eq!(output["top_logprobs"], 2);
+                assert_eq!(output["max_output_tokens"], 64);
+                assert!(output.get("seed").is_none());
+            }
+        }
+        c.strict_protocol_conversion = true;
+        assert!(Session::new(c).unwrap().prepare_request(&bytes).is_err());
+    }
+}

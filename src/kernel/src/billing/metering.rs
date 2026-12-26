@@ -93,7 +93,9 @@ pub fn mul_div_ceil(a: u128, b: u128, d: u128) -> Result<u128> {
 }
 pub fn unit(meter: &str) -> Option<&'static str> {
     Some(match meter {
-        "text.input.uncached_tokens"
+        "usage.input.tokens"
+        | "usage.output.tokens"
+        | "text.input.uncached_tokens"
         | "text.input.cache_read_tokens"
         | "text.input.cache_write_tokens"
         | "text.output.tokens"
@@ -106,10 +108,16 @@ pub fn unit(meter: &str) -> Option<&'static str> {
         | "video.input.uncached_tokens"
         | "video.input.cache_read_tokens"
         | "video.output.tokens" => "token",
-        "audio.input.duration" | "audio.output.duration" | "video.output.duration" => "millisecond",
+        "audio.input.duration"
+        | "audio.output.duration"
+        | "video.output.duration"
+        | "video.input.duration"
+        | "video.billable.duration" => "millisecond",
         "text.input.characters" => "character",
-        "image.output.count" => "image",
+        "image.output.count" | "image.input.count" => "image",
         "image.output.pixels" => "pixel",
+        "moderation.requests" => "request",
+        "retrieval.search_units" => "search_unit",
         _ => return None,
     })
 }
@@ -125,6 +133,7 @@ fn dimensions(d: &Map<String, Value>) -> Result<()> {
             "width" | "height" => v.as_u64().is_some_and(|n| (1..=65536).contains(&n)),
             "ttlSeconds" => v.as_u64().is_some_and(|n| (1..=31536000).contains(&n)),
             "audio" => v.is_boolean(),
+            "servedModel" => v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256),
             "resolution" | "quality" | "mode" => v.as_str().is_some_and(|s| name(s, 64)),
             _ => false,
         };
@@ -145,14 +154,14 @@ pub struct Measurement {
     pub source: String,
     pub evidence: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Rate {
     pub when: Map<String, Value>,
     pub amount: String,
     pub per: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Component {
     pub id: String,
@@ -168,6 +177,9 @@ pub struct Component {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
+    /// Negotiated adapter limits. The gateway validates them against the selected profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Value>,
     pub schema: u8,
     pub currency: String,
     pub components: Vec<Component>,
@@ -196,6 +208,11 @@ pub struct Budget {
 }
 impl Plan {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with(unit)
+    }
+    // The Portal v3 wire format stays closed. Local-only profiles can reuse
+    // the same arithmetic with a separate, explicitly selected unit registry.
+    pub(super) fn validate_with(&self, resolve: fn(&str) -> Option<&'static str>) -> Result<()> {
         if self.schema != 3
             || !["USD", "CNY"].contains(&self.currency.as_str())
             || self.components.is_empty()
@@ -209,7 +226,7 @@ impl Plan {
             if !name(&c.id, 64)
                 || !ids.insert(&c.id)
                 || !meters.insert(c.meter.as_str())
-                || unit(&c.meter) != Some(c.unit.as_str())
+                || resolve(&c.meter) != Some(c.unit.as_str())
                 || !["request", "asset"].contains(&c.scope.as_str())
                 || !(1..=4096).contains(&c.max_assets)
                 || c.rates.is_empty()
@@ -258,16 +275,34 @@ impl Plan {
         self.bound_unchecked()?;
         Ok(())
     }
-    fn bound_unchecked(&self) -> Result<u128> {
+    pub(super) fn bound_unchecked(&self) -> Result<u128> {
+        self.bound_with_caps(None)
+    }
+    /// Cap raw text lanes independently. Never change the compiled sale price.
+    pub fn text_upper_bound(&self, input: u64, output: u64) -> Result<u128> {
+        self.validate()?;
+        self.bound_with_caps(Some((input, output)))
+    }
+    fn bound_with_caps(&self, caps: Option<(u64, u64)>) -> Result<u128> {
         let mut total = 0u128;
         for c in &self.components {
+            let mut maximum = quantity(&c.maximum)?;
+            if let Some((input, output)) = caps {
+                let raw = match c.meter.as_str() {
+                    "usage.input.tokens"
+                    | "text.input.uncached_tokens"
+                    | "text.input.cache_read_tokens"
+                    | "text.input.cache_write_tokens" => input,
+                    "usage.output.tokens" | "text.output.tokens" => output,
+                    _ => return Err(invalid()),
+                };
+                let quantum = quantity(&c.quantum)?;
+                let rounded = u128::from(raw).div_ceil(quantum) * quantum;
+                maximum = maximum.min(rounded.max(quantity(&c.minimum)?));
+            }
             let mut worst = 0;
             for r in &c.rates {
-                worst = worst.max(mul_div_ceil(
-                    quantity(&c.maximum)?,
-                    peta(&r.amount)?,
-                    quantity(&r.per)?,
-                )?);
+                worst = worst.max(mul_div_ceil(maximum, peta(&r.amount)?, quantity(&r.per)?)?);
             }
             total = total
                 .checked_add(
@@ -320,6 +355,13 @@ impl Plan {
     }
     pub fn rate(&self, values: &[Measurement]) -> Result<(u128, Vec<Line>)> {
         self.validate()?;
+        self.rate_validated(values, unit)
+    }
+    pub(super) fn rate_validated(
+        &self,
+        values: &[Measurement],
+        resolve: fn(&str) -> Option<&'static str>,
+    ) -> Result<(u128, Vec<Line>)> {
         if values.len() > 4096 {
             return Err(invalid());
         }
@@ -327,7 +369,7 @@ impl Plan {
         for v in values {
             if !seen.insert((&v.meter, &v.asset))
                 || !name(&v.asset, 128)
-                || unit(&v.meter) != Some(v.unit.as_str())
+                || resolve(&v.meter) != Some(v.unit.as_str())
                 || !["provider", "gateway"].contains(&v.source.as_str())
                 || v.evidence.is_empty()
                 || v.evidence.len() > 160
@@ -422,6 +464,46 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn text_bounds_cover_block_rounding_minimum_and_each_cache_asset() {
+        let lane = |meter: &str, scope: &str| Component {
+            id: meter.into(),
+            meter: meter.into(),
+            unit: "token".into(),
+            rates: vec![Rate {
+                when: Map::new(),
+                amount: "1".into(),
+                per: "1000000".into(),
+            }],
+            scope: scope.into(),
+            max_assets: 2,
+            quantum: "8".into(),
+            minimum: "16".into(),
+            maximum: "64".into(),
+        };
+        for (input, output) in [
+            ("usage.input.tokens", "usage.output.tokens"),
+            ("text.input.uncached_tokens", "text.output.tokens"),
+        ] {
+            let mut plan = Plan {
+                limits: None,
+                schema: 3,
+                currency: "USD".into(),
+                components: vec![lane(input, "request"), lane(output, "request")],
+            };
+            assert_eq!(plan.text_upper_bound(17, 2).unwrap(), 40_000_000_000);
+            plan.components
+                .push(lane("text.input.cache_write_tokens", "asset"));
+            assert_eq!(plan.text_upper_bound(17, 2).unwrap(), 88_000_000_000);
+            assert_eq!(
+                plan.text_upper_bound(100, 90).unwrap(),
+                plan.upper_bound().unwrap()
+            );
+            plan.components.push(lane("audio.output.tokens", "request"));
+            assert!(plan.text_upper_bound(1, 1).is_err());
+        }
+    }
+
     #[test]
     fn wide_multiplication_is_exact() {
         let a = QLIMIT - 1;

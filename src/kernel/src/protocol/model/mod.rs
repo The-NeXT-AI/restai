@@ -5,6 +5,6 @@ pub(super) mod request;
 mod response;
 pub use delta::Delta;
 pub use request::{Content, GenerateRequest, Message, OutputFormat, Tool};
-pub use response::{Completion, StopReason, Usage};
+pub use response::{Completion, OpenaiResponseMetadata, StopReason, Usage};
 
 pub use media::{Media, MediaKind, MediaSource};

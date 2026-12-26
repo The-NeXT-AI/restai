@@ -201,10 +201,13 @@ impl PreparedGateway {
                 .or(route.effective_model.as_deref())
                 .unwrap_or(&model);
             if !self.metadata_allows(&auth, route, identity)
-                || auth
-                    .portal
-                    .as_ref()
-                    .is_some_and(|t| !t.allows_channel(identity, route.byok))
+                || auth.portal.as_ref().is_some_and(|t| {
+                    !t.allows_channel(identity, route.byok)
+                        || !t.allows_provider(
+                            identity,
+                            route.portal_channel.as_ref().map(|c| c.provider.as_str()),
+                        )
+                })
             {
                 continue;
             }
@@ -222,25 +225,32 @@ impl PreparedGateway {
                 key.authorize(&route.urls[0])?;
             }
             let local = self.tokenizers.get(identity);
-            let remote = if let Some(url) = self.config.token_counting.upstream_urls.get(identity) {
-                Some(reqwest::Url::parse(url).expect("validated count URL"))
-            } else {
-                counting::upstream_url(&route.config.upstream_protocol, &route.urls[0]).ok()
-            }.filter(|url| {
-                // A loopback inference bridge provides no independent tokenizer.
-                // Re-entering this listener's count handler can recurse until
-                // route admission is exhausted, instead of reporting no backend.
-                let listener = self.config.listen;
-                let host = url.host_str().unwrap_or_default();
-                let listener_ip = listener.ip().to_canonical();
-                let own_host = host.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.to_canonical() == listener_ip
-                        || (listener_ip.is_unspecified() && ip.to_canonical().is_loopback()))
-                    || (host == "localhost" && (listener_ip.is_loopback() || listener_ip.is_unspecified()));
-                !(own_host && url.port_or_known_default() == Some(listener.port())
-                    && CountEndpoint::parse(url.path()).is_ok_and(|path| path.is_some()))
-            });
+            let remote =
+                if let Some(url) = self.config.token_counting.upstream_urls.get(identity) {
+                    Some(reqwest::Url::parse(url).expect("validated count URL"))
+                } else {
+                    counting::upstream_url(&route.config.upstream_protocol, &route.urls[0]).ok()
+                }
+                .filter(|url| {
+                    // A loopback inference bridge provides no independent tokenizer.
+                    // Re-entering this listener's count handler can recurse until
+                    // route admission is exhausted, instead of reporting no backend.
+                    let listener = self.config.listen;
+                    let host = url.host_str().unwrap_or_default();
+                    let listener_ip = listener.ip().to_canonical();
+                    let own_host = host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| {
+                            ip.to_canonical() == listener_ip
+                                || (listener_ip.is_unspecified() && ip.to_canonical().is_loopback())
+                        })
+                        || (host == "localhost"
+                            && (listener_ip.is_loopback() || listener_ip.is_unspecified()));
+                    !(own_host
+                        && url.port_or_known_default() == Some(listener.port())
+                        && CountEndpoint::parse(url.path()).is_ok_and(|path| path.is_some()))
+                });
             if local.is_some() || remote.is_some() {
                 selected = Some((target, local, remote));
                 break;
@@ -331,14 +341,15 @@ impl PreparedGateway {
                 ));
             }
             let key = route.byok.then_some(credential.as_ref()).flatten();
-            let exchange = route.http_policy.as_ref().map(|_| {
-                http_policy::Exchange::new(
-                    route,
-                    endpoint.protocol.name(),
-                    &parts.uri,
-                    &parts.headers,
-                )
-            });
+            let exchange = (route.http_policy.is_some() || route.upstream.name() == "anthropic")
+                .then(|| {
+                    http_policy::Exchange::new(
+                        route,
+                        endpoint.protocol.name(),
+                        &parts.uri,
+                        &parts.headers,
+                    )
+                });
             let mut headers = route.request_headers(key)?.into_owned();
             if let Some(exchange) = &exchange {
                 let changes = exchange.request(&url)?;
@@ -356,16 +367,35 @@ impl PreparedGateway {
                 .tasks
                 .enter(crate::integrations::tasks::Kind::Json);
             let protocol = route.config.upstream_protocol.clone();
+            #[cfg(feature = "protocol-anthropic")]
+            let version = headers
+                .get("anthropic-version")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("2023-06-01")
+                .to_owned();
             let max_request = self.config.max_request_bytes;
+            let strict = self.config.strict_protocol_conversion
+                || route
+                    .http_policy
+                    .as_ref()
+                    .is_some_and(|p| !p.compatible_conversion());
             let (output, mut budget, _permit, _scope) = tokio::task::spawn_blocking(move || {
                 let _job = job;
                 let _activity = activity;
-                let output = counting::upstream_request(
+                let output = counting::upstream_request_with_policy(
                     endpoint.protocol,
                     &value,
                     &protocol,
                     &actual_model,
+                    strict,
                 )?;
+                #[cfg(feature = "protocol-anthropic")]
+                if protocol == "anthropic" {
+                    crate::protocol::anthropic::validate_outbound(
+                        crate::json::Ref::Compat(&output),
+                        &version,
+                    )?;
+                }
                 let output = crate::json::to_vec(&output)?;
                 if output.len() > max_request {
                     return Err(Error::Limit("count request expansion"));
@@ -481,4 +511,112 @@ impl PreparedGateway {
                 .expect("static count response"),
         ))
     }
+}
+
+// Only a deployment-verified upper bound may reduce a hold. Estimation
+// endpoints, caller counters and server-side state are never authority.
+fn plain_prompt(v: &serde_json::Value) -> bool {
+    let Some(o) = v.as_object() else { return false };
+    o.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "messages"
+                | "model"
+                | "stream"
+                | "stream_options"
+                | "max_tokens"
+                | "max_completion_tokens"
+                | "temperature"
+                | "top_p"
+                | "stop"
+                | "n"
+                | "system"
+        )
+    }) && o.get("system").is_none_or(|s| s.is_string())
+        && o.get("n").is_none_or(|n| n.as_u64() == Some(1))
+        && o.get("stream_options").is_none_or(|s| {
+            s.as_object()
+                .is_some_and(|o| o.keys().all(|k| k == "include_usage"))
+        })
+        && v["messages"].as_array().is_some_and(|m| {
+            !m.is_empty()
+                && m.iter().all(|msg| {
+                    msg.as_object().is_some_and(|fields| fields.len() == 2)
+                        && matches!(
+                            msg["role"].as_str(),
+                            Some("system" | "user" | "assistant" | "developer")
+                        )
+                        && msg["content"].is_string()
+                })
+        })
+}
+impl PreparedGateway {
+    pub(super) async fn verified_input(
+        &self,
+        chain: &crate::buffer::BufferChain,
+        model: &str,
+        protocol: &str,
+    ) -> Result<Option<u64>> {
+        let config = &self.config.token_counting;
+        let margin = config.verified_input_margin.get(model).copied();
+        let bytes = config.verified_byte_overhead.get(model).copied();
+        if margin.is_none() && bytes.is_none() {
+            return Ok(None);
+        }
+        let protocol = match protocol {
+            "openai" => counting::CountProtocol::Openai,
+            "anthropic" => counting::CountProtocol::Anthropic,
+            _ => return Ok(None),
+        };
+        let body = crate::access::inspect_chain(chain, |v| {
+            crate::json::validate_unique(v)?;
+            Ok(v.to_owned())
+        })?;
+        if !plain_prompt(&body) {
+            return Ok(None);
+        }
+        if let Some(overhead) = bytes {
+            return Ok((chain.byte_len() as u64).checked_add(overhead));
+        }
+        let Some(tokenizer) = self.tokenizers.get(model) else {
+            return Ok(None);
+        };
+        let permit = self
+            .resources
+            .json_jobs
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Busy)?;
+        let limit = config.max_render_bytes;
+        let model = model.to_owned();
+        let count = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            tokenizer.count(protocol, &body, &model, limit)
+        })
+        .await
+        .map_err(|_| Error::Busy)?;
+        Ok(count
+            .ok()
+            .and_then(|n| n.checked_add(margin?))
+            .filter(|&n| n > 0))
+    }
+}
+
+#[test]
+fn funding_only_uses_closed_text_prompts() {
+    let mut body = serde_json::json!({"messages":[{"role":"user","content":"hello"}]});
+    assert!(plain_prompt(&body));
+    for field in [
+        "tools",
+        "previous_response_id",
+        "usage",
+        "input_tokens",
+        "attachments",
+    ] {
+        body[field] = serde_json::json!(1);
+        assert!(!plain_prompt(&body));
+        body.as_object_mut().unwrap().remove(field);
+    }
+    body["messages"][0]["content"] = serde_json::json!([{"type":"image_url"}]);
+    assert!(!plain_prompt(&body));
 }

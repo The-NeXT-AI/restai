@@ -208,6 +208,8 @@ pub fn inspect_metered(
     stream: bool,
     effective_model: &str,
 ) -> Result<MeteredRequest> {
+    let normalized = if protocol == "gemini" { super::google_fields::normalized(v)? } else { None };
+    let v = normalized.as_ref().map(Ref::Compat).unwrap_or(v);
     let cap: Option<u64>;
     let model_matches;
     match protocol {
@@ -226,6 +228,14 @@ pub fn inspect_metered(
                     "stop",
                     "user",
                     "seed",
+                    "logprobs",
+                    "top_logprobs",
+                    "frequency_penalty",
+                    "presence_penalty",
+                    "metadata",
+                    "safety_identifier",
+                    "store",
+                    "modalities",
                     "n",
                     "tools",
                     "tool_choice",
@@ -240,6 +250,8 @@ pub fn inspect_metered(
                     "reasoning",
                 ],
             )?;
+            super::generation::decode(v, "openai")?;
+            super::request_support::openai_options(v)?;
             super::request_support::decode_format(v.at("response_format"), true)?;
             super::request_support::verbosity(v.at("verbosity"))?;
             super::request_support::opt_bool(v, "parallel_tool_calls")?;
@@ -271,7 +283,7 @@ pub fn inspect_metered(
                 ));
             }
             if let Some(opts) = v.get("stream_options") {
-                fields(opts, &["include_usage"])?;
+                fields(opts, &["include_usage", "include_obfuscation"])?;
                 if opts.get("include_usage").is_some_and(|v| !v.is_boolean()) {
                     return Err(invalid(
                         "metered chat completions \"stream_options.include_usage\" must be boolean",
@@ -495,6 +507,10 @@ pub fn inspect_metered(
                     "contents",
                     "systemInstruction",
                     "generationConfig",
+                    "safetySettings",
+                    "labels",
+                    "cacheControl",
+                    "store",
                     "tools",
                     "toolConfig",
                     "stream",
@@ -510,6 +526,11 @@ pub fn inspect_metered(
                     "maxOutputTokens",
                     "temperature",
                     "topP",
+                    "topK",
+                    "frequencyPenalty",
+                    "presencePenalty",
+                    "seed",
+                    "responseModalities",
                     "stopSequences",
                     "candidateCount",
                     "thinkingConfig",
@@ -518,6 +539,7 @@ pub fn inspect_metered(
                     "responseJsonSchema",
                 ],
             )?;
+            super::generation::decode(v, "gemini")?;
             super::reasoning::decode(g, "gemini", &["thinkingConfig"])?;
             let legacy_schema = g.at("responseSchema");
             let json_schema = g.at("responseJsonSchema");
@@ -623,6 +645,7 @@ pub fn inspect_modalities(
 ) -> Result<MeteredRequest> {
     use serde_json::{Value, json};
     let mut copy = serde_json::to_value(v)?;
+    if protocol == "gemini" { super::normalize_generate_content(&mut copy)?; }
     let bad = || invalid("unsupported v3 modality request");
     let inline = |v: &Value| {
         v.as_str().is_some_and(|s| {

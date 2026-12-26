@@ -63,20 +63,10 @@ fn parts(v: Ref<'_>) -> Result<Vec<Content>> {
         .collect()
 }
 pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
-    allowed(
-        v,
-        &[
-            "model",
-            "input",
-            "system_instruction",
-            "generation_config",
-            "response_format",
-            "tools",
-            "stream",
-            "store",
-            "background",
-        ],
-    )?;
+    allowed(v, super::super::request_fields::INTERACTIONS)?;
+    if !v.at("previous_interaction_id").is_null() {
+        return Err(unsupported("previous_interaction_id requires native Interactions"));
+    }
     for key in ["store", "background"] {
         if let Some(flag) = v.get(key) {
             if !flag.is_boolean() {
@@ -90,9 +80,10 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
         }
     }
     let mut r = base(v);
+    r.generation_options = super::super::generation::decode(v, "gemini-interactions")?;
     r.model = metadata(v)?.model;
     r.include_usage = true;
-    if let Some(s) = v.get("system_instruction") {
+    if let Some(s) = v.get("system_instruction").filter(|x| !x.is_null()) {
         r.messages.push(Message {
             role: "system".into(),
             content: vec![Content::Text(
@@ -181,17 +172,9 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
     }
     let mut tool_subset = None;
     let mut strict_tools = false;
-    if let Some(g) = v.get("generation_config") {
-        allowed(
-            g,
-            &[
-                "max_output_tokens",
-                "temperature",
-                "top_p",
-                "stop_sequences",
-                "tool_choice",
-            ],
-        )?;
+    if let Some(g) = v.get("generation_config").filter(|x| !x.is_null()) {
+        allowed(g, super::super::request_fields::INTERACTIONS_GENERATION)?;
+        r.reasoning = super::super::reasoning::interactions(g)?;
         r.max_tokens = opt_u64(g, "max_output_tokens")?;
         r.temperature = opt_f64(g, "temperature")?;
         r.top_p = opt_f64(g, "top_p")?;
@@ -221,18 +204,24 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
         }
     }
     if let Some(format) = v.get("response_format").filter(|f| !f.is_null()) {
-        allowed(format, &["type", "mime_type", "schema"])?;
-        match (format.at("type").as_str(), format.at("mime_type").as_str()) {
-            (Some("text"), Some("application/json")) => {
-                r.output_format = Some(if let Some(schema) = format.get("schema") {
-                    schema_format(schema, Ref::Compat(&Value::Null))?
-                } else { OutputFormat::JsonObject });
+        let format = if let Some(list) = format.as_array() {
+            if list.len() != 1 {
+                return Err(unsupported("expected a single text response format"));
             }
-            (Some("text"), Some("text/plain")) if format.get("schema").is_none() => {}
-            _ => return Err(unsupported("Interactions response format")),
+            list.iter().next().unwrap()
+        } else { format };
+        if !v.at("response_mime_type").is_null() || !v.at("response_modalities").is_null() {
+            return Err(Error::Invalid("cannot mix response_format with legacy output fields".into()));
         }
+        allowed(format, &["type", "mime_type", "schema"])?;
+        if format.at("type") != "text" {
+            return Err(unsupported("Interactions response format"));
+        }
+        r.output_format = text_format(format.at("mime_type"), format.at("schema"))?;
+    } else {
+        r.output_format = text_format(v.at("response_mime_type"), Ref::Compat(&Value::Null))?;
     }
-    if let Some(tools) = v.get("tools") {
+    if let Some(tools) = v.get("tools").filter(|x| !x.is_null()) {
         for t in tools
             .as_array()
             .ok_or_else(|| Error::Invalid("tools must be array".into()))?
@@ -259,12 +248,17 @@ pub(super) fn decode(v: Ref<'_>) -> Result<GenerateRequest> {
     }
     validate(r, v)
 }
-pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
-    if r.reasoning.is_some() {
-        return Err(unsupported(
-            "reasoning controls require native Interactions",
-        ));
+fn text_format(mime: Ref<'_>, schema: Ref<'_>) -> Result<Option<OutputFormat>> {
+    match mime.as_str() {
+        Some("application/json") if schema.is_null() => Ok(Some(OutputFormat::JsonObject)),
+        Some("application/json") => schema_format(schema, Ref::Compat(&Value::Null)).map(Some),
+        Some("text/plain") if schema.is_null() => Ok(None),
+        None if mime.is_null() && schema.is_null() => Ok(None),
+        _ => Err(unsupported("Interactions text MIME type or schema")),
     }
+}
+
+pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
     let mut input = Vec::new();
     let mut system = Vec::new();
     for m in &r.messages {
@@ -292,7 +286,8 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         };
         for c in &m.content {
             match c {
-                Content::Annotations(_) => continue,
+                Content::CacheBreakpoint { .. } => return Err(unsupported("prompt_cache_breakpoint requires an OpenAI target")),
+            Content::Annotations(_) => continue,
                 Content::Text(t) => parts.push(json!({"type":"text","text":t})),
                 Content::Media(m) if m.detail.is_none() && m.filename.is_none() && !m.mime_type.is_empty() => {
                     let kind = match m.kind {
@@ -394,10 +389,12 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
         }
     }
     if !r.tools.is_empty() {
-        if r.parallel_tool_calls == Some(false) {
+        if r.parallel_tool_calls == Some(false) && !r.tool_choice.as_ref().is_some_and(|c| c == "none") {
             return Err(unsupported("Interactions route cannot enforce the requested tool constraints"));
         }
         v["tools"] = json!(r.tools.iter().map(|t| json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters})).collect::<Vec<_>>());
     }
+    super::super::reasoning::encode(&r.reasoning, "gemini-interactions", &mut v)?;
+    super::super::generation::write(r, "gemini-interactions", &mut v)?;
     Ok(v)
 }

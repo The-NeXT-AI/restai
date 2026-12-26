@@ -1,13 +1,13 @@
-use super::{Format, Operation, Spec, dashscope_retrieval};
+use super::{Format, Operation, Spec, dashscope_retrieval, image_options};
 use crate::{
     Error, Result,
     protocol::{Media, MediaKind, MediaSource},
 };
 use serde_json::{Value, json};
-fn unsupported(s: &str) -> Error {
+pub(super) fn unsupported(s: &str) -> Error {
     Error::Unsupported(s.into())
 }
-fn fields(v: &Value, keys: &[&str]) -> Result<()> {
+pub(super) fn fields(v: &Value, keys: &[&str]) -> Result<()> {
     let object = v
         .as_object()
         .ok_or_else(|| Error::Invalid("operation JSON must be object".into()))?;
@@ -20,7 +20,7 @@ fn fields(v: &Value, keys: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-fn text(v: &Value, key: &str) -> Result<String> {
+pub(super) fn text(v: &Value, key: &str) -> Result<String> {
     v[key]
         .as_str()
         .map(str::to_owned)
@@ -63,6 +63,96 @@ fn prompt(v: &Value, format: Format) -> Result<String> {
         _ => Err(unsupported("operation prompt format")),
     }
 }
+fn edit_request(v: &Value, source: Format, model: &str) -> Result<Value> {
+    const LIMIT: usize = 16;
+    if source == Format::Openai {
+        fields(
+            v,
+            &[
+                "model",
+                "prompt",
+                "images",
+                "n",
+                "size",
+                "response_format",
+                "stream",
+                "background", "output_format", "partial_images", "store",
+                "quality", "moderation",
+            ],
+        )?;
+        image_options::check_defaults(v, true)?;
+        if v.get("response_format").is_some_and(|f| !f.is_null() && f != "b64_json") {
+            return Err(unsupported("image edits require inline results"));
+        }
+        let config = image_options::to_google(v, model, true)?;
+        let images = v["images"]
+            .as_array()
+            .filter(|a| (1..=LIMIT).contains(&a.len()))
+            .ok_or_else(|| Error::Invalid("expected 1..=16 edit images".into()))?;
+        let mut parts = Vec::with_capacity(images.len() + 1);
+        for image in images {
+            fields(image, &["image_url"])?;
+            let uri = text(image, "image_url")?;
+            let media = Media::url(MediaKind::Image, &uri, "")?;
+            if !matches!(media.source, MediaSource::Base64 { .. }) {
+                return Err(unsupported(
+                    "image edit conversion accepts inline data only",
+                ));
+            }
+            parts.push(crate::protocol::media::encode_gemini(&media)?);
+        }
+        parts.push(json!({"text":text(v,"prompt")?}));
+        return Ok(
+            json!({"contents":[{"role":"user","parts":parts}],"generationConfig":config}),
+        );
+    }
+    fields(v, &["contents", "generationConfig", "model"])?;
+    let mut body = image_options::from_google(v, model, Format::Openai, true)?;
+    let items = v["contents"]
+        .as_array()
+        .filter(|a| a.len() == 1)
+        .ok_or_else(|| unsupported("expected one image edit turn"))?;
+    let item = &items[0];
+    fields(item, &["role", "parts"])?;
+    if item.get("role").is_some_and(|r| r != "user") {
+        return Err(unsupported("expected a user image edit turn"));
+    }
+    let parts = item["parts"]
+        .as_array()
+        .filter(|a| (2..=LIMIT + 1).contains(&a.len()))
+        .ok_or_else(|| unsupported("expected images and one edit prompt"))?;
+    let mut prompt = None;
+    let mut images = Vec::with_capacity(parts.len() - 1);
+    for part in parts {
+        if part.get("text").is_some() {
+            fields(part, &["text"])?;
+            if prompt.replace(text(part, "text")?).is_some() {
+                return Err(unsupported("cannot merge interleaved edit prompts"));
+            }
+            continue;
+        }
+        fields(part, &["inlineData"])?;
+        let crate::protocol::Content::Media(media) =
+            crate::protocol::media::decode_gemini(crate::json::Ref::Compat(part))?
+        else {
+            return Err(unsupported("expected inline edit image"));
+        };
+        if media.kind != MediaKind::Image
+            || !matches!(
+                media.mime_type.as_str(),
+                "image/png" | "image/jpeg" | "image/webp"
+            )
+        {
+            return Err(unsupported("OpenAI edit image format"));
+        }
+        images.push(json!({"image_url":media.data_url()?}));
+    }
+    body["model"] = json!(model);
+    body["images"] = Value::Array(images);
+    body["prompt"] = Value::String(prompt.ok_or_else(|| unsupported("edit prompt required"))?);
+    Ok(body)
+}
+
 pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) -> Result<Value> {
     if !v.is_object() {
         return Err(Error::Invalid(
@@ -74,12 +164,25 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
             "endpoint operations are not semantically interchangeable",
         ));
     }
+    if target.operation == Operation::ImageTask {
+        return super::image_task::encode(target.name, v);
+    }
+    if matches!(target.operation, Operation::WebSearch | Operation::WebFetch) {
+        return super::web_tools::encode(target.operation, v);
+    }
     if source.format == target.format {
         let mut v = v.clone();
         if target.model_in_body() {
             v["model"] = json!(model);
         }
         return Ok(v);
+    }
+    let normalized = if source.format == Format::Gemini {
+        super::super::google_fields::normalized(crate::json::Ref::Compat(v))?
+    } else { None };
+    let v = normalized.as_ref().unwrap_or(v);
+    if source.operation == Operation::ImageEdit || target.operation == Operation::ImageEdit {
+        return edit_request(v, source.format, model);
     }
     match source.operation {
         Operation::Embeddings if target.format == Format::Dashscope => {
@@ -89,17 +192,21 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
             dashscope_retrieval::rerank_request(v, model)
         }
         Operation::ImageGenerate => {
+            let mut google_options = None;
             if source.format == Format::Openai {
-                fields(v, &["model", "prompt", "n", "size", "response_format"])?;
-                if !matches!(v["response_format"].as_str(), Some("url" | "b64_json")) {
-                    return Err(unsupported(
-                        "cross-provider images require explicit response_format",
-                    ));
+                fields(v, &["model", "prompt", "n", "size", "response_format", "output_format",
+                    "quality", "moderation", "partial_images", "stream", "background", "store"])?;
+                image_options::check_defaults(v, false)?;
+                if v.get("response_format")
+                    .is_some_and(|f| !f.is_null() && f != "url" && f != "b64_json")
+                {
+                    return Err(unsupported("invalid image response_format"));
                 }
-                if v.get("n").is_some_and(|n| n.as_u64().is_none()) {
+                if v.get("n").is_some_and(|n| !n.is_null() && n.as_u64().is_none()) {
                     return Err(Error::Invalid("image n must be integer".into()));
                 }
-                if v.get("size").is_some_and(|v| v != "auto") {
+                if target.format != Format::Gemini && (v.get("size").is_some_and(|v| !v.is_null() && v != "auto")
+                    || !v["output_format"].is_null() || v.get("background").is_some_and(|b| !b.is_null() && b != "auto")) {
                     return Err(unsupported("image size has no exact cross-model mapping"));
                 }
             } else if source.format == Format::Imagen {
@@ -120,22 +227,8 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
                 }
                 fields(&instances[0], &["prompt"])?;
             } else {
-                fields(v, &["contents", "generationConfig"])?;
-                if v.get("generationConfig").is_some() {
-                    fields(&v["generationConfig"], &["responseModalities"])?;
-                }
-                let modalities = v["generationConfig"]["responseModalities"]
-                    .as_array()
-                    .ok_or_else(|| {
-                        unsupported("Gemini image conversion requires explicit responseModalities")
-                    })?;
-                if !modalities.iter().any(|m| m == "IMAGE")
-                    || modalities.iter().any(|m| m != "IMAGE" && m != "TEXT")
-                {
-                    return Err(unsupported(
-                        "Gemini image response modalities have no exact image mapping",
-                    ));
-                }
+                fields(v, &["contents", "generationConfig", "model"])?;
+                google_options = Some(image_options::from_google(v, model, target.format, false)?);
             }
             let prompt = prompt(v, source.format)?;
             let n = if source.format == Format::Imagen {
@@ -148,7 +241,14 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
             }
             Ok(match target.format {
                 Format::Openai => {
-                    json!({"model":model,"prompt":prompt,"n":n,"response_format":"b64_json"})
+                    let mut body = google_options.unwrap_or_else(|| json!({}));
+                    body["model"] = json!(model);
+                    body["prompt"] = json!(prompt);
+                    body["n"] = json!(n);
+                    if !model.starts_with("gpt-image-") {
+                        body["response_format"] = json!("b64_json");
+                    }
+                    body
                 }
                 Format::Imagen => {
                     json!({"instances":[{"prompt":prompt}],"parameters":{"sampleCount":n}})
@@ -159,7 +259,8 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
                             "Gemini image generation does not have an equivalent n",
                         ));
                     }
-                    json!({"contents":[{"role":"user","parts":[{"text":prompt}]}],"generationConfig":{"responseModalities":["TEXT","IMAGE"]}})
+                    let config = image_options::to_google(v, model, false)?;
+                    json!({"contents":[{"role":"user","parts":[{"text":prompt}]}],"generationConfig":config})
                 }
                 _ => return Err(unsupported("image generation target")),
             })
@@ -168,48 +269,16 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
             if v.get("stream").is_some_and(|v| v != false) {
                 return Err(unsupported("speech conversion is non-streaming"));
             }
-            // Construct the target request solely from mapped fields. Optional
-            // controls without an equivalent are ignored, not forwarded.
-            let (input, voice) = if source.format == Format::Openai {
-                if v.get("speed")
-                    .is_some_and(|v| v.as_f64().is_none_or(|n| !n.is_finite() || n <= 0.0))
-                {
-                    return Err(Error::Invalid(
-                        "speech speed must be a positive number".into(),
-                    ));
-                }
-                let format = v["response_format"].as_str().unwrap_or("mp3");
-                if !matches!(format, "pcm" | "wav") {
-                    return Err(unsupported(
-                        "Gemini speech conversion supports pcm/wav, not implicit audio transcoding",
-                    ));
-                }
-                (text(v, "input")?, text(v, "voice")?)
+            if source.format == Format::Openai {
+                super::speech_options::to_google(v, model)
             } else {
-                let config = &v["generationConfig"];
-                if config["responseModalities"] != json!(["AUDIO"]) {
-                    return Err(unsupported("speech conversion requires AUDIO only"));
-                }
-                (
-                    prompt(v, Format::Gemini)?,
-                    text(
-                        &config["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"],
-                        "voiceName",
-                    )?,
-                )
-            };
-            Ok(if target.format == Format::Gemini {
-                json!({"contents":[{"role":"user","parts":[{"text":input}]}],"generationConfig":{"responseModalities":["AUDIO"],"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":voice}}}}})
-            } else {
-                json!({"model":model,"input":input,"voice":voice,"response_format":"pcm"})
-            })
+                super::speech_options::from_google(v, model)
+            }
         }
         Operation::Embeddings => {
             if source.format == Format::Openai {
-                fields(v, &["model", "input", "encoding_format", "input_type"])?;
-                if v.get("encoding_format").is_some_and(|v| v != "float") {
-                    return Err(unsupported("cross-provider embedding encoding"));
-                }
+                fields(v, &["model", "input", "encoding_format", "input_type", "dimensions"])?;
+                super::embeddings::encoding(v)?;
                 let input = &v["input"];
                 let texts = if input.is_string() {
                     vec![input.clone()]
@@ -225,14 +294,18 @@ pub fn convert_json_request(source: Spec, target: Spec, v: &Value, model: &str) 
                     ));
                 }
                 let input_type = text(v, "input_type")?;
-                if input_type.is_empty() || input_type.len() > 128 {
-                    return Err(Error::Invalid(
-                        "explicit embedding input_type required".into(),
-                    ));
+                if !matches!(input_type.as_str(), "search_document" | "search_query" | "classification" | "clustering") {
+                    return Err(Error::Invalid("explicit Cohere text input_type required".into()));
                 }
-                Ok(
-                    json!({"model":model,"texts":texts,"input_type":input_type,"embedding_types":["float"]}),
-                )
+                if texts.is_empty() || texts.len() > 96 || texts.iter().any(|s| s == "") {
+                    return Err(Error::Invalid("Cohere expects 1 to 96 nonempty texts".into()));
+                }
+                let mut request = json!({"model":model,"texts":texts,"input_type":input_type,"embedding_types":["float"]});
+                if let Some(dimensions) = v.get("dimensions").filter(|v| !v.is_null()) {
+                    super::embeddings::cohere_dimensions(model, dimensions)?;
+                    request["output_dimension"] = dimensions.clone();
+                }
+                Ok(request)
             } else {
                 fields(v, &["model", "texts", "input_type", "embedding_types"])?;
                 Err(unsupported(
@@ -250,7 +323,7 @@ pub fn convert_json_response(
     request: &Value,
     model: &str,
 ) -> Result<Value> {
-    if source.operation != target.operation {
+    if source.operation != target.operation && !target.can_convert(source) {
         return Err(unsupported("operation response mismatch"));
     }
     if source.format == target.format {
@@ -260,14 +333,14 @@ pub fn convert_json_response(
         Operation::Embeddings
             if source.format == Format::Dashscope && target.format == Format::Openai =>
         {
-            dashscope_retrieval::embed_response(v, model)
+            dashscope_retrieval::embed_response(v, model, request)
         }
         Operation::Rerank
             if source.format == Format::Dashscope && target.format == Format::Cohere =>
         {
             dashscope_retrieval::rerank_response(v, request)
         }
-        Operation::ImageGenerate => {
+        Operation::ImageGenerate | Operation::ImageEdit => {
             let mut media = Vec::new();
             match source.format {
                 Format::Openai => {
@@ -278,7 +351,12 @@ pub fn convert_json_response(
                         media.push(if let Some(data) = image["b64_json"].as_str() {
                             Media {
                                 kind: MediaKind::Image,
-                                mime_type: "image/png".into(),
+                                mime_type: match v["output_format"].as_str() {
+                                    Some("jpeg") => "image/jpeg",
+                                    Some("webp") => "image/webp",
+                                    None | Some("png") => "image/png",
+                                    _ => return Err(unsupported("non-raster image output")),
+                                }.into(),
                                 source: MediaSource::Base64 { data: data.into() },
                                 filename: None,
                                 detail: None,
@@ -348,20 +426,29 @@ pub fn convert_json_response(
             let metadata = image_metadata(v, source.format);
             let mut output = match target.format {
                 Format::Openai => {
-                    if !matches!(
-                        request["response_format"].as_str(),
-                        Some("url" | "b64_json")
-                    ) {
-                        return Err(unsupported(
-                            "cross-provider images require explicit response_format",
-                        ));
+                    if request
+                        .get("response_format")
+                        .is_some_and(|f| !f.is_null() && f != "url" && f != "b64_json")
+                    {
+                        return Err(unsupported("invalid image response_format"));
                     }
                     let urls = request["response_format"].as_str() == Some("url");
                     let mut data = Vec::new();
                     for m in &media {
+                        if let Some(format) = request["output_format"].as_str()
+                            && m.mime_type.strip_prefix("image/") != Some(format)
+                        {
+                            return Err(Error::Protocol("image MIME type differs from output_format".into()));
+                        }
                         data.push(match &m.source{MediaSource::Base64{data} if !urls=>json!({"b64_json":data}),MediaSource::Url{url} if urls=>json!({"url":url}),_=>return Err(unsupported("asset storage/fetch is required to change URL/base64 response format"))});
                     }
-                    Ok(json!({"created":crate::clock::now(),"data":data}))
+                    let mut response = json!({"created":crate::clock::now(),"data":data});
+                    if let Some(format) = media[0].mime_type.strip_prefix("image/")
+                        && media.iter().all(|m| m.mime_type == media[0].mime_type)
+                    {
+                        response["output_format"] = json!(format);
+                    }
+                    Ok(response)
                 }
                 Format::Gemini => {
                     let parts = media
@@ -398,9 +485,13 @@ pub fn convert_json_response(
                 let tokens = usage.input_tokens.ok_or_else(|| {
                     Error::Protocol("Cohere billed text embedding token usage missing".into())
                 })?;
-                Ok(
-                    json!({"object":"list","model":model,"data":vectors.iter().enumerate().map(|(i,e)|json!({"object":"embedding","index":i,"embedding":e})).collect::<Vec<_>>(),"usage":{"prompt_tokens":tokens,"total_tokens":tokens}}),
-                )
+                let mut batch = super::embeddings::Batch::new(request, vectors.len())?;
+                for (index, vector) in vectors.iter().enumerate() {
+                    batch.insert(index, vector)?;
+                }
+                let mut output = json!({"object":"list","model":model,"usage":{"prompt_tokens":tokens,"total_tokens":tokens}});
+                output["data"] = batch.finish()?;
+                Ok(output)
             } else {
                 let data = v["data"]
                     .as_array()
@@ -439,6 +530,24 @@ pub fn speech_bytes(v: &Value, max: usize, wav: bool) -> Result<Vec<u8>> {
         }
         let mime = text(a, "mimeType")?;
         let essence = mime.split(';').next().unwrap_or("");
+        if essence.eq_ignore_ascii_case("audio/wav") {
+            if parts.len() != 1 {
+                return Err(unsupported("expected one complete WAV file"));
+            }
+            let media = Media {
+                kind: MediaKind::Audio,
+                mime_type: mime,
+                source: MediaSource::Base64 { data: text(a, "data")? },
+                filename: None,
+                detail: None,
+            };
+            let file = bytes::Bytes::from(media.bytes(max)?);
+            let (samples, rate) = super::speech_ws::read_wav(file.clone())?;
+            if rate != 24000 || samples.is_empty() || samples.len() % 2 != 0 {
+                return Err(Error::Protocol("expected 24 kHz PCM16 WAV".into()));
+            }
+            return Ok(if wav { file } else { samples }.to_vec());
+        }
         if !(essence.eq_ignore_ascii_case("audio/l16") || essence.eq_ignore_ascii_case("audio/pcm"))
         {
             return Err(unsupported("speech source is not declared PCM16"));
@@ -480,6 +589,9 @@ pub fn speech_bytes(v: &Value, max: usize, wav: bool) -> Result<Vec<u8>> {
         return Err(Error::Protocol("unaligned PCM16 bytes".into()));
     }
     if !wav {
+        if rate != Some(24000) {
+            return Err(unsupported("raw OpenAI PCM requires 24 kHz"));
+        }
         return Ok(pcm);
     }
     let n = u32::try_from(pcm.len()).map_err(|_| Error::Limit("WAV data"))?;

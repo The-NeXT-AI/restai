@@ -1,7 +1,9 @@
 //! Task-oriented speech WS and HTTP bridge protocol. No networking or codec processes.
 //! Protocol framing and deliberately restricted HTTP mapping.
+mod frames;
 mod streaming;
 use super::multipart;
+use crate::protocol::realtime::audio::{AudioConverter, AudioFormat};
 use crate::{Error, Result};
 use bytes::Bytes;
 use serde_json::{Value, json};
@@ -25,20 +27,48 @@ impl Backend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     Json,
+    VerboseJson,
     Text,
+    Srt,
+    Vtt,
     Pcm,
+    Mp3,
+    Opus,
     Wav,
     Gemini,
+    GeminiWav,
+    GeminiConverted { format: AudioFormat, wav: bool },
 }
 /// Audio is a slice of the bounded HTTP upload, not another copy of the file.
 pub struct SpeechRequest {
     pub backend: Backend,
     pub audio: Bytes,
     pub text: String,
+    pub speed: Option<f64>,
+    pub instructions: Option<String>,
     pub voice: String,
     pub language: Option<String>,
     pub sample_rate: u32,
     pub output: OutputFormat,
+}
+/// OpenAI names have no implied identity on another provider.
+pub fn openai_voice(voice: &str) -> bool {
+    matches!(
+        voice,
+        "alloy"
+            | "ash"
+            | "ballad"
+            | "coral"
+            | "echo"
+            | "fable"
+            | "nova"
+            | "onyx"
+            | "sage"
+            | "shimmer"
+            | "verse"
+            | "marin"
+            | "cedar"
+    )
 }
 fn invalid(s: &str) -> Error {
     Error::Invalid(s.into())
@@ -73,13 +103,26 @@ impl SpeechRequest {
         max_audio_seconds: u64,
         max_text_bytes: usize,
     ) -> Result<Self> {
+        Self::parse_client_with_policy(source, backend, body, content_type, max_audio_seconds, max_text_bytes, true)
+    }
+
+    pub fn parse_client_with_policy(
+        source: super::Spec,
+        backend: Backend,
+        body: Bytes,
+        content_type: &str,
+        max_audio_seconds: u64,
+        max_text_bytes: usize,
+        strict: bool,
+    ) -> Result<Self> {
         if source.format == super::Format::Openai {
-            return Self::parse(
+            return Self::parse_with_policy(
                 backend,
                 body,
                 content_type,
                 max_audio_seconds,
                 max_text_bytes,
+                strict,
             );
         }
         if source.name != "gemini-speech"
@@ -110,16 +153,16 @@ impl SpeechRequest {
                 return Err(invalid("model must be a bounded string"));
             }
         }
-        let normalized = super::convert_json_request(
-            source,
-            super::Spec {
-                name: "openai-speech",
-                operation: super::Operation::Speech,
-                format: super::Format::Openai,
-            },
-            &value,
-            "bridge",
-        )?;
+        crate::protocol::normalize_generate_content(&mut value)?;
+        let target = super::Spec {
+            name: "openai-speech",
+            operation: super::Operation::Speech,
+            format: super::Format::Openai,
+        };
+        if !strict {
+            super::adapt_options(source, target, &mut value, "bridge");
+        }
+        let normalized = super::convert_json_request(source, target, &value, "bridge")?;
         let mut input = Self::parse(
             backend,
             crate::json::to_vec(&normalized)?.into(),
@@ -127,7 +170,11 @@ impl SpeechRequest {
             max_audio_seconds,
             max_text_bytes,
         )?;
-        input.output = OutputFormat::Gemini;
+        let config = &value["generationConfig"];
+        input.output = gemini_encoding(
+            &config["responseFormat"]["audio"],
+            config["speechConfig"]["voiceConfig"].get("voice").is_some(),
+        )?;
         Ok(input)
     }
 
@@ -138,10 +185,23 @@ impl SpeechRequest {
         max_audio_seconds: u64,
         max_text_bytes: usize,
     ) -> Result<Self> {
+        Self::parse_with_policy(backend, body, content_type, max_audio_seconds, max_text_bytes, true)
+    }
+
+    fn parse_with_policy(
+        backend: Backend,
+        body: Bytes,
+        content_type: &str,
+        max_audio_seconds: u64,
+        max_text_bytes: usize,
+        strict: bool,
+    ) -> Result<Self> {
         let mut r = Self {
             backend,
             audio: Bytes::new(),
             text: String::new(),
+            speed: None,
+            instructions: None,
             voice: String::new(),
             language: None,
             sample_rate: 24000,
@@ -173,6 +233,8 @@ impl SpeechRequest {
                         "voice",
                         "response_format",
                         "speed",
+                        "instructions",
+                        "stream_format",
                         "sample_rate",
                         "stream",
                     ]
@@ -204,13 +266,34 @@ impl SpeechRequest {
             {
                 return Err(invalid("speech speed must be a positive number"));
             }
-            // No speed mapping: retain the provider's default speaking rate.
-            r.output = match field(&v, "response_format")? {
-                "pcm" => OutputFormat::Pcm,
-                "wav" => OutputFormat::Wav,
+            if v.get("stream_format").is_some_and(|v| v != "audio") {
+                return Err(Error::Unsupported(
+                    "HTTP speech bridge cannot emit SSE".into(),
+                ));
+            }
+            if let Some(n) = v["speed"].as_f64() {
+                if strict && !(0.5..=2.0).contains(&n) {
+                    return Err(invalid("CosyVoice rate must be 0.5..=2"));
+                }
+                r.speed = Some(n.clamp(0.5, 2.0));
+            }
+            if let Some(instruction) = v.get("instructions").filter(|v| !v.is_null()) {
+                r.instructions = Some(
+                    instruction
+                        .as_str()
+                        .ok_or_else(|| invalid("instructions must be text"))?
+                        .to_owned(),
+                );
+            }
+            r.output = match v.get("response_format").filter(|f| !f.is_null()) {
+                None => OutputFormat::Mp3,
+                Some(f) if f == "mp3" => OutputFormat::Mp3,
+                Some(f) if f == "opus" => OutputFormat::Opus,
+                Some(f) if f == "pcm" => OutputFormat::Pcm,
+                Some(f) if f == "wav" => OutputFormat::Wav,
                 _ => {
                     return Err(Error::Unsupported(
-                        "TTS bridge requires explicit response_format=pcm or wav".into(),
+                        "CosyVoice requires mp3, opus, pcm or wav".into(),
                     ));
                 }
             };
@@ -265,10 +348,13 @@ impl SpeechRequest {
                 "response_format" => {
                     r.output = match value {
                         "json" => OutputFormat::Json,
+                        "verbose_json" if !strict => OutputFormat::VerboseJson,
                         "text" => OutputFormat::Text,
+                        "srt" => OutputFormat::Srt,
+                        "vtt" => OutputFormat::Vtt,
                         _ => {
                             return Err(Error::Unsupported(
-                                "ASR bridge supports json/text only".into(),
+                                "ASR bridge supports json, text, srt and vtt".into(),
                             ));
                         }
                     }
@@ -332,12 +418,23 @@ impl SpeechRequest {
         Ok(r)
     }
     pub fn run_task(&self, id: &str, model: &str) -> Value {
-        let mut parameters = json!({"format":"pcm", "sample_rate":self.sample_rate});
+        let format = match self.output {
+            OutputFormat::Mp3 => "mp3",
+            OutputFormat::Opus => "opus",
+            _ => "pcm",
+        };
+        let mut parameters = json!({"format":format, "sample_rate":self.sample_rate});
         if let Some(language) = &self.language {
             parameters["language_hints"] = json!([language]);
         }
         if self.backend == Backend::Cosyvoice {
             parameters["voice"] = json!(self.voice);
+            if let Some(rate) = self.speed {
+                parameters["rate"] = json!(rate);
+            }
+            if let Some(instruction) = &self.instructions {
+                parameters["instruction"] = json!(instruction);
+            }
             parameters["text_type"] = json!("PlainText");
             parameters["enable_ssml"] = json!(false);
         }
@@ -453,6 +550,8 @@ enum Phase {
     Done,
 }
 struct Sentence {
+    begin_ms: u64,
+    end_ms: Option<u64>,
     text: String,
     final_: bool,
 }
@@ -465,6 +564,7 @@ pub struct Session {
     text_bytes: usize,
     audio: Vec<u8>,
     max_output: usize,
+    frames: Option<frames::Frames>,
     meter: crate::billing::speech::Meter,
 }
 impl Session {
@@ -477,11 +577,24 @@ impl Session {
             text_bytes: 0,
             audio: Vec::new(),
             max_output,
+            frames: None,
             meter: crate::billing::speech::Meter::new(match backend {
                 Backend::Paraformer => crate::billing::speech::Unit::Seconds,
                 Backend::Cosyvoice => crate::billing::speech::Unit::Characters,
             }),
         }
+    }
+    /// Select the supplier framing before receiving the first audio byte.
+    pub fn for_request(input: &SpeechRequest, id: String, max_output: usize, seconds: u64) -> Self {
+        let mut s = Self::new(input.backend, id, max_output);
+        if matches!(input.output, OutputFormat::Mp3 | OutputFormat::Opus) {
+            s.frames = Some(frames::Frames::new(
+                input.output,
+                input.sample_rate,
+                seconds,
+            ));
+        }
+        s
     }
     /// Conservative retained payload/node exposure; transport reserves before growth.
     pub fn retained_bytes(&self) -> usize {
@@ -512,6 +625,7 @@ impl Session {
             &["header", "event"],
             &["payload", "output", "type"],
             &["payload", "output", "sentence", "begin_time"],
+            &["payload", "output", "sentence", "end_time"],
             &["payload", "output", "sentence", "sentence_id"],
             &["payload", "output", "sentence", "text"],
             &["payload", "output", "sentence", "sentence_end"],
@@ -595,6 +709,8 @@ impl Session {
                     let begin = s["begin_time"]
                         .as_u64()
                         .ok_or_else(|| protocol("ASR sentence begin_time"))?;
+                    let begin_ms = begin;
+                    let end_ms = s["end_time"].as_u64();
                     let begin = match s.get("sentence_id") {
                         Some(id) => (
                             true,
@@ -610,7 +726,11 @@ impl Session {
                         .ok_or_else(|| protocol("ASR sentence_end"))?;
                     if let Some(old) = self.sentences.get(&begin) {
                         if old.final_ {
-                            if final_ && old.text == text {
+                            if final_
+                                && old.text == text
+                                && old.begin_ms == begin_ms
+                                && old.end_ms == end_ms
+                            {
                                 return Ok(Event::Progress);
                             }
                             return Err(protocol("ASR final sentence changed"));
@@ -634,6 +754,8 @@ impl Session {
                     self.sentences.insert(
                         begin,
                         Sentence {
+                            begin_ms,
+                            end_ms,
                             text: text.into(),
                             final_,
                         },
@@ -654,7 +776,9 @@ impl Session {
                 {
                     return Err(protocol("ASR task ended with unfinished hypothesis"));
                 }
-                if self.backend == Backend::Cosyvoice
+                if let Some(frames) = &self.frames {
+                    frames.finish()?;
+                } else if self.backend == Backend::Cosyvoice
                     && (self.audio.is_empty() || !self.audio.len().is_multiple_of(2))
                 {
                     return Err(protocol("TTS output is empty or incomplete PCM16"));
@@ -679,6 +803,9 @@ impl Session {
         {
             return Err(Error::UpstreamLimit("TTS output audio"));
         }
+        if let Some(frames) = &mut self.frames {
+            frames.push(bytes)?;
+        }
         self.audio.extend_from_slice(bytes);
         Ok(())
     }
@@ -690,7 +817,40 @@ impl Session {
         if self.phase != Phase::Done {
             return Err(protocol("speech task has no trusted terminal event"));
         }
+        if self.frames.as_ref().map(|f| f.format)
+            != matches!(output, OutputFormat::Mp3 | OutputFormat::Opus).then_some(output)
+        {
+            return Err(protocol("compressed TTS format mismatch"));
+        }
         let (ct, bytes) = match output {
+            OutputFormat::Mp3 => ("audio/mpeg", self.audio),
+            OutputFormat::Opus => ("audio/ogg; codecs=opus", self.audio),
+            OutputFormat::Srt | OutputFormat::Vtt => {
+                let vtt = output == OutputFormat::Vtt;
+                let mime = if vtt {
+                    "text/vtt; charset=utf-8"
+                } else {
+                    "application/x-subrip; charset=utf-8"
+                };
+                (mime, subtitles(self.sentences, vtt, self.max_output)?)
+            }
+            OutputFormat::VerboseJson => {
+                let mut sentences = self.sentences.into_values()
+                    .filter(|s| s.final_).collect::<Vec<_>>();
+                sentences.sort_by_key(|s| s.begin_ms);
+                let mut text = String::new();
+                let mut segments = Vec::new();
+                for sentence in sentences {
+                    text.push_str(&sentence.text);
+                    let start = sentence.begin_ms;
+                    if let Some(end) = sentence.end_ms.filter(|t| *t >= start) {
+                        segments.push(json!({"id":segments.len(), "text":sentence.text,
+                            "start":start as f64 / 1000.0, "end":end as f64 / 1000.0}));
+                    }
+                }
+                let response = json!({"task":"transcribe","text":text,"segments":segments});
+                ("application/json", crate::json::to_vec(&response)?)
+            }
             OutputFormat::Json | OutputFormat::Text => {
                 let text: String = self
                     .sentences
@@ -708,11 +868,21 @@ impl Session {
                 }
             }
             OutputFormat::Pcm => ("application/octet-stream", self.audio),
-            OutputFormat::Gemini => {
+            OutputFormat::GeminiConverted { format, wav } => (
+                "application/json",
+                gemini_converted(&self.audio, sample_rate, format, wav, self.max_output)?,
+            ),
+            OutputFormat::Gemini | OutputFormat::GeminiWav => {
                 use base64::Engine;
+                let wav = output == OutputFormat::GeminiWav;
+                let mime = if wav {
+                    "audio/wav".into()
+                } else {
+                    format!("audio/pcm;rate={sample_rate}")
+                };
                 let mut value = json!({"candidates":[{
                     "content":{"role":"model","parts":[{"inlineData":{
-                        "mimeType":format!("audio/pcm;rate={sample_rate}"),"data":""
+                        "mimeType":mime,"data":""
                     }}]},
                     "finishReason":"STOP"
                 }]});
@@ -722,6 +892,7 @@ impl Session {
                 let encoded_len = self
                     .audio
                     .len()
+                    .saturating_add(if wav { 44 } else { 0 })
                     .div_ceil(3)
                     .checked_mul(4)
                     .and_then(|n| n.checked_add(envelope_len))
@@ -729,8 +900,13 @@ impl Session {
                 if encoded_len > self.max_output {
                     return Err(Error::UpstreamLimit("speech HTTP response"));
                 }
+                let mut audio = self.audio;
+                if wav {
+                    let header = wav_header(audio.len(), sample_rate)?;
+                    audio.splice(..0, header);
+                }
                 value["candidates"][0]["content"]["parts"][0]["inlineData"]["data"] =
-                    json!(base64::engine::general_purpose::STANDARD.encode(&self.audio));
+                    json!(base64::engine::general_purpose::STANDARD.encode(&audio));
                 ("application/json", crate::json::to_vec(&value)?)
             }
             OutputFormat::Wav => {
@@ -749,4 +925,157 @@ impl Session {
         }
         Ok((ct, bytes))
     }
+}
+
+/// Gemini HTTP and CosyVoice routes both obtain mono PCM16 before local conversion.
+pub fn gemini_encoding(audio: &Value, default_wav: bool) -> Result<OutputFormat> {
+    if !audio.is_null() {
+        super::convert::fields(audio, &["mimeType", "sampleRate", "delivery"])?;
+        if audio
+            .get("delivery")
+            .is_some_and(|d| d != "INLINE" && d != "DELIVERY_UNSPECIFIED")
+        {
+            return Err(Error::Unsupported(
+                "speech conversion requires inline audio".into(),
+            ));
+        }
+    }
+    let (format, wav) = match audio["mimeType"].as_str() {
+        Some("AUDIO_MULAW") => (AudioFormat::MuLaw, false),
+        Some("AUDIO_ALAW") => (AudioFormat::ALaw, false),
+        Some("AUDIO_WAV" | "AUDIO_L16") | None
+            if audio["mimeType"].is_null() || audio["mimeType"].is_string() =>
+        {
+            let n = audio.get("sampleRate").map_or(Some(24000), Value::as_u64);
+            let rate = n
+                .filter(|n| matches!(n, 8000 | 16000 | 24000 | 48000))
+                .ok_or_else(|| invalid("unsupported Gemini PCM sample rate"))?
+                as u32;
+            let wav = audio["mimeType"]
+                .as_str()
+                .map_or(default_wav, |s| s == "AUDIO_WAV");
+            if rate == 24000 {
+                return Ok(if wav {
+                    OutputFormat::GeminiWav
+                } else {
+                    OutputFormat::Gemini
+                });
+            }
+            (AudioFormat::Pcm16(rate), wav)
+        }
+        _ => {
+            return Err(Error::Unsupported(
+                "unsupported Gemini speech format".into(),
+            ));
+        }
+    };
+    if audio.get("sampleRate").is_some_and(|n| n != format.rate()) {
+        return Err(Error::Unsupported("G.711 speech requires 8 kHz".into()));
+    }
+    Ok(OutputFormat::GeminiConverted { format, wav })
+}
+
+/// Convert aligned mono PCM16 with a bounded output, including the resampler tail.
+pub fn convert_pcm(pcm: &[u8], rate: u32, format: AudioFormat, max: usize) -> Result<Vec<u8>> {
+    if pcm.is_empty() || !pcm.len().is_multiple_of(2) {
+        return Err(protocol("unaligned PCM16 speech"));
+    }
+    let mut converter = AudioConverter::new(AudioFormat::Pcm16(rate), format)?;
+    let mut audio = Vec::new();
+    for chunk in pcm.chunks(8192) {
+        audio.extend(converter.push(chunk)?);
+        if audio.len() > max {
+            return Err(Error::UpstreamLimit("speech HTTP response"));
+        }
+    }
+    audio.extend(converter.finish()?);
+    if audio.len() > max {
+        return Err(Error::UpstreamLimit("speech HTTP response"));
+    }
+    Ok(audio)
+}
+
+pub fn gemini_converted(
+    pcm: &[u8],
+    rate: u32,
+    format: AudioFormat,
+    wav: bool,
+    max: usize,
+) -> Result<Vec<u8>> {
+    use base64::Engine;
+    let mut audio = convert_pcm(pcm, rate, format, max)?;
+    let mime = match format {
+        AudioFormat::MuLaw => "audio/mulaw;rate=8000".into(),
+        AudioFormat::ALaw => "audio/alaw;rate=8000".into(),
+        AudioFormat::Pcm16(rate) if wav => {
+            audio.splice(..0, wav_header(audio.len(), rate)?);
+            "audio/wav".into()
+        }
+        AudioFormat::Pcm16(rate) => format!("audio/pcm;rate={rate}"),
+    };
+    if audio.len().div_ceil(3).saturating_mul(4) > max {
+        return Err(Error::UpstreamLimit("speech HTTP response"));
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(audio);
+    let bytes = crate::json::to_vec(&json!({"candidates":[{"content":{"role":"model","parts":[
+        {"inlineData":{"mimeType":mime,"data":data}}]},"finishReason":"STOP"}]}))?;
+    if bytes.len() > max {
+        return Err(Error::UpstreamLimit("speech HTTP response"));
+    }
+    Ok(bytes)
+}
+
+fn subtitles(sentences: BTreeMap<(bool, u64), Sentence>, vtt: bool, max: usize) -> Result<Vec<u8>> {
+    use std::fmt::Write;
+    let time = |ms: u64| {
+        format!(
+            "{:02}:{:02}:{:02}{}{:03}",
+            ms / 3600000,
+            ms / 60000 % 60,
+            ms / 1000 % 60,
+            if vtt { '.' } else { ',' },
+            ms % 1000
+        )
+    };
+    let mut output = if vtt {
+        String::from("WEBVTT\n\n")
+    } else {
+        String::new()
+    };
+    let mut cues: Vec<_> = sentences
+        .into_values()
+        .filter(|s| s.final_ && !s.text.trim().is_empty())
+        .collect();
+    cues.sort_by_key(|s| s.begin_ms);
+    for (i, s) in cues.into_iter().enumerate() {
+        let end = s
+            .end_ms
+            .filter(|t| *t > s.begin_ms)
+            .ok_or_else(|| protocol("ASR subtitles need complete sentence timestamps"))?;
+        if !vtt {
+            writeln!(output, "{}", i + 1).unwrap();
+        }
+        writeln!(output, "{} --> {}", time(s.begin_ms), time(end)).unwrap();
+        // Do not let transcript text introduce a second cue or markup.
+        for line in s
+            .text
+            .split(['\r', '\n'])
+            .filter(|line| !line.trim().is_empty())
+        {
+            for c in line.chars() {
+                match c {
+                    '&' => output.push_str("&amp;"),
+                    '<' => output.push_str("&lt;"),
+                    '>' => output.push_str("&gt;"),
+                    _ => output.push(c),
+                }
+                if output.len() > max {
+                    return Err(Error::UpstreamLimit("speech HTTP response"));
+                }
+            }
+            output.push('\n');
+        }
+        output.push('\n');
+    }
+    Ok(output.into_bytes())
 }

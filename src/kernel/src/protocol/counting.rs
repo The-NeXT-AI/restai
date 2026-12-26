@@ -91,18 +91,18 @@ impl CountEndpoint {
                 .as_object()
                 .expect("validated object")
                 .keys()
-                .any(|k| !["contents", "generateContentRequest"].contains(&k.as_str()))
+                .any(|k| !["contents", "generateContentRequest", "generate_content_request"].contains(&k.as_str()))
             {
                 return Err(Error::Unsupported(
                     "Gemini count body accepts contents or generateContentRequest only".into(),
                 ));
             }
-            if body.get("contents").is_some() && body.get("generateContentRequest").is_some() {
+            if body.get("contents").is_some() && google_request(body)?.is_some() {
                 return Err(Error::Invalid(
                     "contents and generateContentRequest are mutually exclusive".into(),
                 ));
             }
-            if let Some(value) = body.get("generateContentRequest") {
+            if let Some(value) = google_request(body)? {
                 if !value.is_object() {
                     return Err(Error::Invalid(
                         "generateContentRequest must be an object".into(),
@@ -146,13 +146,20 @@ fn decode_model(model: &str) -> Result<String> {
     }
     String::from_utf8(bytes).map_err(|_| Error::Invalid("invalid model UTF-8".into()))
 }
+fn google_request(body: &Value) -> Result<Option<&Value>> {
+    match (body.get("generateContentRequest"), body.get("generate_content_request")) {
+        (Some(_), Some(_)) => Err(Error::Invalid("duplicate generateContentRequest".into())),
+        (camel, snake) => Ok(camel.or(snake)),
+    }
+}
+
 pub fn canonical(
     protocol: CountProtocol,
     value: &Value,
     model: &str,
 ) -> Result<super::GenerateRequest> {
     let mut value = if protocol == CountProtocol::Gemini {
-        value.get("generateContentRequest").unwrap_or(value).clone()
+        google_request(value)?.unwrap_or(value).clone()
     } else {
         value.clone()
     };
@@ -180,6 +187,16 @@ pub fn upstream_request(
     target: &str,
     model: &str,
 ) -> Result<Value> {
+    upstream_request_with_policy(source, value, target, model, false)
+}
+
+pub fn upstream_request_with_policy(
+    source: CountProtocol,
+    value: &Value,
+    target: &str,
+    model: &str,
+    strict: bool,
+) -> Result<Value> {
     let wire = match target {
         "openai" | "openai-responses" => CountProtocol::Responses,
         "anthropic" => CountProtocol::Anthropic,
@@ -191,17 +208,37 @@ pub fn upstream_request(
         }
     };
     let mut body = if source == wire {
-        value
-            .get("generateContentRequest")
-            .filter(|_| source == CountProtocol::Gemini)
-            .unwrap_or(value)
-            .clone()
+        if source == CountProtocol::Gemini {
+            google_request(value)?.unwrap_or(value).clone()
+        } else { value.clone() }
     } else {
+        let mut input;
+        let mut conversion = super::compatibility::Conversion::default();
+        let value = if strict {
+            value
+        } else {
+            input = if source == CountProtocol::Gemini {
+                google_request(value)?.unwrap_or(value).clone()
+            } else {
+                value.clone()
+            };
+            conversion = super::compatibility::Conversion::prepare(source.name(), Some(wire.name()), &mut input)?;
+            &input
+        };
         let mut request = canonical(source, value, model)?;
-        if wire == CountProtocol::Anthropic {
-            request.max_tokens = Some(1);
+        if !strict {
+            super::compatibility::Conversion::adapt_request(wire.name(), &mut request, false);
         }
-        super::builtin_adapter(wire.name())?.encode_request(&request)?
+        // Counting never generates output. Do not send a fake cap through
+        // Responses' minimum-budget checks (Messages needs a temporary one).
+        request.generation_options = Default::default();
+        request.openai_options = None;
+        request.stop.clear();
+        for message in &mut request.messages {
+            message.content.retain(|c| !matches!(c, super::Content::CacheBreakpoint { .. }));
+        }
+        request.max_tokens = (wire == CountProtocol::Anthropic).then_some(1);
+        conversion.finish(super::builtin_adapter(wire.name())?.encode_request(&request)?)?
     };
     let object = body
         .as_object_mut()
@@ -220,6 +257,18 @@ pub fn upstream_request(
         "background",
         "store",
         "metadata",
+        "service_tier",
+        "safety_identifier",
+        "user",
+        "moderation",
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "prompt_cache_options",
+        "seed",
+        "top_logprobs",
+        "logprobs",
+        "frequency_penalty",
+        "presence_penalty",
     ] {
         object.remove(field);
     }

@@ -327,3 +327,51 @@ fn provider_errors_do_not_expose_secrets() {
     let err = ready(true).server(&v).unwrap_err();
     assert!(!err.to_string().contains("SECRET"));
 }
+
+#[test]
+fn cosyvoice_cancel_completes_without_more_audio_or_fabricated_usage() {
+    let mut s = ready(false);
+    let mut cancel = command("finish-task", json!({"directive":"cancel"}));
+    assert!(
+        s.client(
+            &mut command("finish-task", json!({"directive":"invalid"})),
+            "fixed"
+        )
+        .is_err()
+    );
+    s.client(&mut cancel, "fixed").unwrap();
+    assert!(s.client(&mut cancel, "fixed").is_err());
+    assert!(s.server_binary(&[0, 0]).is_err());
+    assert_eq!(s.server(&event("task-finished")).unwrap(), Event::Finished);
+    assert!(s.complete());
+    let mut asr = ready(true);
+    assert!(asr.client(&mut cancel, "fixed").is_err());
+}
+
+#[test]
+fn native_compressed_tts_checks_frames_across_websocket_boundaries() {
+    for (codec, audio) in [
+        ("mp3", &include_bytes!("fixtures/silence.mp3")[..]),
+        ("opus", &include_bytes!("fixtures/silence.opus")[..]),
+    ] {
+        let mut s = session(false);
+        let mut v = run(false);
+        v["payload"]["parameters"]["format"] = json!(codec);
+        s.client(&mut v, "fixed").unwrap();
+        s.server(&event("task-started")).unwrap();
+        s.client(
+            &mut command("continue-task", json!({"text":"hello"})),
+            "fixed",
+        )
+        .unwrap();
+        for b in audio.chunks(1) {
+            s.server_binary(b).unwrap();
+        }
+        s.client(&mut command("finish-task", json!({})), "fixed")
+            .unwrap();
+        let mut terminal = event("task-finished");
+        terminal["payload"]["usage"] = json!({"characters":5});
+        s.server(&terminal).unwrap();
+        assert_eq!(s.billing_usage().final_units, Some(5));
+    }
+}

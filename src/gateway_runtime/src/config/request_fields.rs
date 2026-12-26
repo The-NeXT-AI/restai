@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 
-/// Match one entry route by its exact `path`. Empty lists are the strict default.
+/// Match one entry route by its exact `path`. Empty lists apply no overrides.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RequestFieldPolicy {
