@@ -305,7 +305,7 @@ pub(super) fn raw_json(
     response: super::transport::UpstreamResponse,
     mut life: Lifecycle,
     length: u64,
-    read_timeout: std::time::Duration,
+    read_timeout: Option<std::time::Duration>,
 ) -> WireBody {
     use futures_util::StreamExt;
     if length == 0 {
@@ -318,9 +318,14 @@ pub(super) fn raw_json(
         let mut remaining = length;
         let mut read_remaining = read_timeout;
         loop {
-            let waiting = tokio::time::Instant::now();
-            let next = tokio::time::timeout(read_remaining, upstream.next()).await;
-            read_remaining = read_remaining.saturating_sub(waiting.elapsed());
+            let next = if let Some(budget) = &mut read_remaining {
+                let waiting = tokio::time::Instant::now();
+                let next = tokio::time::timeout(*budget, upstream.next()).await;
+                *budget = budget.saturating_sub(waiting.elapsed());
+                next
+            } else {
+                Ok(upstream.next().await)
+            };
             let chunk = match next {
                 Ok(Some(Ok(bytes))) => bytes,
                 error => {
@@ -610,7 +615,7 @@ pub(super) fn raw_unknown_length(
     response: super::transport::UpstreamResponse,
     life: Lifecycle,
     max: usize,
-    read_budget: std::time::Duration,
+    read_budget: Option<std::time::Duration>,
     stream_limits: Option<(std::time::Duration, std::time::Duration)>,
 ) -> WireBody {
     use futures_util::StreamExt;
@@ -630,12 +635,17 @@ pub(super) fn raw_unknown_length(
         let mut remaining = read_budget;
         let deadline = stream_limits.map(|(_, total)| tokio::time::Instant::now() + total);
         loop {
-            let wait = stream_limits.map_or(remaining, |(idle, _)| {
+            let wait = stream_limits.map(|(idle, _)| {
                 idle.min(deadline.expect("stream deadline").saturating_duration_since(tokio::time::Instant::now()))
-            });
-            let start = tokio::time::Instant::now();
-            let next = tokio::time::timeout(wait, upstream.next()).await;
-            remaining = remaining.saturating_sub(start.elapsed());
+            }).or(remaining);
+            let next = if let Some(budget) = wait {
+                let start = tokio::time::Instant::now();
+                let next = tokio::time::timeout(budget, upstream.next()).await;
+                remaining = remaining.map(|v| v.saturating_sub(start.elapsed()));
+                next
+            } else {
+                Ok(upstream.next().await)
+            };
             match next {
                 Ok(Some(Ok(bytes))) => {
                     total = total.saturating_add(bytes.len());

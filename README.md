@@ -423,12 +423,18 @@ cargo build --locked --release
 | 内存/缓冲 | 请求级 RAII；有界可回收 BytesMut 池；只在唯一所有权时回收；大缓冲不长期缓存；不可变 Bytes 链 |
 | SSE | 增量 UTF-8、BOM、LF/CRLF/CR、多行 data、comment、event/id/retry、事件大小上限、截断/终止校验 |
 | 流式转发 | pull-based 背压，无无界 channel；下游断开释放 reqwest 上游；转换模式有心跳；原始直通字节保真，不注入可能破坏半事件的心跳 |
-| 超时与容量 | 全局连接/独立读体/执行信号量、按路由与上游 origin 配额、全局编码 body 字节预算、请求头/体/连接/上游头超时、SSE 空闲与寿命预算、独立下游写阻塞超时、优雅退出 |
+| 超时与容量 | 全局连接/独立读体/执行信号量、按路由与上游 origin 配额、全局编码 body 字节预算、客户端请求头和读体超时、独立下游写阻塞超时、优雅退出 |
 | 转换 | 三协议双向请求、普通响应、SSE 文本/工具调用/finish/usage；并行工具参数隔离；Gemini 工具参数有界聚合；Anthropic 多工具输出顺序化 |
 | 插件 | Rust/JS 自定义协议；Module/Filter 请求、响应、SSE、on_billing；JS 可 await 受限 fetch |
 | 配置重载 | 默认 restai.toml；`-s reload` 显式重载、失败保留旧配置、已有 SSE 保留旧快照 |
 
 **零拷贝的准确范围**：同协议 SSE 转发直接移动/共享上游 `Bytes`；单事件 SSE 编码使用 payload slice 和 buffer chain；转换/过滤后的同批已就绪小事件可复制一次合并为至多 64 KiB 的连续 HTTP frame，以减少逐事件 framing。单个大事件保留共享切片，不等待未来 token 凑批次。这是用户态减少复制，不是 Linux `splice`/`sendfile` 内核零拷贝。跨协议 JSON 转换必然需要解析和重新编码；TLS 同样不宣称内核零拷贝。
+
+### 推理执行时间
+
+普通 HTTP 模型推理会等待上游返回响应头、完整 JSON 响应体或 SSE 流。网关不再因推理耗时、流式空闲或累计时长中断请求。断开连接、显式取消与上游错误仍会结束请求，并发、内存、认证与计费约束继续生效。
+
+客户端请求体读取、限流重试窗口及 WebSocket 等其他操作仍使用各自的超时设置。
 
 ## 上游性能与资源隔离
 
@@ -438,7 +444,7 @@ cargo build --locked --release
 - 无 JSON hook 的内置跨协议 JSON 转换达到 `json_offload_threshold_bytes`（默认 64 KiB）后移出网络 reactor。全局最多 `clamp(workers, 1, 16)` 个转换任务执行，等待受执行名额限制；取消时后台任务仍持有自己的字节预算和 CPU 名额直到完成。原始 scanner、小包、原生插件 hook 与 SSE 转换仍在原有路径执行。
 - HTTPS 默认每 worker 一个连接池。上游允许多个物理连接且 HTTP/2 流名额成为瓶颈时，可显式设置 `upstream_pool_shards = 4`（范围 1..=16，默认 1）。这是增加物理连接/独立流名额，不是降低协议校验成本；低并发、小请求未必更快，也不能绕过服务商连接/账户配额。普通 HTTP 请求仍只选第一个池。
 - 可选 `upstream_pool_max_shards = 16` 开启按 origin 在途负载的 HTTPS 自适应池：worker 内优先选择较空闲的池，达到 `upstream_pool_target_requests`（默认 100）后扩池，不超过显式上限。默认关闭，普通 HTTP 不启用；占用持续到上游 body/尾部 drain 结束。这是池数量预算，不是物理连接硬上限，也不跨 worker 搬运连接。
-- `upstream_max_connecting` 默认 16（范围 1..=256），限制每 worker 的同一代池中所有 origin/分片共享的新连接建立并发，涵盖 TCP/TLS，不占用活跃 SSE 名额；取消/建连完成释放。排队仍占用现有有界请求准入，受 `upstream_header_timeout_secs` 约束；拿到建连名额后另受 `connect_timeout_secs` 约束。它不限制已建立的总连接数，跨 worker/不兼容重载代际会叠加。
+- `upstream_max_connecting` 默认 16（范围 1..=256），限制每 worker 的同一代池中所有 origin/分片共享的新连接建立并发，涵盖 TCP/TLS。排队期间仍占用请求准入名额。建连完成或取消时释放建连名额。它不限制已建立的总连接数，跨 worker/不兼容重载代际会叠加。
 - 私有 HTTPS 上游可设置 `upstream_ca_file = "certs/upstream-ca.pem"`；额外信任 PEM CA，不替换公共根，不关闭证书/主机名验证。CLI 相对路径以配置文件目录为基准；嵌入式 `GatewayConfig` 路径由宿主解析。CA 只在准备/重载时读取，不在每请求热路径读文件。
 - HTTP/1.1 / HTTP/2 错误体和转换 SSE 的协议终止后尾部有界 drain，默认最多 200 ms / 64 KiB，全局最多 `min(max_inflight, 32)` 个任务，无排队；超限或任务满直接关闭。不会延迟错误响应或 `[DONE]`，不会重试请求；紧随其后的请求仍可能因旧连接尚在 drain 而新建连接。HTTP/2 先只轮询至多 8 次已就绪尾帧（不等待），必要时使用相同异步 drain 名额，减少不必要的 CANCEL；后台另有 1024 帧上限，防止零字节尾帧空转。下游取消、流错误不启动尾部回收。
 - reload 保留各 worker 的所有上游连接池（连接超时、CA 文件内容、分片数、自适应上限/目标及建连上限均未变时）及缓冲池（尺寸/缓存数未变时）。路由/密钥/模型变化不再无条件清空连接池；上述 transport 设置变化则创建新池；CA 支持相同路径的内容轮换。连接、读体、执行和 body 字节预算跨代际共享；前述全局预算值与 listen/workers 一样，修改需要重启。路由/origin 配额可重载，但既有请求保持其原快照和计数，不被强行抢占。

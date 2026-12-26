@@ -75,10 +75,12 @@ impl Mock {
                                             let data=bytes::Bytes::from_static(FIXED_SSE);
                                             let body=if matches!(mode,"sse_fixed_split"|"sse_fixed_stalled") {
                                                 builder=builder.header("content-length",data.len());
-                                                let delay=if mode=="sse_fixed_stalled" {2000} else {30};
                                                 let stream=async_stream::stream! {
                                                     yield Ok::<_,std::convert::Infallible>(http_body::Frame::data(data.slice(..20)));
-                                                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                                                    if mode=="sse_fixed_stalled" {
+                                                        std::future::pending::<()>().await;
+                                                    }
+                                                    tokio::time::sleep(Duration::from_millis(30)).await;
                                                     yield Ok(http_body::Frame::data(data.slice(20..)));
                                                 };
                                                 http_body_util::StreamBody::new(stream).boxed_unsync()
@@ -2854,7 +2856,7 @@ async fn terminal_sse_credit_refusal_is_speculative_and_returns_bytes_on_drop() 
 
 #[cfg(feature = "protocol-openai")]
 #[tokio::test(flavor = "current_thread")]
-async fn terminal_eligible_sse_timeout_keeps_partial_wire_and_drains() {
+async fn terminal_eligible_sse_waits_past_lifetime_and_drains_on_cancel() {
     use bytes::Buf as _;
     use http_body_util::BodyExt as _;
     let mock = Mock::new("sse_fixed_stalled");
@@ -2874,10 +2876,12 @@ async fn terminal_eligible_sse_timeout_keeps_partial_wire_and_drains() {
     let frame = body.frame().await.unwrap().unwrap();
     let mut data = frame.into_data().ok().unwrap();
     assert_eq!(data.copy_to_bytes(data.remaining()), FIXED_SSE[..20]);
-    assert!(matches!(
-        body.frame().await.unwrap(),
-        Err(crate::Error::Timeout(_))
-    ));
+    // Only the downstream reader cancels the stalled stream.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1200), body.frame())
+            .await
+            .is_err()
+    );
     drop(body);
     assert!(g.flush_telemetry(Duration::from_secs(3)).await);
     let s = runtime.status().observation;

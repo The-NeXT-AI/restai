@@ -1023,13 +1023,25 @@ async fn gemini_upstream_uses_stream_endpoint_and_sse_query() {
     assert!(body.contains("\"total_tokens\":7"));
 }
 #[tokio::test]
-async fn parsed_stream_heartbeats_do_not_hide_idle_timeout() {
-    let upstream=mock(|_|async{Response::builder().header("content-type","text/event-stream").body(stream(async_stream::try_stream!{
-        yield Frame::data(anthropic_events()[0].clone());tokio::time::sleep(Duration::from_secs(20)).await;
-    })).unwrap()}).await;
+async fn parsed_stream_sends_heartbeats_and_finishes_beyond_idle_and_lifetime_limits() {
+    let upstream = mock(|_| async {
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(stream(async_stream::try_stream! {
+                let mut events = anthropic_events().into_iter();
+                yield Frame::data(events.next().unwrap());
+                tokio::time::sleep(Duration::from_millis(2200)).await;
+                for event in events {
+                    yield Frame::data(event);
+                }
+            }))
+            .unwrap()
+    })
+    .await;
     let mut c = config(&upstream.url, "openai", "anthropic");
     c.heartbeat_secs = 1;
     c.stream_idle_timeout_secs = 2;
+    c.max_stream_secs = 1;
     let server = gateway(c, Registry::builtins()).await;
     let body = client()
         .post(format!("{}/v1/chat/completions", server.url))
@@ -1041,9 +1053,9 @@ async fn parsed_stream_heartbeats_do_not_hide_idle_timeout() {
         .await
         .unwrap();
     assert!(body.contains(": restai heartbeat"));
-    assert!(body.contains("event: error"));
-    assert!(body.contains("timeout:"));
-    assert!(!body.contains("[DONE]"));
+    assert!(body.contains("你好"));
+    assert!(body.contains("[DONE]"));
+    assert!(!body.contains("event: error"));
 }
 #[tokio::test]
 async fn graceful_shutdown_drains_active_stream() {
@@ -1079,14 +1091,20 @@ async fn graceful_shutdown_drains_active_stream() {
 }
 
 #[tokio::test]
-async fn upstream_header_and_stream_lifetime_timeouts_are_enforced() {
+async fn converted_inference_waits_for_slow_headers_and_buffered_body() {
     let upstream = mock(|_| async {
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        Response::new(full(anthropic_reply()))
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        Response::new(stream(async_stream::try_stream! {
+            let bytes = Bytes::from(anthropic_reply().to_string());
+            yield Frame::data(bytes.slice(..1));
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            yield Frame::data(bytes.slice(1..));
+        }))
     })
     .await;
     let mut c = config(&upstream.url, "openai", "anthropic");
     c.upstream_header_timeout_secs = 1;
+    c.body_timeout_secs = 1;
     let server = gateway(c, Registry::builtins()).await;
     let r = client()
         .post(format!("{}/v1/chat/completions", server.url))
@@ -1094,22 +1112,10 @@ async fn upstream_header_and_stream_lifetime_timeouts_are_enforced() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 504);
-    let upstream=mock(|_|async{Response::builder().header("content-type","text/event-stream").body(stream(async_stream::try_stream!{yield Frame::data(anthropic_events()[0].clone());tokio::time::sleep(Duration::from_secs(10)).await;})).unwrap()}).await;
-    let mut c = config(&upstream.url, "openai", "anthropic");
-    c.max_stream_secs = 1;
-    let server = gateway(c, Registry::builtins()).await;
-    let body = client()
-        .post(format!("{}/v1/chat/completions", server.url))
-        .json(&chat(true))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(body.contains("event: error"));
-    assert!(!body.contains("[DONE]"));
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "你好");
+    assert_eq!(body["usage"]["total_tokens"], 7);
 }
 #[tokio::test]
 async fn gateway_refuses_missing_secret_at_startup() {
