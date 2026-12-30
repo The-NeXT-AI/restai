@@ -33,7 +33,7 @@ def ports():
         return [str(s.getsockname()[1]) for s in sockets]
 
 
-def config(work, mode, api, edge, ingress, http, ws):
+def config(work, mode, api, edge, ingress, http, ws, connections=2):
     tls = mode.endswith("-tls")
     pem = f'''
 [federation.tls]
@@ -68,7 +68,7 @@ import_model_alias_prefix = "edge/"
 dial_token_env = "FED"
 [federation.peers.reverse]
 token_env = "TUNNEL"
-data_connections = 2
+data_connections = {connections}
 streams_per_connection = 16
 {responses}
 upstream_url = "peer:edge"
@@ -81,7 +81,7 @@ node_id = "edge"
 [federation.reverse]
 center_url = "{target}"
 token_env = "TUNNEL"
-data_connections = 2
+data_connections = {connections}
 [[federation.peers]]
 id = "center"
 share = true
@@ -171,14 +171,14 @@ def probe(api, trial, mode):
     return dict(trial=trial, mode=mode, bytes=size, completed=n - int(status != 0), error=status)
 
 
-def run(parent, mode, trial, ms, tiny, cases):
+def run(parent, mode, trial, ms, tiny, cases, *, connections=2, cycles=1, edge_bin=BIN):
     work = parent / f"{trial}-{mode}"
     work.mkdir()
     for name in ("cert.pem", "key.pem"):
         shutil.copy(parent / name, work / name)
     args = ports()
     api, edge, ingress, http, ws = args
-    config(work, mode, *args)
+    config(work, mode, *args, connections=connections)
     with contextlib.ExitStack() as stack:
         def start(*cmd):
             return stack.enter_context(process(work, *cmd))
@@ -190,17 +190,26 @@ def run(parent, mode, trial, ms, tiny, cases):
         if mode == "cli-wss":
             group["proxy"] = start(HELP, "proxy", ingress, api)
         time.sleep(.10)
-        group["edge"] = start(BIN, "-c", "edge.toml")
+        group["edge"] = start(edge_bin, "-c", "edge.toml")
         ready(api, group)
+        if "BENCH_LOG" in os.environ:
+            label = f"trial={trial} mode={mode} connections={connections}"
+            print(f"BEGIN {label}", file=sys.stderr, flush=True)
+            # ExitStack runs this before stopping any of the processes.
+            stack.callback(print, f"END {label}", file=sys.stderr, flush=True)
         if tiny:
             yield probe(api, trial, mode)
             return
-        for case, c in cases:
-            try:
-                yield measure(work, api, group, case, c, ms, mode, trial)
-            except (RuntimeError, TimeoutError) as exc:
-                print(f"FAILED trial={trial} mode={mode} case={case} c={c}: {exc}", file=sys.stderr)
-                time.sleep(.6)
+        for cycle in range(cycles):
+            for case, c in cases:
+                try:
+                    row = measure(work, api, group, case, c, ms, mode, trial)
+                    if cycles > 1:
+                        row["cycle"] = cycle + 1
+                    yield row
+                except (RuntimeError, TimeoutError) as exc:
+                    print(f"FAILED trial={trial} cycle={cycle + 1} mode={mode} case={case} c={c}: {exc}", file=sys.stderr)
+                    time.sleep(.6)
 
 
 def measure(work, api, group, case, c, ms, mode, trial):
@@ -227,16 +236,25 @@ def main():
     parser = argparse.ArgumentParser()
     workloads = parser.add_mutually_exclusive_group()
     workloads.add_argument("--tiny", action="store_true")
+    workloads.add_argument("--mixed-cycles", type=int, metavar="N",
+                           help="Repeat concurrent small, big, SSE and WS on the same tunnels N times")
     workloads.add_argument("--cases", nargs="+", choices=sorted({name for name, _ in CASES}),
                            help="Select workloads, always in the standard order")
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--ms", type=int, default=1500)
+    parser.add_argument("--data-connections", type=int, choices=[1, 2], default=2)
+    parser.add_argument("--edge-bin", type=Path, default=BIN, help="Use a previous edge binary to test compatibility")
     parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("CPU sampling requires macOS ps fractional CPU times")
     cases = [(name, c) for name, c in CASES if not args.cases or name in args.cases]
+    if args.mixed_cycles is not None:
+        if args.mixed_cycles < 1:
+            parser.error("--mixed-cycles must be positive")
+        cases = [(name, c) for name, c in CASES if c > 1]
     writer = None
+    failed = False
     with tempfile.TemporaryDirectory() as d:
         work = Path(d)
         subprocess.run([HELP, "cert"], cwd=d, check=True)
@@ -245,12 +263,22 @@ def main():
                 mode = MODES[i]
                 if mode not in args.modes:
                     continue
-                for row in run(work, mode, trial + 1, args.ms, args.tiny, cases):
+                cycles = args.mixed_cycles or 1
+                expected = 1 if args.tiny else len(cases) * cycles
+                for row in run(work, mode, trial + 1, args.ms, args.tiny, cases,
+                               connections=args.data_connections, cycles=cycles, edge_bin=args.edge_bin.resolve()):
+                    expected -= 1
+                    if row.get("error"):
+                        failed = True
                     if writer is None:
                         writer = csv.DictWriter(sys.stdout, fieldnames=list(row), lineterminator="\n")
                         writer.writeheader()
                     writer.writerow(row)
                     sys.stdout.flush()
+                if expected:
+                    failed = True
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

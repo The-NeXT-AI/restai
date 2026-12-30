@@ -298,23 +298,92 @@ pub(super) fn json_body(output: Bytes, owner: Option<PooledBytes>, life: Lifecyc
         .into()
 }
 
+// StreamBody cannot report EOS until the next poll. Hyper would have to send
+// an extra empty HTTP/2 DATA frame, even though we know which chunk is last.
+pin_project_lite::pin_project! {
+    struct FixedBody<S> {
+        #[pin]
+        chunks: S,
+        ended: bool,
+    }
+}
+
+impl<S: Stream<Item = Result<(Output, bool)>>> http_body::Body for FixedBody<S> {
+    type Data = Output;
+    type Error = crate::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Output>>>> {
+        let this = self.project();
+        if *this.ended {
+            return std::task::Poll::Ready(None);
+        }
+        this.chunks.poll_next(cx).map(|chunk| {
+            chunk.map(|result| {
+                result.map(|(data, last)| {
+                    *this.ended = last;
+                    Frame::data(data)
+                })
+            })
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.ended
+    }
+}
+
+// Old edges can send END_STREAM separately. Consume it before releasing
+// the last chunk: a Content-Length consumer need never poll us again.
+// One deadline covers the entire tail, not each individual empty frame.
+async fn finish_tunnel_body(
+    upstream: &mut (impl Stream<Item = reqwest::Result<Bytes>> + Unpin),
+    budget: std::time::Duration,
+    life: &mut Lifecycle,
+) -> Result<()> {
+    use futures_util::StreamExt;
+    let finish = async {
+        while let Some(chunk) = upstream.next().await {
+            if !chunk.map_err(crate::Error::http)?.is_empty() {
+                return Err(crate::Error::Protocol(
+                    "upstream Content-Length mismatch".into(),
+                ));
+            }
+        }
+        Ok(())
+    };
+    let result = tokio::time::timeout(budget, finish)
+        .await
+        .unwrap_or(Err(crate::Error::Timeout("federation response end")));
+    if result.is_err() {
+        life.ctx.state.advance(Phase::Failed)?;
+    }
+    result
+}
+
 /// Known-length, opaque same-protocol JSON can bypass full-body buffering.
 /// The final data frame owns the lifecycle: Hyper may not poll a known-size
 /// body again after consuming its last byte.
-pub(super) fn raw_json(
+pub(super) async fn raw_json(
     response: super::transport::UpstreamResponse,
     mut life: Lifecycle,
     length: u64,
     read_timeout: Option<std::time::Duration>,
-) -> WireBody {
+    tunnel_end_timeout: Option<std::time::Duration>,
+) -> Result<WireBody> {
     use futures_util::StreamExt;
     if length == 0 {
-        let _ = life.ctx.state.advance(Phase::Completed);
-        return full(Bytes::new());
+        if let Some(budget) = tunnel_end_timeout {
+            finish_tunnel_body(&mut response.bytes_stream(), budget, &mut life).await?;
+        }
+        life.upstream_complete = true;
+        life.ctx.state.advance(Phase::Completed)?;
+        return Ok(full(Bytes::new()));
     }
-    frames(async_stream::try_stream! {
+    let chunks = async_stream::try_stream! {
         let mut upstream = response.bytes_stream();
-        let mut life = Some(life);
         let mut remaining = length;
         let mut read_remaining = read_timeout;
         loop {
@@ -329,7 +398,7 @@ pub(super) fn raw_json(
             let chunk = match next {
                 Ok(Some(Ok(bytes))) => bytes,
                 error => {
-                    life.as_mut().unwrap().ctx.state.advance(Phase::Failed)?;
+                    life.ctx.state.advance(Phase::Failed)?;
                     let error = if error.is_err() { crate::Error::Timeout("upstream response body") }
                         else { crate::Error::Protocol("incomplete upstream response body".into()) };
                     Err::<(), _>(error)?;
@@ -338,29 +407,42 @@ pub(super) fn raw_json(
             };
             if chunk.is_empty() { continue; }
             #[cfg(feature="otel")]
-            if let Some(owned) = life.as_mut().unwrap().observation.as_mut().and_then(|o| o.owned.as_mut()) { owned.bytes(&chunk); }
+            if let Some(owned) = life.observation.as_mut().and_then(|o| o.owned.as_mut()) { owned.bytes(&chunk); }
             if chunk.len() as u64 > remaining {
-                life.as_mut().unwrap().ctx.state.advance(Phase::Failed)?;
+                life.ctx.state.advance(Phase::Failed)?;
                 Err::<(), _>(crate::Error::Protocol("upstream Content-Length mismatch".into()))?;
             }
-            if let Some(o)=&mut life.as_mut().unwrap().observation{
+            if let Some(o) = &mut life.observation {
                 o.chunk(chunk.len(),false);
                 #[cfg(feature="otel")]
                 if let Some(owned)=&mut o.owned {owned.usage_chunk(&chunk);} else if let Some(otel)=&o.otel {otel.usage_chunk(&chunk);}
             }
             remaining -= chunk.len() as u64;
             let mut output = Output::from(chunk);
-            if remaining == 0 {
-                let finished = life.as_mut().expect("request lifecycle");
-                finished.upstream_complete = true;
-                #[cfg(feature="otel")]
-                if let Some(o) = &mut finished.observation { o.end_upstream(true, false); }
-                output.lifetime = Some(OutputLifetime::Buffered(Box::new(BufferedLifetime { life: life.take().unwrap(), _owner: None })));
+            if remaining != 0 {
+                yield (output, false);
+                continue;
             }
-            yield Frame::data(output);
-            if remaining == 0 { break; }
+            if let Some(budget) = tunnel_end_timeout {
+                finish_tunnel_body(&mut upstream, budget, &mut life).await?;
+            }
+            // Release the upstream stream slot at EOF, independently of
+            // downstream delivery. Output retains the request admission guard.
+            drop(upstream);
+            life.upstream_complete = true;
+            #[cfg(feature="otel")]
+            if let Some(o) = &mut life.observation { o.end_upstream(true, false); }
+            output.lifetime = Some(OutputLifetime::Buffered(Box::new(BufferedLifetime { life, _owner: None })));
+            yield (output, true);
+            break;
         }
-    })
+    };
+    Ok(FixedBody {
+        chunks,
+        ended: false,
+    }
+    .boxed_unsync()
+    .into())
 }
 
 // A Bytes adapter cannot observe the consumer's byte cursor. Its completion
@@ -452,6 +534,173 @@ mod tests {
         };
         (life, semaphore, finished)
     }
+    fn upstream(
+        chunks: impl Stream<Item = std::io::Result<Bytes>> + Send + 'static,
+    ) -> super::super::transport::UpstreamResponse {
+        let response = http::Response::builder()
+            .version(http::Version::HTTP_2)
+            .body(reqwest::Body::wrap_stream(chunks))
+            .unwrap();
+        super::super::transport::UpstreamResponse::new(response.into(), None)
+    }
+
+    #[tokio::test]
+    async fn raw_body_signals_end_on_last_data_and_keeps_the_write_guard() {
+        use http_body::Body as _;
+        for (parts, partial) in [(vec!["abc"], false), (vec!["a", "", "bc"], true)] {
+            let (life, semaphore, finished) = lifecycle();
+            let response = upstream(futures_util::stream::iter(
+                parts
+                    .into_iter()
+                    .map(|s| Ok(Bytes::from_static(s.as_bytes()))),
+            ));
+            let mut body = raw_json(response, life, 3, None, None).await.unwrap();
+            assert!(!body.is_end_stream());
+            if partial {
+                let mut first = body
+                    .frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_data()
+                    .ok()
+                    .unwrap();
+                assert_eq!(first.copy_to_bytes(1), "a");
+                assert!(!body.is_end_stream());
+            }
+            let mut last = body
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .ok()
+                .unwrap();
+            assert!(body.is_end_stream());
+            drop(body);
+            assert_eq!(semaphore.available_permits(), 0);
+            last.advance(if partial { 1 } else { 3 });
+            drop(last);
+            assert_eq!(semaphore.available_permits(), 1);
+            assert_eq!(
+                *finished.lock().unwrap(),
+                Some(if partial {
+                    Phase::Cancelled
+                } else {
+                    Phase::Completed
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tunnel_waits_for_legacy_end_even_when_content_length_is_zero() {
+        use http_body::Body as _;
+        for length in [0, 1] {
+            let (life, semaphore, finished) = lifecycle();
+            let (send, recv) = tokio::sync::oneshot::channel::<()>();
+            let response = upstream(async_stream::stream! {
+                if length != 0 { yield Ok(Bytes::from_static(b"x")); }
+                recv.await.unwrap();
+                yield Ok(Bytes::new());
+            });
+            let read = async {
+                let mut body = raw_json(
+                    response,
+                    life,
+                    length,
+                    None,
+                    Some(std::time::Duration::from_secs(5)),
+                )
+                .await
+                .unwrap();
+                if length == 1 {
+                    let mut last = body
+                        .frame()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .into_data()
+                        .ok()
+                        .unwrap();
+                    assert_eq!(last.copy_to_bytes(1), "x");
+                }
+                assert!(body.is_end_stream());
+                assert!(body.frame().await.is_none());
+            };
+            tokio::pin!(read);
+            assert!(futures_util::poll!(&mut read).is_pending());
+            assert_eq!(semaphore.available_permits(), 0);
+            send.send(()).unwrap();
+            read.await;
+            assert_eq!(*finished.lock().unwrap(), Some(Phase::Completed));
+            assert_eq!(semaphore.available_permits(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn tunnel_rejects_extra_data_truncation_and_failed_tail() {
+        for chunks in [
+            vec![Ok(Bytes::from_static(b"xy"))],
+            vec![Ok(Bytes::from_static(b"x")), Ok(Bytes::from_static(b"y"))],
+            vec![
+                Ok(Bytes::from_static(b"x")),
+                Err(std::io::Error::other("reset")),
+            ],
+            vec![],
+        ] {
+            let (life, semaphore, finished) = lifecycle();
+            let response = upstream(futures_util::stream::iter(chunks));
+            let mut body = raw_json(
+                response,
+                life,
+                1,
+                None,
+                Some(std::time::Duration::from_secs(1)),
+            )
+            .await
+            .unwrap();
+            assert!(body.frame().await.unwrap().is_err());
+            drop(body);
+            assert_eq!(semaphore.available_permits(), 1);
+            assert_eq!(*finished.lock().unwrap(), Some(Phase::Failed));
+        }
+    }
+
+    #[tokio::test]
+    async fn tunnel_end_deadline_and_cancellation_release_admission() {
+        use futures_util::StreamExt;
+        for cancel in [false, true] {
+            let (life, semaphore, finished) = lifecycle();
+            let response = upstream(
+                futures_util::stream::iter([Ok(Bytes::from_static(b"x"))])
+                    .chain(futures_util::stream::pending()),
+            );
+            let budget = std::time::Duration::from_millis(if cancel { 5000 } else { 5 });
+            let mut body = raw_json(response, life, 1, None, Some(budget))
+                .await
+                .unwrap();
+            if cancel {
+                assert!(futures_util::poll!(body.frame()).is_pending());
+            } else {
+                assert!(matches!(
+                    body.frame().await,
+                    Some(Err(crate::Error::Timeout(_)))
+                ));
+            }
+            drop(body);
+            assert_eq!(semaphore.available_permits(), 1);
+            assert_eq!(
+                *finished.lock().unwrap(),
+                Some(if cancel {
+                    Phase::Cancelled
+                } else {
+                    Phase::Failed
+                })
+            );
+        }
+    }
+
     #[tokio::test]
     async fn fixed_length_response_completes_without_an_eof_poll() {
         let (life, semaphore, finished) = lifecycle();

@@ -3434,7 +3434,12 @@ impl PreparedGateway {
                     .header("x-request-id", crate::logging::request_id_header(id));
                 let body = if let Some(length) = length {
                     builder = builder.header(header::CONTENT_LENGTH, length);
-                    body::raw_json(response, life, length, None)
+                    let tunnel_end_timeout = route
+                        .peer_provider
+                        .as_ref()
+                        .filter(|peer| peer.is_reverse())
+                        .map(|_| Duration::from_secs(c.body_timeout_secs));
+                    body::raw_json(response, life, length, None, tunnel_end_timeout).await?
                 } else {
                     body::raw_unknown_length(response, life, c.max_response_bytes, None, None)
                 };

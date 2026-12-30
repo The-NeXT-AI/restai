@@ -92,7 +92,7 @@ async fn bridge<S: AsyncRead + AsyncWrite + Unpin>(ws: WebSocketStream<S>, io: D
     tokio::select! { _ = inbound => {}, _ = outbound => {} }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Slot {
     Control,
     Data(usize),
@@ -134,6 +134,7 @@ struct Pool {
     ws_connections: usize,
 }
 pub(crate) struct CenterPeer {
+    node: String,
     token: [u8; 32],
     streams: usize,
     pool: Mutex<Pool>,
@@ -178,8 +179,9 @@ impl StreamSlot {
     }
 }
 impl CenterPeer {
-    pub(super) fn new(token: [u8; 32], config: &wire::ReversePeerConfig) -> Self {
+    pub(super) fn new(node: &str, token: [u8; 32], config: &wire::ReversePeerConfig) -> Self {
         Self {
+            node: node.to_owned(),
             token,
             streams: config.streams_per_connection,
             pool: Mutex::new(Pool {
@@ -297,11 +299,12 @@ impl CenterPeer {
                 .max_by_key(|ch| ch.permits.available_permits())
                 .ok_or_else(offline)?
         };
-        let permit = channel
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Busy)?;
+        let permit = channel.permits.clone().try_acquire_owned().map_err(|_| {
+            tracing::debug!(node=%self.node, websocket, streams_per_connection=self.streams,
+                    data_connections=pool.data.len(), dedicated_ws=pool.ws_connections,
+                    "federation tunnel at capacity");
+            Error::Busy
+        })?;
         Ok(StreamSlot {
             sender: channel.ready().ok_or_else(offline)?.clone(),
             permit,
@@ -448,6 +451,30 @@ async fn center_channel(upgrade: hyper::upgrade::OnUpgrade, reservation: &Reserv
     tokio::select! { _ = bridge(ws, other) => {}, _ = center_h2(io, reservation) => {} }
 }
 
+// Remote GOAWAY debug data is opaque and may contain secrets. Record the
+// protocol reason, never the peer's debug payload or request headers.
+fn connection_end(node: &str, slot: Slot, role: &str, start: Instant, result: hyper::Result<()>) {
+    use std::error::Error as _;
+    let age_ms = start.elapsed().as_millis() as u64;
+    match result {
+        Ok(()) => tracing::debug!(
+            node,
+            ?slot,
+            role,
+            age_ms,
+            "federation HTTP/2 connection closed"
+        ),
+        Err(error) => {
+            let h2 = error.source().and_then(|e| e.downcast_ref::<h2::Error>());
+            tracing::warn!(node, ?slot, role, age_ms, %error,
+                goaway = h2.is_some_and(h2::Error::is_go_away),
+                remote = h2.is_some_and(h2::Error::is_remote),
+                reason = ?h2.and_then(h2::Error::reason),
+                "federation HTTP/2 connection failed");
+        }
+    }
+}
+
 async fn center_h2<S>(io: S, reservation: &Reservation)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -472,7 +499,11 @@ where
     {
         peer.changed.notify_one();
     }
-    let _ = driver.await;
+    let start = Instant::now();
+    let result = driver.await;
+    if let Some(peer) = reservation.peer.upgrade() {
+        connection_end(&peer.node, reservation.slot, "center", start, result);
+    }
 }
 
 pub(super) fn single<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
@@ -610,6 +641,7 @@ impl Drop for Edge {
 impl EdgeRun {
     async fn reconnect(&self, slot: Slot, session: HeaderValue) {
         let mut delay = 250u64;
+        let mut reconnects = 0u64;
         loop {
             let start = Instant::now();
             self.connect(slot, &session).await;
@@ -619,6 +651,9 @@ impl EdgeRun {
             let mut random = [0u8; 2];
             let _ = SystemRandom::new().fill(&mut random);
             let jitter = u64::from(u16::from_le_bytes(random)) % (delay / 2);
+            reconnects += 1;
+            tracing::debug!(node=?self.node, ?slot, reconnects, retry_ms=delay+jitter,
+                transport=self.url.scheme(), "federation tunnel reconnect");
             sleep(Duration::from_millis(delay + jitter)).await;
             delay = (delay * 2).min(10_000);
         }
@@ -764,6 +799,14 @@ impl EdgeRun {
             // The control slot polls one catalog at a time. Data streams are
             // governed by the configured gateway and deployment admission limits.
             .max_concurrent_streams(slot.control().then_some(1));
-        let _ = h2.serve_connection(TokioIo::new(io), service).await;
+        let start = Instant::now();
+        let result = h2.serve_connection(TokioIo::new(io), service).await;
+        connection_end(
+            self.node.to_str().expect("validated node id"),
+            slot,
+            "edge",
+            start,
+            result,
+        );
     }
 }

@@ -788,7 +788,9 @@ impl PreparedGateway {
                     } else {
                         c.body_timeout_secs
                     })),
+                    None,
                 )
+                .await?
             } else {
                 body::raw_unknown_length(
                     response,

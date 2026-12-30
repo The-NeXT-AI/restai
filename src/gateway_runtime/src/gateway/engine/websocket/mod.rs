@@ -481,7 +481,6 @@ impl PreparedGateway {
         let live_model = (upstream_protocol == Protocol::OpenaiLive)
             .then(|| route.effective_model.as_ref().expect("fixed model").clone());
         tokio::spawn(async move {
-            let _stream_slot = stream_slot;
             let (_permit, _scopes, _budget, _activity, _owner, _connection) =
                 (permit, scopes, budget, activity, owner, connection);
             let operation = async {
@@ -543,6 +542,9 @@ impl PreparedGateway {
                 },
                 result = operation => result,
             };
+            // The CONNECT transport is gone. Session hooks and durable
+            // settlement retain their own guards, not the tunnel stream.
+            drop(stream_slot);
             let meter = realtime.as_ref().map(|(meter, _)| meter);
             let complete = meter.map_or(matches!(result, Ok(true)), Meter::complete);
             if let Some(meter) = meter

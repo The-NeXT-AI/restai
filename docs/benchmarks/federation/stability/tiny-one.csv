@@ -1,0 +1,7 @@
+trial,mode,bytes,completed,error
+1,cli-tls,409,1500,0
+1,cli-wss,409,1500,0
+2,cli-wss,409,1500,0
+2,cli-tls,409,1500,0
+3,cli-wss,409,1500,0
+3,cli-tls,409,1500,0

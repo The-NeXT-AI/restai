@@ -407,7 +407,7 @@ impl Bank {
                     }
                     weak.upgrade()?.reverse.clone().filter(|p| !p.retired())
                 });
-                existing.unwrap_or_else(|| Arc::new(CenterPeer::new(*token, config)))
+                existing.unwrap_or_else(|| Arc::new(CenterPeer::new(&key.id, *token, config)))
             }),
             snapshot: ArcSwapOption::empty(),
             started: AtomicBool::new(false),

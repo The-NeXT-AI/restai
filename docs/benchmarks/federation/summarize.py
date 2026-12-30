@@ -10,16 +10,18 @@ from run import CASES, MODES
 parser = argparse.ArgumentParser()
 parser.add_argument("csv", type=Path)
 parser.add_argument("--rounds", type=int, default=4, help="Number of attempted trials per mode")
+parser.add_argument("--cycles", type=int, default=1, help="Cycles per trial for --mixed-cycles runs")
 args = parser.parse_args()
-trials = {str(t + 1) for t in range(args.rounds)}
+trials = {(str(t + 1), str(c + 1)) for t in range(args.rounds) for c in range(args.cycles)}
 rows = defaultdict(dict)
 with args.csv.open() as f:
     for row in csv.DictReader(f):
         key = row["mode"], row["case"], int(row["concurrency"])
-        if row["trial"] not in trials:
-            parser.error("Trial exceeds expected number of rounds. Specify --rounds.")
-        assert row["trial"] not in rows[key]
-        rows[key][row["trial"]] = row
+        trial = row["trial"], row.get("cycle", "1")
+        if trial not in trials:
+            parser.error("Unexpected trial or cycle. Specify --rounds and --cycles.")
+        assert trial not in rows[key]
+        rows[key][trial] = row
 
 
 def median(group, field):

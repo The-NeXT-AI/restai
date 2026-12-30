@@ -1,0 +1,84 @@
+### tiny-one
+BEGIN trial=1 mode=cli-tls connections=1
+END trial=1 mode=cli-tls connections=1
+2026-12-30T08:05:49.353694Z DEBUG restai_gateway_runtime::gateway::engine::federation::tunnel: reverse federation WSS connect failed control=false
+2026-12-30T08:05:49.353724Z DEBUG restai_gateway_runtime::gateway::engine::federation::tunnel: federation tunnel reconnect node="edge" slot=Data(0) reconnects=1 retry_ms=310 transport="wss"
+BEGIN trial=1 mode=cli-wss connections=1
+END trial=1 mode=cli-wss connections=1
+2026-12-30T08:05:50.884066Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+2026-12-30T08:05:50.884503Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+BEGIN trial=2 mode=cli-wss connections=1
+END trial=2 mode=cli-wss connections=1
+2026-12-30T08:05:52.102323Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+2026-12-30T08:05:52.102402Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+BEGIN trial=2 mode=cli-tls connections=1
+END trial=2 mode=cli-tls connections=1
+2026-12-30T08:05:53.359640Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; IO error error=UnexpectedEof
+2026-12-30T08:05:53.481888Z DEBUG restai_gateway_runtime::gateway::engine::federation::tunnel: reverse federation WSS connect failed control=false
+2026-12-30T08:05:53.481914Z DEBUG restai_gateway_runtime::gateway::engine::federation::tunnel: federation tunnel reconnect node="edge" slot=Data(0) reconnects=1 retry_ms=264 transport="wss"
+BEGIN trial=3 mode=cli-wss connections=1
+END trial=3 mode=cli-wss connections=1
+2026-12-30T08:05:54.909784Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+2026-12-30T08:05:54.909844Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+BEGIN trial=3 mode=cli-tls connections=1
+END trial=3 mode=cli-tls connections=1
+
+### tiny-two
+BEGIN trial=1 mode=cli-tls connections=2
+END trial=1 mode=cli-tls connections=2
+2026-12-30T08:05:57.378929Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; IO error error=UnexpectedEof
+BEGIN trial=1 mode=cli-wss connections=2
+END trial=1 mode=cli-wss connections=2
+BEGIN trial=2 mode=cli-wss connections=2
+END trial=2 mode=cli-wss connections=2
+2026-12-30T08:05:59.914384Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+2026-12-30T08:05:59.914868Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+BEGIN trial=2 mode=cli-tls connections=2
+END trial=2 mode=cli-tls connections=2
+2026-12-30T08:06:01.191460Z DEBUG restai_gateway_runtime::gateway::engine::federation::tunnel: reverse federation WSS connect failed control=false
+2026-12-30T08:06:01.191488Z DEBUG restai_gateway_runtime::gateway::engine::federation::tunnel: federation tunnel reconnect node="edge" slot=Data(0) reconnects=1 retry_ms=343 transport="wss"
+2026-12-30T08:06:01.191559Z DEBUG restai_gateway_runtime::gateway::engine::federation::tunnel: reverse federation WSS connect failed control=false
+2026-12-30T08:06:01.191562Z DEBUG restai_gateway_runtime::gateway::engine::federation::tunnel: federation tunnel reconnect node="edge" slot=Data(1) reconnects=1 retry_ms=338 transport="wss"
+BEGIN trial=3 mode=cli-wss connections=2
+END trial=3 mode=cli-wss connections=2
+2026-12-30T08:06:02.708264Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+2026-12-30T08:06:02.708305Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+BEGIN trial=3 mode=cli-tls connections=2
+END trial=3 mode=cli-tls connections=2
+
+### legacy-tiny
+BEGIN trial=1 mode=cli-tls connections=1
+END trial=1 mode=cli-tls connections=1
+2026-12-30T08:06:05.192724Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; IO error error=UnexpectedEof
+2026-12-30T08:06:05.192801Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; IO error error=UnexpectedEof
+2026-12-30T08:06:05.315344Z DEBUG restai_gateway_runtime::gateway::engine::federation::tunnel: reverse federation WSS connect failed control=false
+BEGIN trial=1 mode=cli-wss connections=1
+END trial=1 mode=cli-wss connections=1
+2026-12-30T08:06:06.853726Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+2026-12-30T08:06:06.853740Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+
+### mixed
+BEGIN trial=1 mode=cli-tls connections=1
+END trial=1 mode=cli-tls connections=1
+2026-12-30T08:01:45.085301Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; IO error error=ConnectionReset
+2026-12-30T08:01:45.085639Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; IO error error=UnexpectedEof
+2026-12-30T08:01:45.085678Z  WARN restai_gateway_runtime::gateway::engine::federation::tunnel: federation HTTP/2 connection failed node="edge" slot=Data(0) role="center" age_ms=18399 error=connection error goaway=false remote=false reason=None
+2026-12-30T08:01:45.085695Z  WARN restai_gateway_runtime::gateway::engine::federation::tunnel: federation HTTP/2 connection failed node="edge" slot=Control role="center" age_ms=18399 error=connection error goaway=false remote=false reason=None
+BEGIN trial=1 mode=cli-wss connections=1
+END trial=1 mode=cli-wss connections=1
+
+### big
+BEGIN trial=1 mode=cli-tls connections=1
+END trial=1 mode=cli-tls connections=1
+BEGIN trial=2 mode=cli-tls connections=1
+END trial=2 mode=cli-tls connections=1
+BEGIN trial=3 mode=cli-tls connections=1
+END trial=3 mode=cli-tls connections=1
+
+### legacy-mixed
+BEGIN trial=1 mode=cli-tls connections=1
+END trial=1 mode=cli-tls connections=1
+2026-12-30T08:02:43.720460Z DEBUG restai_gateway_runtime::gateway::engine::federation::tunnel: reverse federation WSS connect failed control=false
+BEGIN trial=1 mode=cli-wss connections=1
+END trial=1 mode=cli-wss connections=1
+2026-12-30T08:02:53.642223Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)

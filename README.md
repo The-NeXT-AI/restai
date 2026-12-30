@@ -322,6 +322,7 @@ accept_token_env = "EDGE_B_FEDERATION_TOKEN"
 - 两端分别配置相同的隧道密钥和联邦密钥；两把密钥必须不同。为每个边缘独立生成密钥。默认只允许目录和 Chat Completions（普通 JSON 与 SSE）。可另行授权下文的原生 Responses WebSocket。隧道不开放管理、任意 URL、端口转发、Realtime 或 HTTP Responses。`edge-b/local-model` 是客户端在中心请求时使用的模型名。
 - 中心现有 HTTPS 入口须对 `/_restai/federation/v1/tunnel` 转发 HTTP/1.1 WebSocket Upgrade、`Authorization`、子协议和 `X-RestAI-*` 握手头；建议代理空闲超时至少 60 秒。外部使用 `wss://`；`ws://` 只允许边缘配置为 IP loopback 测试地址。私有 CA 在边缘用 `upstream_ca_file` 加入信任，仍校验证书名。
 - 每个边缘一条控制连接、若干条数据连接；每条连接承载有界的 HTTP/2 流。控制断开时目录立即失效，同一会话的数据连接关闭；单条数据连接断开不影响其他数据连接。边缘退避重连，中心重新拉取目录，不重放已发出的请求。连接离线或池满时，新调用返回 `503`；已开始的 SSE 在连接中断时终止。
+- 对反向隧道透传的固定长度 Chat 响应，边缘在最后一块正文上设置 HTTP/2 结束标记。中心也兼容旧边缘单独发送的结束帧。读满声明长度后，中心最多再等待 `body_timeout_secs` 秒确认流结束，超时或尾部异常时终止响应。详见[长连接稳定性复测](docs/benchmarks/federation/stability/README.md)。
 - 隧道池由中心**进程内**的 workers 共享。首版不跨中心进程共享会话：一个边缘的控制连接、数据连接及对它的推理请求需落到同一中心进程。常驻隧道连接也占用中心 `max_connections`，部署时与业务连接一起预留容量。
 
 ### 原生 TCP + TLS + HTTP/2 反向联邦

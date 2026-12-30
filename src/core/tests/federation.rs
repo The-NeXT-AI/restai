@@ -244,6 +244,9 @@ async fn upstream() -> Upstream {
                                         .body(StreamBody::new(stream).boxed_unsync()).unwrap()
                                 } else {
                                     let mut response = json!({"model":model,"auth":auth});
+                                    if request["user"] == "large-response" {
+                                        response["content"] = Value::String("x".repeat(128 * 1024));
+                                    }
                                     if let Some(options) = request.get("prompt_cache_options") {
                                         response["prompt_cache_options"] = options.clone();
                                         response["input"] = request["input"].clone();
@@ -962,6 +965,47 @@ async fn forward_proxy(
     (address, connections, task)
 }
 
+fn native(center: &Gateway, edge: &Gateway) -> (String, String) {
+    let keys = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    fs::write(center.directory.join("cert.pem"), keys.cert.pem()).unwrap();
+    fs::write(
+        center.directory.join("key.pem"),
+        keys.signing_key.serialize_pem(),
+    )
+    .unwrap();
+    fs::write(edge.directory.join("center.pem"), keys.cert.pem()).unwrap();
+    let addr = StdListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    (
+        format!(
+            r#"
+[federation.tls]
+listen = "{addr}"
+cert_file = "cert.pem"
+key_file = "key.pem"
+"#
+        ),
+        format!("tls://{addr}"),
+    )
+}
+
+async fn secure_transport(
+    center: &Gateway,
+    edge: &Gateway,
+    native_tls: bool,
+) -> (String, String, Option<JoinHandle<()>>) {
+    if native_tls {
+        let (tls, url) = native(center, edge);
+        (tls, url, None)
+    } else {
+        let (addr, ca, task) = tls_ingress(center.address, "127.0.0.1").await;
+        fs::write(edge.directory.join("center.pem"), ca).unwrap();
+        (String::new(), format!("wss://{addr}{TUNNEL}"), Some(task))
+    }
+}
+
 fn reverse_center(center: &Gateway, data: usize, streams: usize) -> String {
     format!(
         r#"{}
@@ -996,6 +1040,86 @@ accept_token_env = "TEST_A_TO_B"
         center.address,
         fixed(upstream, "local")
     )
+}
+
+// One data channel makes connection loss visible immediately. No retries
+// after readiness, including between the small and multi-window responses.
+async fn fixed_length_tunnel(native_tls: bool) {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    let upstream = upstream().await;
+    let (mut center, mut edge) = (Gateway::new(), Gateway::new());
+    let (tls, url, ingress) = secure_transport(&center, &edge, native_tls).await;
+    center.write(&(reverse_center(&center, 1, 16) + &tls));
+    edge.write(&format!(
+        "upstream_ca_file = \"center.pem\"\n{}",
+        reverse_edge(&edge, &center, &upstream, 1)
+            .replace(&format!("ws://{}{TUNNEL}", center.address), &url)
+    ));
+    center.start(&client).await;
+    edge.start(&client).await;
+    let expected = wait_ok(&client, &center).await.bytes().await.unwrap();
+    assert!(expected.len() < 256);
+    let before = upstream.requests.load(Ordering::Relaxed);
+    for n in 0..1500 {
+        let response = call(&client, &center, "b/local").await;
+        assert_eq!(response.status(), StatusCode::OK, "serial request {n}");
+        assert_eq!(response.bytes().await.unwrap(), expected);
+    }
+    let content = "x".repeat(128 * 1024);
+    for _ in 0..4 {
+        let mut calls = Vec::new();
+        for lane in 0..16 {
+            let client = &client;
+            let center = &center;
+            let expected = &expected;
+            let content = &content;
+            calls.push(async move {
+                if lane % 2 == 0 {
+                    let response = call(client, center, "b/local").await;
+                    assert_eq!(
+                        response.error_for_status().unwrap().bytes().await.unwrap(),
+                        *expected
+                    );
+                } else {
+                    let response = client
+                        .post(center.url(CHAT))
+                        .bearer_auth("public-client-key")
+                        .json(&json!({"model":"b/local", "messages":[], "user":"large-response"}))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap();
+                    assert_eq!(
+                        response.json::<Value>().await.unwrap()["content"].as_str(),
+                        Some(content.as_str())
+                    );
+                }
+            });
+        }
+        futures_util::future::join_all(calls).await;
+    }
+    assert_eq!(
+        upstream.requests.load(Ordering::Relaxed) - before,
+        1500 + 4 * 16
+    );
+    if let Some(ingress) = ingress {
+        ingress.abort();
+    }
+}
+
+#[tokio::test]
+async fn native_tls_reuses_one_channel_for_fixed_length_responses() {
+    fixed_length_tunnel(true).await;
+}
+
+#[tokio::test]
+async fn wss_reuses_one_channel_for_fixed_length_responses() {
+    fixed_length_tunnel(false).await;
 }
 
 #[tokio::test]

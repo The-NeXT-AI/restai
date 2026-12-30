@@ -31,32 +31,6 @@ fn request(center: &Gateway, key: &str) -> WsRequest {
     req
 }
 
-fn native(center: &Gateway, edge: &Gateway) -> (String, String) {
-    let keys = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-    fs::write(center.directory.join("cert.pem"), keys.cert.pem()).unwrap();
-    fs::write(
-        center.directory.join("key.pem"),
-        keys.signing_key.serialize_pem(),
-    )
-    .unwrap();
-    fs::write(edge.directory.join("center.pem"), keys.cert.pem()).unwrap();
-    let addr = StdListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    (
-        format!(
-            r#"
-[federation.tls]
-listen = "{addr}"
-cert_file = "cert.pem"
-key_file = "key.pem"
-"#
-        ),
-        format!("tls://{addr}"),
-    )
-}
-
 async fn exercise(native_tls: bool) {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -66,15 +40,7 @@ async fn exercise(native_tls: bool) {
     let chat = upstream().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (mut center, mut edge) = (Gateway::new(), Gateway::new());
-    let mut ingress = None;
-    let (tls, url) = if native_tls {
-        native(&center, &edge)
-    } else {
-        let (addr, ca, task) = tls_ingress(center.address, "127.0.0.1").await;
-        ingress = Some(task);
-        fs::write(edge.directory.join("center.pem"), ca).unwrap();
-        (String::new(), format!("wss://{addr}{TUNNEL}"))
-    };
+    let (tls, url, ingress) = secure_transport(&center, &edge, native_tls).await;
     let connections = if native_tls { 2 } else { 1 };
     let dedicated = if native_tls {
         "websocket_connections = 1\n"

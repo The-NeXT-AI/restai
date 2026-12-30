@@ -2087,6 +2087,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "futures-util",
+ "h2",
  "hashbrown 0.16.1",
  "http",
  "http-body",
