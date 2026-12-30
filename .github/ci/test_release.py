@@ -443,10 +443,18 @@ class WorkflowContract(unittest.TestCase):
         packages = tomllib.loads((release.ROOT / "Cargo.lock").read_text())["package"]
         self.assertEqual({p["version"] for p in packages if p["name"] == "wasm-bindgen"}, {"0.2.129"})
 
+    def test_explicit_release_version(self):
+        with patch("sys.argv", ["release.py", "version", "--version", "0.2.0"]), patch("sys.stdout", new_callable=io.StringIO) as output:
+            release.main()
+        self.assertEqual(output.getvalue(), "version=0.2.0\ntag=v0.2.0\n")
+
     def test_release_runs_manually_and_publishes_only_from_main(self):
         workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
         trigger = workflow.split("\non:\n", 1)[1].split("\n\n", 1)[0]
-        self.assertEqual(trigger, "  workflow_dispatch:")
+        self.assertEqual(re.findall(r"^  [^ ].*", trigger, re.MULTILINE), ["  workflow_dispatch:"])
+        self.assertIn("      version:", trigger)
+        self.assertIn("        required: true", trigger)
+        self.assertIn('version --version "$REQUESTED_VERSION"', workflow)
         version = workflow.split("  version:\n", 1)[1].split("  native:\n", 1)[0]
         self.assertIn("if: github.ref == 'refs/heads/main'\n", version)
         publish = workflow.split("  publish:\n", 1)[1]

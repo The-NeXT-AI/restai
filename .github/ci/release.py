@@ -419,7 +419,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     version = sub.add_parser("version")
-    version.add_argument("--run-number", type=int, required=True)
+    selection = version.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--run-number", type=int)
+    selection.add_argument("--version", type=checked_version)
     version.add_argument("--github-output", type=Path)
     for command in ("stamp", "native", "wasm", "source", "verify", "smoke-native", "smoke-source"):
         p = sub.add_parser(command)
@@ -435,7 +437,7 @@ def main():
     args = parser.parse_args()
     if args.command == "version":
         base = tomllib.loads((ROOT / "src/core/Cargo.toml").read_text())["package"]["version"]
-        result = release_version(base, args.run_number)
+        result = args.version or release_version(base, args.run_number)
         text = f"version={result}\ntag=v{result}\n"
         print(text, end="")
         if args.github_output:

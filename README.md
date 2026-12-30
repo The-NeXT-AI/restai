@@ -157,7 +157,7 @@ Windows disables `SO_REUSEADDR` on listeners and handles Ctrl-C, Ctrl-Break, and
 
 ### 4. Prebuilt Releases
 
-Releases are published manually from `main` via `gh workflow run release.yml --ref main` (see [release.yml](.github/workflows/release.yml)). Each release ships verified **Linux / macOS / Windows (x64 & ARM64)** CLI binaries, Rust Gateway Embed rlibs, Client C ABI dynamic/static libraries, baseline & SIMD WASM/JS bundles, and a Cargo source SDK, accompanied by build provenance metadata and SHA256 checksums. For standard Rust/Cargo projects, prefer the Cargo source SDK (the prebuilt Rust Embed archive is compiler-specific and not a stable C ABI).
+Releases are published manually from `main` via `gh workflow run release.yml --ref main -f version=0.2.0` (see [release.yml](.github/workflows/release.yml)). Each release ships verified **Linux / macOS / Windows (x64 & ARM64)** CLI binaries, Rust Gateway Embed rlibs, Client C ABI dynamic/static libraries, baseline & SIMD WASM/JS bundles, and a Cargo source SDK, accompanied by build provenance metadata and SHA256 checksums. For standard Rust/Cargo projects, prefer the Cargo source SDK (the prebuilt Rust Embed archive is compiler-specific and not a stable C ABI).
 
 ---
 

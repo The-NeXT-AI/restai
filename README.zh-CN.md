@@ -157,7 +157,7 @@ Windows 已禁用监听端口 `SO_REUSEADDR`，并注册 Ctrl-C / Ctrl-Break / �
 
 ### 4. 预构建发布包
 
-发布时在 `main` 分支手动触发 `gh workflow run release.yml --ref main`（见 [release.yml](.github/workflows/release.yml)）。每个版本提供经校验的 **Linux / macOS / Windows（x64 与 ARM64）** CLI、网关 Rust Embed、客户端 C ABI 动态/静态库、baseline 与 SIMD WASM/JS 包以及 Cargo source SDK，并附带构建来源信息与 SHA256 校验和。常规 Rust/Cargo 集成请优先使用 Cargo source SDK（预构建 Rust Embed 与编译器版本绑定，不提供稳定 C ABI）。
+发布时在 `main` 分支手动触发 `gh workflow run release.yml --ref main -f version=0.2.0`（见 [release.yml](.github/workflows/release.yml)）。每个版本提供经校验的 **Linux / macOS / Windows（x64 与 ARM64）** CLI、网关 Rust Embed、客户端 C ABI 动态/静态库、baseline 与 SIMD WASM/JS 包以及 Cargo source SDK，并附带构建来源信息与 SHA256 校验和。常规 Rust/Cargo 集成请优先使用 Cargo source SDK（预构建 Rust Embed 与编译器版本绑定，不提供稳定 C ABI）。
 
 ---
 
