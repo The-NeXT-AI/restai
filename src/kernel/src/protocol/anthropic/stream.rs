@@ -136,30 +136,49 @@ impl Decoder {
             billing.observe_ref("anthropic", v)?;
             self.billing_invalid |= billing.provider_details.as_ref().is_some_and(|d| d.invalid);
         }
-        if v.get("error").is_some() || v.at("type") == "error" {
-            return Err(protocol("upstream emitted an error event"));
-        }
-        for field in ["id", "responseId", "model", "modelVersion"] {
-            if v.at(field).as_str().is_some_and(|s| s.len() > 512) {
-                return Err(Error::Limit("upstream stream metadata"));
+        // Ref::get walks the entire SIMD tape object to honor the last key.
+        // Collect common fields in one pass, including late error/resumption flags.
+        let object = v
+            .as_object()
+            .ok_or_else(|| protocol("missing event type"))?;
+        let (mut kind, mut index, mut delta) = (None, None, None);
+        let (mut replayed, mut incomplete, mut metadata) = (false, false, false);
+        for (key, value) in object.iter() {
+            match key {
+                "type" => kind = value.as_str(),
+                "index" => index = value.as_u64(),
+                "delta" => delta = Some(value),
+                "replayed" => replayed = value.as_bool() == Some(true),
+                "incomplete" => incomplete = value.as_bool() == Some(true),
+                "error" => return Err(protocol("upstream emitted an error event")),
+                "id" | "responseId" | "model" | "modelVersion" => metadata = true,
+                _ => {}
             }
         }
-        let kind = v
-            .at("type")
-            .as_str()
-            .ok_or_else(|| protocol("missing event type"))?;
+        if kind == Some("error") {
+            return Err(protocol("upstream emitted an error event"));
+        }
+        if metadata {
+            for field in ["id", "responseId", "model", "modelVersion"] {
+                if v.at(field).as_str().is_some_and(|s| s.len() > 512) {
+                    return Err(Error::Limit("upstream stream metadata"));
+                }
+            }
+        }
+        let kind = kind.ok_or_else(|| protocol("missing event type"))?;
+        let block_index = || {
+            index
+                .map(|i| i as usize)
+                .ok_or_else(|| protocol("missing block index"))
+        };
         if let Some(name) = event_kind
             && name != kind
         {
             return Err(protocol("SSE event/type mismatch"));
         }
-        if v.at("replayed").as_bool() == Some(true)
-            || v.at("incomplete").as_bool() == Some(true)
-            || v.at("delta")
-                .at("stop_details")
-                .at("resumption")
-                .get("token")
-                .is_some()
+        if replayed
+            || incomplete
+            || delta.is_some_and(|d| d.at("stop_details").at("resumption").get("token").is_some())
         {
             return Err(Error::Unsupported(
                 "resumable output requires native Anthropic Messages".into(),
@@ -183,11 +202,7 @@ impl Decoder {
                 if !self.started || self.finished {
                     return Err(protocol("content outside active message"));
                 }
-                let i = v
-                    .at("index")
-                    .as_u64()
-                    .ok_or_else(|| protocol("missing block index"))?
-                    as usize;
+                let i = block_index()?;
                 if self.blocks.contains_key(&i) || self.blocks.len() >= 128 {
                     return Err(protocol("duplicate/excessive content blocks"));
                 }
@@ -242,12 +257,8 @@ impl Decoder {
                 if self.finished {
                     return Err(protocol("delta after finish"));
                 }
-                let i = v
-                    .at("index")
-                    .as_u64()
-                    .ok_or_else(|| protocol("missing block index"))?
-                    as usize;
-                let d = v.at("delta");
+                let i = block_index()?;
+                let d = delta.ok_or_else(|| protocol("delta does not match open block"))?;
                 match (self.blocks.get(&i), d.at("type").as_str()) {
                     (Some(Block::Thinking { signed: false }), Some("thinking_delta")) => {
                         let text = string(d, "thinking")?;
@@ -279,11 +290,7 @@ impl Decoder {
                 }
             }
             "content_block_stop" => {
-                let i = v
-                    .at("index")
-                    .as_u64()
-                    .ok_or_else(|| protocol("missing block index"))?
-                    as usize;
+                let i = block_index()?;
                 match self.blocks.remove(&i) {
                     Some(Block::Thinking { .. }) => out.push(Delta::ReasoningEnd),
                     Some(_) => {}
@@ -320,8 +327,7 @@ impl Decoder {
 
         if self.billing.is_some()
             && self.finished
-            && (v.at("type") == "message_delta"
-                && v.at("usage").at("output_tokens").as_u64().is_some())
+            && (kind == "message_delta" && v.at("usage").at("output_tokens").as_u64().is_some())
         {
             self.billing_final = true;
         }

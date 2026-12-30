@@ -4,6 +4,34 @@ use crate::{Error, Result};
 use serde_json::Value;
 use serde_json::json;
 
+/// Closed subset requiring neither compatibility rewrites nor optional Chat
+/// features. Keep extensions, alternate limits and structured history on the
+/// general path. This is called only on an already parsed, unique-key map.
+pub(super) fn plain_chat(body: &serde_json::Map<String, Value>) -> bool {
+    body.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "model" | "messages" | "stream" | "max_tokens" | "temperature" | "top_p"
+        )
+    }) && body.get("model").is_some_and(Value::is_string)
+        && body
+            .get("max_tokens")
+            .is_none_or(|v| v.as_u64().is_some_and(|n| n > 0))
+        && body
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|messages| {
+                messages.iter().all(|m| {
+                    m.as_object().is_some_and(|o| o.len() == 2)
+                        && matches!(
+                            m["role"].as_str(),
+                            Some("user" | "assistant" | "system" | "developer")
+                        )
+                        && m["content"].is_string()
+                })
+            })
+}
+
 pub(super) fn base(v: Ref<'_>) -> GenerateRequest {
     GenerateRequest {
         model: v.at("model").as_str().unwrap_or_default().to_owned(),

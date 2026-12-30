@@ -450,3 +450,78 @@ fn ranking_only_forwards_selected_fields_and_keeps_token_limits() {
     body["max_tokens_per_doc"] = json!(32);
     assert!(rank(body).is_err());
 }
+
+#[test]
+fn plain_chat_owned_matches_borrowed_and_preserves_validation() {
+    let chat = builtin_adapter(CHAT).unwrap();
+    let claude = builtin_adapter(CLAUDE).unwrap();
+    let path = "/v1/chat/completions";
+    let mut body = json!({"model":"demo","messages":[
+        {"role":"system","content":"rules"},
+        {"role":"user","content":"引号\"\n\\\u{0000}"},
+        {"role":"assistant","content":""},
+        {"role":"developer","content":"instructions"},
+        {"role":"user","content":"next"}
+    ]});
+    for stream in [false, true] {
+        body["stream"] = json!(stream);
+        for params in [
+            json!({}),
+            json!({"max_tokens":1,"temperature":0.25,"top_p":0.75}),
+        ] {
+            let mut input = body.clone();
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(params.as_object().unwrap().clone());
+            let mut buf = serde_json::to_vec(&input).unwrap();
+            let (_, borrowed) = chat.decode_request_buffer(&mut buf, path).unwrap();
+            let original = input.clone();
+            let plan = Conversion::prepare(CHAT, Some(CLAUDE), &mut input).unwrap();
+            assert!(plan.adjustments().is_empty());
+            assert_eq!(input, original);
+            let owned = chat.decode_request(input).unwrap();
+            assert_eq!(json!(owned), json!(borrowed));
+            assert_eq!(
+                plan.finish(claude.encode_request(&owned).unwrap()).unwrap(),
+                claude.encode_request(&borrowed).unwrap()
+            );
+        }
+    }
+    for patch in [
+        json!({"stream":null}),
+        json!({"temperature":false}),
+        json!({"top_p":"bad"}),
+        json!({"max_tokens":0}),
+        json!({"messages":[]}),
+        json!({"messages":[{"role":"bogus","content":"x"}]}),
+    ] {
+        let mut input = body.clone();
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        let mut buf = serde_json::to_vec(&input).unwrap();
+        assert!(chat.decode_request_buffer(&mut buf, path).is_err());
+        assert!(chat.decode_request(input.clone()).is_err());
+        assert!(wire(CHAT, CLAUDE, input, true).is_err());
+    }
+}
+
+#[test]
+fn plain_chat_extensions_still_use_compatibility_rules() {
+    let mut input = json!({"model":"m","max_tokens":100,"max_completion_tokens":7,
+         "messages":[{"role":"user","name":"a","content":"hi"}],"vendor":1});
+    let plan = Conversion::prepare(CHAT, Some(CLAUDE), &mut input).unwrap();
+    assert!(plan.adjustments().contains(&"token_limit"));
+    assert!(plan.adjustments().contains(&"vendor_extension"));
+    assert!(input["messages"][0].get("name").is_none());
+    let r = builtin_adapter(CHAT)
+        .unwrap()
+        .decode_request(input)
+        .unwrap();
+    assert_eq!(r.max_tokens, Some(7));
+    let unresolved =
+        json!({"messages":[{"role":"user","content":"x"}],"previous_response_id":"unresolved"});
+    assert!(wire(CHAT, CLAUDE, unresolved, true).is_err());
+}

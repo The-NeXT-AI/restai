@@ -6,14 +6,12 @@ use serde_json::{Value, json};
 pub(super) fn decode_ref(v: Ref<'_>) -> Result<Completion> {
     let mut c = Completion {
         openai_metadata: None,
-        id: v.at("id").as_str().unwrap_or("restai").into(),
-        model: v.at("model").as_str().unwrap_or_default().into(),
+        id: string(v, "id")?,
+        model: string(v, "model")?,
         content: Vec::new(),
         reason: StopReason::Stop,
         usage: Usage::default(),
     };
-    c.id = string(v, "id")?;
-    c.model = string(v, "model")?;
     c.reason = parse_reason(&string(v, "stop_reason")?)?;
     if v.at("incomplete_content")
         .as_array()

@@ -187,7 +187,10 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
                 _ => return Err(Error::Protocol("tool result in completion".into())),
             }
         }
-        let mut m = json!({"role":"assistant","content":if text.is_empty()&&(!tools.is_empty()||refusal.is_some()){Value::Null}else{json!(text)}});
+        let mut m = json!({"role":"assistant","content":null});
+        if !text.is_empty() || (tools.is_empty() && refusal.is_none()) {
+            m["content"] = Value::String(text);
+        }
         m.as_object_mut().unwrap().extend(
             super::super::reasoning::chat_fields(&c.content)?
                 .as_object()
@@ -199,9 +202,11 @@ pub(super) fn encode(c: &Completion) -> Result<Value> {
         }
         attach_annotations(&mut m, annotations);
         if !tools.is_empty() {
-            m["tool_calls"] = json!(tools);
+            m["tool_calls"] = Value::Array(tools);
         }
-        let mut output = json!({"id":c.id,"object":"chat.completion","created":super::super::now(),"model":c.model,"choices":[{"index":0,"message":m,"finish_reason":reason}],"usage":wire_usage(c.usage)});
+        let mut output = json!({"id":c.id,"object":"chat.completion","created":super::super::now(),"model":c.model,"choices":[{"index":0,"message":null,"finish_reason":reason}],"usage":null});
+        output["choices"][0]["message"] = m;
+        output["usage"] = wire_usage(c.usage);
         if !tokens.is_empty() {
             output["choices"][0]["logprobs"] = json!({"content":tokens,"refusal":null});
         }

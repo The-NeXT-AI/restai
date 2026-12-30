@@ -109,7 +109,7 @@ impl ProtocolAdapter for Adapter {
         })
     }
     fn decode_request(&self, value: Value) -> Result<GenerateRequest> {
-        request::decode_ref(crate::json::Ref::Compat(&value))
+        request::decode_owned(value)
     }
     fn encode_request(&self, request: &GenerateRequest) -> Result<Value> {
         request::encode(request)

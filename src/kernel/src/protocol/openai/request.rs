@@ -4,6 +4,39 @@ use crate::json::Ref;
 use crate::{Error, Result};
 use serde_json::{Value, json};
 
+/// Compatibility conversion already owns the JSON tree. Move text out of
+/// it instead of copying the prompt again. Borrowed inputs use decode_ref.
+pub(super) fn decode_owned(mut value: Value) -> Result<GenerateRequest> {
+    let Some(body) = value.as_object_mut().filter(|body| plain_chat(body)) else {
+        return decode_ref(Ref::Compat(&value));
+    };
+    let messages = body
+        .get_mut("messages")
+        .expect("plain Chat messages")
+        .take();
+    let v = Ref::Compat(&value);
+    let mut r = base(v);
+    r.max_tokens = opt_u64(v, "max_tokens")?;
+    r.temperature = opt_f64(v, "temperature")?;
+    r.top_p = opt_f64(v, "top_p")?;
+    let Value::Array(messages) = messages else {
+        unreachable!("plain Chat messages")
+    };
+    for mut message in messages {
+        let Value::String(role) = message["role"].take() else {
+            unreachable!("plain Chat role")
+        };
+        let Value::String(text) = message["content"].take() else {
+            unreachable!("plain Chat content")
+        };
+        r.messages.push(Message {
+            role,
+            content: vec![Content::Text(text)],
+        });
+    }
+    validate(r, v)
+}
+
 pub(super) fn decode_ref(v: Ref<'_>) -> Result<GenerateRequest> {
     let mut r = base(v);
     r.generation_options = super::super::generation::decode(v, "openai")?;

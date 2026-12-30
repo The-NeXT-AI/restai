@@ -485,22 +485,30 @@ impl Encoder {
         Ok(())
     }
     fn chat_text(&self, text: &str) -> Result<Event> {
-        let mut data = Vec::with_capacity(self.chat_prefix.len() + text.len() + 48);
+        let mut data = Vec::with_capacity(
+            self.context
+                .delta_capacity(self.chat_prefix.len() + text.len() + 48),
+        );
         data.extend_from_slice(&self.chat_prefix);
         data.extend_from_slice(br#"{"content":"#);
         simd_json::to_writer(&mut data, text)?;
         data.extend_from_slice(br#"},"finish_reason":null}]}"#);
-        Ok(self.context.pad_delta(Event::data(Bytes::from(data))))
+        self.context.pad_delta_json(&mut data);
+        Ok(Event::data(Bytes::from(data)))
     }
     fn chat_arguments(&self, index: usize, args: &str) -> Result<Event> {
-        let mut data = Vec::with_capacity(self.chat_prefix.len() + args.len() + 104);
+        let mut data = Vec::with_capacity(
+            self.context
+                .delta_capacity(self.chat_prefix.len() + args.len() + 104),
+        );
         data.extend_from_slice(&self.chat_prefix);
         data.extend_from_slice(br#"{"tool_calls":[{"index":"#);
         write!(&mut data, "{index}")?;
         data.extend_from_slice(br#", "function":{"arguments":"#);
         simd_json::to_writer(&mut data, args)?;
         data.extend_from_slice(br#"}}]},"finish_reason":null}]}"#);
-        Ok(self.context.pad_delta(Event::data(Bytes::from(data))))
+        self.context.pad_delta_json(&mut data);
+        Ok(Event::data(Bytes::from(data)))
     }
     fn chat<D: Serialize>(&self, delta: D, finish: Value) -> Result<Event> {
         let active = finish.is_null();

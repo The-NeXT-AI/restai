@@ -1,0 +1,927 @@
+{
+  "metadata": {
+    "date": "2026-12-30T16:50:06+0800",
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "workers": 2,
+    "duration_s": 5.0,
+    "burst_duration_s": 6.0,
+    "rounds": 5,
+    "concurrency": [
+      32
+    ],
+    "cpu_count": 8,
+    "load_start": [
+      167.7607421875,
+      84.63330078125,
+      57.91650390625
+    ],
+    "binary_sha256": {
+      "restai": "59c46a3b4381e43b77845dc530106aa390fb7f05067a7dfc5e30304615b64ee5",
+      "restai_before": "fc464ae6498939d4fc48f6ad5b78de3b65a691f77d6dc24ba6ab78a913156125",
+      "bench": "0f3c0abd79b3a1bec542d77030ed6866d4767e6f291729b32f58af3de34f5f2b"
+    },
+    "usage_timebase_seconds_per_tick": 4.166666666666666e-08,
+    "mock_gomaxprocs": 4,
+    "loadgen_gomaxprocs": 2,
+    "load_model": "closed-loop HTTP/1.1 keepalive; completion drain included",
+    "harness_sha256": {
+      "benchmark_gateways.py": "aa14b615c6d79ffa481e20aec18f0abd54e21fb0e7fcff9755ca4b76b80bf193",
+      "gateway_bench.go": "c75260de4352c11a9f9dadc36cdd4d191209faf841dc562e42cdd96ea2b2abe7"
+    },
+    "completed": true,
+    "load_end": [
+      157.36572265625,
+      100.92822265625,
+      66.638671875
+    ]
+  },
+  "semantic_checks": [
+    {
+      "kind": "direct",
+      "case": "sse_small_convert",
+      "round": 0,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "openai",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/openai/v1/chat/completions",
+      "upstream_stream": true
+    },
+    {
+      "kind": "restai",
+      "case": "sse_small_convert",
+      "round": 0,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "anthropic",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/anthropic/v1/messages",
+      "upstream_stream": true
+    },
+    {
+      "kind": "restai_before",
+      "case": "sse_small_convert",
+      "round": 0,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "anthropic",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/anthropic/v1/messages",
+      "upstream_stream": true
+    },
+    {
+      "kind": "direct",
+      "case": "sse_small_convert",
+      "round": 1,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "openai",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/openai/v1/chat/completions",
+      "upstream_stream": true
+    },
+    {
+      "kind": "restai_before",
+      "case": "sse_small_convert",
+      "round": 1,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "anthropic",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/anthropic/v1/messages",
+      "upstream_stream": true
+    },
+    {
+      "kind": "restai",
+      "case": "sse_small_convert",
+      "round": 1,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "anthropic",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/anthropic/v1/messages",
+      "upstream_stream": true
+    },
+    {
+      "kind": "restai_before",
+      "case": "sse_small_convert",
+      "round": 2,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "anthropic",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/anthropic/v1/messages",
+      "upstream_stream": true
+    },
+    {
+      "kind": "direct",
+      "case": "sse_small_convert",
+      "round": 2,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "openai",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/openai/v1/chat/completions",
+      "upstream_stream": true
+    },
+    {
+      "kind": "restai",
+      "case": "sse_small_convert",
+      "round": 2,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "anthropic",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/anthropic/v1/messages",
+      "upstream_stream": true
+    },
+    {
+      "kind": "restai_before",
+      "case": "sse_small_convert",
+      "round": 3,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "anthropic",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/anthropic/v1/messages",
+      "upstream_stream": true
+    },
+    {
+      "kind": "restai",
+      "case": "sse_small_convert",
+      "round": 3,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "anthropic",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/anthropic/v1/messages",
+      "upstream_stream": true
+    },
+    {
+      "kind": "direct",
+      "case": "sse_small_convert",
+      "round": 3,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "openai",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/openai/v1/chat/completions",
+      "upstream_stream": true
+    },
+    {
+      "kind": "restai",
+      "case": "sse_small_convert",
+      "round": 4,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "anthropic",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/anthropic/v1/messages",
+      "upstream_stream": true
+    },
+    {
+      "kind": "restai_before",
+      "case": "sse_small_convert",
+      "round": 4,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "anthropic",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/anthropic/v1/messages",
+      "upstream_stream": true
+    },
+    {
+      "kind": "direct",
+      "case": "sse_small_convert",
+      "round": 4,
+      "result": "pass",
+      "usage": {
+        "completion_tokens": 32,
+        "prompt_tokens": 5,
+        "total_tokens": 37
+      },
+      "text_bytes": 192,
+      "events": 35,
+      "upstream_protocol": "openai",
+      "upstream_content_bytes": 256,
+      "upstream_path": "/small/openai/v1/chat/completions",
+      "upstream_stream": true
+    }
+  ],
+  "records": [
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.003885917,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 0.617167,
+      "latency_p95_ms": 1.570916,
+      "latency_p99_ms": 2.125375,
+      "loadgen_cpu_s_including_startup": 9.076805,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 221786,
+      "response_bytes": 1401465734,
+      "rps": 44322.75309205456,
+      "text_ttft_p50_ms": 0.590083,
+      "text_ttft_p99_ms": 2.03025,
+      "url": "http://127.0.0.1:64515/small/openai/v1/chat/completions",
+      "kind": "direct",
+      "case": "sse_small_convert",
+      "round": 0,
+      "upstream_requests": {
+        "small/openai": {
+          "json": 0,
+          "sse": 221786
+        }
+      },
+      "loadavg": [
+        161.77392578125,
+        84.77197265625,
+        58.1220703125
+      ],
+      "mock_cpu_cores": 2.0402619922479737,
+      "loadgen_cpu_cores_including_startup": 1.813951227217797,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.002731125,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 1.376708,
+      "latency_p95_ms": 2.385708,
+      "latency_p99_ms": 3.261083,
+      "loadgen_cpu_s_including_startup": 6.030332,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 106804,
+      "response_bytes": 746346352,
+      "rps": 21349.138566786354,
+      "text_ttft_p50_ms": 1.37525,
+      "text_ttft_p99_ms": 3.255084,
+      "url": "http://127.0.0.1:64616/v1/chat/completions",
+      "kind": "restai",
+      "case": "sse_small_convert",
+      "round": 0,
+      "upstream_requests": {
+        "small/anthropic": {
+          "json": 0,
+          "sse": 106804
+        }
+      },
+      "loadavg": [
+        156.5869140625,
+        84.974609375,
+        58.349609375
+      ],
+      "mock_cpu_cores": 1.1703096142975968,
+      "loadgen_cpu_cores_including_startup": 1.2054079760282939,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true,
+      "gateway_cpu_ms_per_request": 0.08466113862776674,
+      "gateway_cpu_cores": 1.807442379786101,
+      "rss_peak_mib": 15.40625
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.002113833,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 1.551958,
+      "latency_p95_ms": 2.7105,
+      "latency_p99_ms": 3.513625,
+      "loadgen_cpu_s_including_startup": 5.870947,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 101382,
+      "response_bytes": 708457416,
+      "rps": 20267.83143781366,
+      "text_ttft_p50_ms": 1.550334,
+      "text_ttft_p99_ms": 3.509875,
+      "url": "http://127.0.0.1:64742/v1/chat/completions",
+      "kind": "restai_before",
+      "case": "sse_small_convert",
+      "round": 0,
+      "upstream_requests": {
+        "small/anthropic": {
+          "json": 0,
+          "sse": 101382
+        }
+      },
+      "loadavg": [
+        147.87353515625,
+        85.49462890625,
+        58.84619140625
+      ],
+      "mock_cpu_cores": 1.1234292099858867,
+      "loadgen_cpu_cores_including_startup": 1.1736932017156676,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true,
+      "gateway_cpu_ms_per_request": 0.08861511905466454,
+      "gateway_cpu_cores": 1.7960362958417304,
+      "rss_peak_mib": 15.46875
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.005680666,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 0.691667,
+      "latency_p95_ms": 2.09525,
+      "latency_p99_ms": 4.328541,
+      "loadgen_cpu_s_including_startup": 7.403288,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 173387,
+      "response_bytes": 1095632453,
+      "rps": 34638.046565314,
+      "text_ttft_p50_ms": 0.661459,
+      "text_ttft_p99_ms": 4.200875,
+      "url": "http://127.0.0.1:64515/small/openai/v1/chat/completions",
+      "kind": "direct",
+      "case": "sse_small_convert",
+      "round": 1,
+      "upstream_requests": {
+        "small/openai": {
+          "json": 0,
+          "sse": 173387
+        }
+      },
+      "loadavg": [
+        155.33056640625,
+        88.076171875,
+        59.9130859375
+      ],
+      "mock_cpu_cores": 1.5830286852208357,
+      "loadgen_cpu_cores_including_startup": 1.4789772848046876,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.002853208,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 1.770084,
+      "latency_p95_ms": 3.806417,
+      "latency_p99_ms": 6.895125,
+      "loadgen_cpu_s_including_startup": 4.745437,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 81485,
+      "response_bytes": 569417180,
+      "rps": 16287.705557640258,
+      "text_ttft_p50_ms": 1.768208,
+      "text_ttft_p99_ms": 6.89125,
+      "url": "http://127.0.0.1:64948/v1/chat/completions",
+      "kind": "restai_before",
+      "case": "sse_small_convert",
+      "round": 1,
+      "upstream_requests": {
+        "small/anthropic": {
+          "json": 0,
+          "sse": 81485
+        }
+      },
+      "loadavg": [
+        159.1474609375,
+        89.98388671875,
+        60.75146484375
+      ],
+      "mock_cpu_cores": 0.844730186814628,
+      "loadgen_cpu_cores_including_startup": 0.9485461201243384,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true,
+      "gateway_cpu_ms_per_request": 0.09505648023153546,
+      "gateway_cpu_cores": 1.5482519613569015,
+      "rss_peak_mib": 15.15625
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.002442084,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 1.517292,
+      "latency_p95_ms": 3.047417,
+      "latency_p99_ms": 4.469958,
+      "loadgen_cpu_s_including_startup": 5.0659019999999995,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 91907,
+      "response_bytes": 642246116,
+      "rps": 18372.426598192676,
+      "text_ttft_p50_ms": 1.514125,
+      "text_ttft_p99_ms": 4.46625,
+      "url": "http://127.0.0.1:65089/v1/chat/completions",
+      "kind": "restai",
+      "case": "sse_small_convert",
+      "round": 1,
+      "upstream_requests": {
+        "small/anthropic": {
+          "json": 0,
+          "sse": 91907
+        }
+      },
+      "loadavg": [
+        158.33447265625,
+        90.96337890625,
+        61.26806640625
+      ],
+      "mock_cpu_cores": 0.8969364961467494,
+      "loadgen_cpu_cores_including_startup": 1.0126857872483865,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true,
+      "gateway_cpu_ms_per_request": 0.08822355977600543,
+      "gateway_cpu_cores": 1.6208808762159237,
+      "rss_peak_mib": 15.34375
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.003002792,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 1.695417,
+      "latency_p95_ms": 3.982958,
+      "latency_p99_ms": 6.646917,
+      "loadgen_cpu_s_including_startup": 4.842491,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 82285,
+      "response_bytes": 575007580,
+      "rps": 16447.122542401332,
+      "text_ttft_p50_ms": 1.692417,
+      "text_ttft_p99_ms": 6.633417,
+      "url": "http://127.0.0.1:65217/v1/chat/completions",
+      "kind": "restai_before",
+      "case": "sse_small_convert",
+      "round": 2,
+      "upstream_requests": {
+        "small/anthropic": {
+          "json": 0,
+          "sse": 82285
+        }
+      },
+      "loadavg": [
+        150.8603515625,
+        90.5322265625,
+        61.28955078125
+      ],
+      "mock_cpu_cores": 0.8633115476648995,
+      "loadgen_cpu_cores_including_startup": 0.967916909369576,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true,
+      "gateway_cpu_ms_per_request": 0.09394077444248648,
+      "gateway_cpu_cores": 1.545055428983658,
+      "rss_peak_mib": 14.71875
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.003196333,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 0.835833,
+      "latency_p95_ms": 2.837458,
+      "latency_p99_ms": 5.365875,
+      "loadgen_cpu_s_including_startup": 6.441415,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 139644,
+      "response_bytes": 882410436,
+      "rps": 27910.95745712364,
+      "text_ttft_p50_ms": 0.794791,
+      "text_ttft_p99_ms": 5.172625,
+      "url": "http://127.0.0.1:64515/small/openai/v1/chat/completions",
+      "kind": "direct",
+      "case": "sse_small_convert",
+      "round": 2,
+      "upstream_requests": {
+        "small/openai": {
+          "json": 0,
+          "sse": 139644
+        }
+      },
+      "loadavg": [
+        149.58984375,
+        91.27001953125,
+        61.72119140625
+      ],
+      "mock_cpu_cores": 1.289856579436643,
+      "loadgen_cpu_cores_including_startup": 1.2874599698424427,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.002821417,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 1.9245,
+      "latency_p95_ms": 5.822792,
+      "latency_p99_ms": 13.644166,
+      "loadgen_cpu_s_including_startup": 3.392742,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 59258,
+      "response_bytes": 414094904,
+      "rps": 11844.916110464474,
+      "text_ttft_p50_ms": 1.919583,
+      "text_ttft_p99_ms": 13.618042,
+      "url": "http://127.0.0.1:65423/v1/chat/completions",
+      "kind": "restai",
+      "case": "sse_small_convert",
+      "round": 2,
+      "upstream_requests": {
+        "small/anthropic": {
+          "json": 0,
+          "sse": 59258
+        }
+      },
+      "loadavg": [
+        155.54833984375,
+        93.47314453125,
+        62.671875
+      ],
+      "mock_cpu_cores": 0.5382203911677234,
+      "loadgen_cpu_cores_including_startup": 0.6781657223404344,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true,
+      "gateway_cpu_ms_per_request": 0.09577821981842113,
+      "gateway_cpu_cores": 1.134484978958824,
+      "rss_peak_mib": 15.140625
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.002381459,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 2.206667,
+      "latency_p95_ms": 5.060583,
+      "latency_p99_ms": 8.787875,
+      "loadgen_cpu_s_including_startup": 4.151053,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 67357,
+      "response_bytes": 470690716,
+      "rps": 13464.986737229947,
+      "text_ttft_p50_ms": 2.204208,
+      "text_ttft_p99_ms": 8.781,
+      "url": "http://127.0.0.1:49159/v1/chat/completions",
+      "kind": "restai_before",
+      "case": "sse_small_convert",
+      "round": 3,
+      "upstream_requests": {
+        "small/anthropic": {
+          "json": 0,
+          "sse": 67357
+        }
+      },
+      "loadavg": [
+        160.84130859375,
+        96.6640625,
+        64.16455078125
+      ],
+      "mock_cpu_cores": 0.6932245644910422,
+      "loadgen_cpu_cores_including_startup": 0.8298153657457812,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true,
+      "gateway_cpu_ms_per_request": 0.10128621004498417,
+      "gateway_cpu_cores": 1.3638174749199987,
+      "rss_peak_mib": 15.28125
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.004932167,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 2.692959,
+      "latency_p95_ms": 3.9505,
+      "latency_p99_ms": 5.168166,
+      "loadgen_cpu_s_including_startup": 3.940968,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 56135,
+      "response_bytes": 392271380,
+      "rps": 11215.936225894508,
+      "text_ttft_p50_ms": 2.692541,
+      "text_ttft_p99_ms": 5.163875,
+      "url": "http://127.0.0.1:49309/v1/chat/completions",
+      "kind": "restai",
+      "case": "sse_small_convert",
+      "round": 3,
+      "upstream_requests": {
+        "small/anthropic": {
+          "json": 0,
+          "sse": 56135
+        }
+      },
+      "loadavg": [
+        162.45556640625,
+        98.06396484375,
+        64.84912109375
+      ],
+      "mock_cpu_cores": 0.6339905105850745,
+      "loadgen_cpu_cores_including_startup": 0.7874168657039463,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true,
+      "gateway_cpu_ms_per_request": 0.0814767324307473,
+      "gateway_cpu_cores": 0.9138378348375326,
+      "rss_peak_mib": 15.765625
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.005413208,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 0.738916,
+      "latency_p95_ms": 2.162875,
+      "latency_p99_ms": 3.655334,
+      "loadgen_cpu_s_including_startup": 7.399818,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 169763,
+      "response_bytes": 1072732397,
+      "rps": 33915.881256051536,
+      "text_ttft_p50_ms": 0.704417,
+      "text_ttft_p99_ms": 3.466334,
+      "url": "http://127.0.0.1:64515/small/openai/v1/chat/completions",
+      "kind": "direct",
+      "case": "sse_small_convert",
+      "round": 3,
+      "upstream_requests": {
+        "small/openai": {
+          "json": 0,
+          "sse": 169763
+        }
+      },
+      "loadavg": [
+        158.1748046875,
+        98.2451171875,
+        65.107421875
+      ],
+      "mock_cpu_cores": 1.436400851017746,
+      "loadgen_cpu_cores_including_startup": 1.4783630626484732,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.002768625,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 1.773667,
+      "latency_p95_ms": 3.755,
+      "latency_p99_ms": 5.96775,
+      "loadgen_cpu_s_including_startup": 4.426532,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 76499,
+      "response_bytes": 534575012,
+      "rps": 15291.332806741588,
+      "text_ttft_p50_ms": 1.770792,
+      "text_ttft_p99_ms": 5.965583,
+      "url": "http://127.0.0.1:49551/v1/chat/completions",
+      "kind": "restai",
+      "case": "sse_small_convert",
+      "round": 4,
+      "upstream_requests": {
+        "small/anthropic": {
+          "json": 0,
+          "sse": 76499
+        }
+      },
+      "loadavg": [
+        153.91650390625,
+        98.35693359375,
+        65.3408203125
+      ],
+      "mock_cpu_cores": 0.7603285620669693,
+      "loadgen_cpu_cores_including_startup": 0.8848164550084504,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true,
+      "gateway_cpu_ms_per_request": 0.09208835954282626,
+      "gateway_cpu_cores": 1.4081537533962338,
+      "rss_peak_mib": 15.203125
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.0036095,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 1.711292,
+      "latency_p95_ms": 3.86375,
+      "latency_p99_ms": 6.243542,
+      "loadgen_cpu_s_including_startup": 4.66967,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 81403,
+      "response_bytes": 568844164,
+      "rps": 16268.855513205019,
+      "text_ttft_p50_ms": 1.708042,
+      "text_ttft_p99_ms": 6.217125,
+      "url": "http://127.0.0.1:49681/v1/chat/completions",
+      "kind": "restai_before",
+      "case": "sse_small_convert",
+      "round": 4,
+      "upstream_requests": {
+        "small/anthropic": {
+          "json": 0,
+          "sse": 81403
+        }
+      },
+      "loadavg": [
+        156.0048828125,
+        99.7119140625,
+        66.01220703125
+      ],
+      "mock_cpu_cores": 0.7950978272118686,
+      "loadgen_cpu_cores_including_startup": 0.9332602794042981,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true,
+      "gateway_cpu_ms_per_request": 0.09424323427883494,
+      "gateway_cpu_cores": 1.5332295615794957,
+      "rss_peak_mib": 14.953125
+    },
+    {
+      "concurrency": 32,
+      "elapsed_s": 5.003411167,
+      "error_examples": null,
+      "errors": 0,
+      "latency_p50_ms": 0.700333,
+      "latency_p95_ms": 1.963083,
+      "latency_p99_ms": 3.072625,
+      "loadgen_cpu_s_including_startup": 7.905672,
+      "model": "mock-model",
+      "request_bytes": 393,
+      "requests": 185216,
+      "response_bytes": 1170379904,
+      "rps": 37017.94512143879,
+      "text_ttft_p50_ms": 0.666791,
+      "text_ttft_p99_ms": 2.934791,
+      "url": "http://127.0.0.1:64515/small/openai/v1/chat/completions",
+      "kind": "direct",
+      "case": "sse_small_convert",
+      "round": 4,
+      "upstream_requests": {
+        "small/openai": {
+          "json": 0,
+          "sse": 185216
+        }
+      },
+      "loadavg": [
+        157.36572265625,
+        100.92822265625,
+        66.638671875
+      ],
+      "mock_cpu_cores": 1.6347302990566601,
+      "loadgen_cpu_cores_including_startup": 1.5800564327277082,
+      "one_upstream_per_request": true,
+      "upstream_same_stream_mode": true
+    }
+  ],
+  "summary": [
+    {
+      "kind": "direct",
+      "case": "sse_small_convert",
+      "concurrency": 32,
+      "rounds": 5,
+      "requests": 889796,
+      "errors": 0,
+      "rps": 34638.046565314,
+      "latency_p50_ms": 0.700333,
+      "latency_p95_ms": 2.09525,
+      "latency_p99_ms": 3.655334,
+      "text_ttft_p50_ms": 0.666791,
+      "text_ttft_p99_ms": 3.466334,
+      "mock_cpu_cores": 1.5830286852208357,
+      "loadgen_cpu_cores_including_startup": 1.4789772848046876,
+      "rps_min": 27910.95745712364,
+      "rps_max": 44322.75309205456
+    },
+    {
+      "kind": "restai",
+      "case": "sse_small_convert",
+      "concurrency": 32,
+      "rounds": 5,
+      "requests": 390603,
+      "errors": 0,
+      "rps": 15291.332806741588,
+      "latency_p50_ms": 1.773667,
+      "latency_p95_ms": 3.755,
+      "latency_p99_ms": 5.168166,
+      "text_ttft_p50_ms": 1.770792,
+      "text_ttft_p99_ms": 5.163875,
+      "gateway_cpu_ms_per_request": 0.08822355977600543,
+      "rss_peak_mib": 15.34375,
+      "mock_cpu_cores": 0.7603285620669693,
+      "loadgen_cpu_cores_including_startup": 0.8848164550084504,
+      "rps_min": 11215.936225894508,
+      "rps_max": 21349.138566786354
+    },
+    {
+      "kind": "restai_before",
+      "case": "sse_small_convert",
+      "concurrency": 32,
+      "rounds": 5,
+      "requests": 413912,
+      "errors": 0,
+      "rps": 16287.705557640258,
+      "latency_p50_ms": 1.711292,
+      "latency_p95_ms": 3.86375,
+      "latency_p99_ms": 6.646917,
+      "text_ttft_p50_ms": 1.708042,
+      "text_ttft_p99_ms": 6.633417,
+      "gateway_cpu_ms_per_request": 0.09424323427883494,
+      "rss_peak_mib": 15.15625,
+      "mock_cpu_cores": 0.844730186814628,
+      "loadgen_cpu_cores_including_startup": 0.9485461201243384,
+      "rps_min": 13464.986737229947,
+      "rps_max": 20267.83143781366
+    }
+  ]
+}

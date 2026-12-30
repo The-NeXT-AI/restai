@@ -57,6 +57,9 @@ impl Conversion {
         let Some(body) = input.as_object_mut() else {
             return Ok(plan);
         };
+        if source == CHAT && target == MESSAGES && super::super::request_support::plain_chat(body) {
+            return Ok(plan);
+        }
         if body
             .get("safeguards")
             .is_some_and(|v| v == false || v == &json!({"enabled":false}))

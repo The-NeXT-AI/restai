@@ -143,19 +143,39 @@ impl ResponseContext {
     /// native bytes, terminal marker, or usage-only chunks.
     #[cfg(feature = "protocol-openai")]
     pub(crate) fn pad_delta(&self, mut event: Event) -> Event {
+        if self.obfuscate {
+            let mut data = Vec::with_capacity(self.delta_capacity(event.data.len()));
+            data.extend_from_slice(&event.data);
+            self.pad_delta_json(&mut data);
+            event.data = data.into();
+        }
+        event
+    }
+
+    #[cfg(feature = "protocol-openai")]
+    pub(super) fn delta_capacity(&self, bytes: usize) -> usize {
+        // The field adds its tag, up to 32 hex digits and a closing quote.
+        bytes
+            + if self.obfuscate {
+                Self::PAD_TAG.len() + 33
+            } else {
+                0
+            }
+    }
+
+    #[cfg(feature = "protocol-openai")]
+    const PAD_TAG: &'static [u8] = br#","obfuscation":""#;
+
+    #[cfg(feature = "protocol-openai")]
+    pub(super) fn pad_delta_json(&self, padded: &mut Vec<u8>) {
         use std::hash::BuildHasher;
         if !self.obfuscate {
-            return event;
+            return;
         }
-        let bytes = event
-            .data
-            .strip_suffix(b"}")
-            .expect("serialized JSON object");
-        let tag = br#","obfuscation":""#;
-        let len = 32 - (bytes.len() + tag.len() + 2) % 32;
+        assert_eq!(padded.pop(), Some(b'}'), "serialized JSON object");
+        let tag = Self::PAD_TAG;
+        let len = 32 - (padded.len() + tag.len() + 2) % 32;
         let random = std::collections::hash_map::RandomState::new();
-        let mut padded = Vec::with_capacity(bytes.len() + tag.len() + len + 2);
-        padded.extend_from_slice(bytes);
         padded.extend_from_slice(tag);
         for i in 0..len.div_ceil(16) {
             let mut word = random.hash_one(i);
@@ -165,8 +185,6 @@ impl ResponseContext {
             }
         }
         padded.extend_from_slice(b"\"}");
-        event.data = padded.into();
-        event
     }
     pub fn apply(&self, response: &mut Value) {
         if let Some(fields) = &self.fields

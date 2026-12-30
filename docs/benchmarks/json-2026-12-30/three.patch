@@ -1,0 +1,56 @@
+--- a/scripts/benchmark_gateways.py
++++ b/scripts/benchmark_gateways.py
+@@ -143,7 +143,7 @@
+ model = "mock-model"
+ deployments = ["mock"]
+ '''
+-    if kind in ('restai', 'restai_before'):
++    if kind in ('restai', 'restai_before', 'october'):
+ 
+         return f'''listen = "127.0.0.1:{port}"
+ workers = {workers}
+@@ -328,7 +328,7 @@
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument('--bench', type=Path, required=True)
+     parser.add_argument('--baseline', type=Path, help='independently frozen pre-change restai binary')
+-    for kind in ('restai', 'restai_features', 'restai_observed', 'agentgateway', 'helicone', 'tensorzero', 'respan'):
++    for kind in ('restai', 'october', 'restai_features', 'restai_observed', 'agentgateway', 'helicone', 'tensorzero', 'respan'):
+         parser.add_argument('--'+kind.replace('_','-'), dest=kind, type=Path)
+     parser.add_argument('--output', type=Path, required=True)
+     parser.add_argument('--cases', default=','.join(c.name for c in CASES))
+@@ -352,7 +352,7 @@
+     cases = [case for case in CASES if case.name in selected]
+     if len(cases) != len(selected):
+         parser.error('unknown or duplicate cases')
+-    binaries = {kind: getattr(args, kind).resolve() for kind in ('restai', 'restai_features', 'restai_observed', 'agentgateway', 'helicone', 'tensorzero', 'respan')
++    binaries = {kind: getattr(args, kind).resolve() for kind in ('restai', 'october', 'restai_features', 'restai_observed', 'agentgateway', 'helicone', 'tensorzero', 'respan')
+                 if getattr(args, kind) is not None}
+     if args.baseline is not None:
+         binaries['restai_before'] = args.baseline.resolve()
+@@ -401,6 +401,8 @@
+                 order = kinds[offset:] + kinds[:offset]
+                 if iteration % 2:
+                     order.reverse()
++                if set(kinds) == {'direct', 'restai', 'restai_before', 'october'}:
++                    order = [kinds[(offset + i) % 4] for i in (0, 1, 3, 2)]
+                 for kind in order:
+                     process, logfile = None, None
+                     gateway_port = free_port()
+@@ -411,7 +413,7 @@
+                     environment = clean_env(directory/'home', args.workers)
+                     try:
+                         if kind != 'direct':
+-                            config = directory/('gateway.toml' if kind in ('restai', 'restai_before', 'restai_features', 'restai_observed', 'tensorzero', 'respan') else 'gateway.yaml')
++                            config = directory/('gateway.toml' if kind in ('restai', 'restai_before', 'october', 'restai_features', 'restai_observed', 'tensorzero', 'respan') else 'gateway.yaml')
+                             config.write_text(gateway_config(kind, case, upstream, gateway_port, args.workers))
+                             flag = '-f' if kind == 'agentgateway' else '--config-file' if kind == 'tensorzero' else '--config'
+                             logpath = directory/'gateway.log'
+@@ -434,7 +436,7 @@
+                                                result='rejected', reason=str(error)))
+                             save()
+                             print(f'{iteration} {kind:13s} {case.name:22s} REJECTED: {error}', flush=True)
+-                            if kind in ('direct', 'restai', 'restai_before', 'restai_features', 'restai_observed'):
++                            if kind in ('direct', 'restai', 'restai_before', 'october', 'restai_features', 'restai_observed'):
+                                 raise
+                             continue
+                         checks.append(dict(kind=kind, case=case.name, round=iteration, result='pass', **semantics))

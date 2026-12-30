@@ -3,7 +3,7 @@ name = "restai-client-embed-ffi"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-license = "Apache-2.0"
+license = "MIT"
 description = "Versioned C ABI for the transport-free restai client engine"
 
 [lib]

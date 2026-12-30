@@ -1,0 +1,30 @@
+before
+encode_pad_false 54 [51, 52, 52, 54, 54, 56, 58]
+transcode_pad_false 360 [354, 354, 356, 360, 361, 364, 367]
+encode_pad_true 104 [102, 103, 103, 104, 105, 122, 131]
+transcode_pad_true 489 [418, 452, 461, 489, 491, 502, 537]
+after
+encode_pad_false 51 [50, 50, 50, 51, 52, 53, 53]
+transcode_pad_false 257 [252, 252, 253, 257, 258, 263, 264]
+encode_pad_true 82 [81, 81, 82, 82, 82, 82, 83]
+transcode_pad_true 284 [283, 284, 284, 284, 285, 287, 288]
+after
+encode_pad_false 49 [48, 49, 49, 49, 50, 50, 54]
+transcode_pad_false 264 [257, 258, 259, 264, 265, 265, 283]
+encode_pad_true 83 [82, 82, 82, 83, 84, 84, 89]
+transcode_pad_true 329 [313, 318, 321, 329, 331, 333, 336]
+before
+encode_pad_false 58 [54, 54, 54, 58, 68, 92, 295]
+transcode_pad_false 369 [356, 368, 368, 369, 372, 384, 452]
+encode_pad_true 104 [102, 102, 102, 104, 104, 105, 105]
+transcode_pad_true 421 [407, 413, 417, 421, 428, 435, 495]
+before
+encode_pad_false 54 [51, 53, 53, 54, 54, 57, 68]
+transcode_pad_false 379 [354, 355, 361, 379, 386, 387, 391]
+encode_pad_true 107 [105, 106, 106, 107, 107, 110, 119]
+transcode_pad_true 428 [408, 419, 420, 428, 431, 441, 446]
+after
+encode_pad_false 50 [48, 48, 50, 50, 50, 52, 52]
+transcode_pad_false 266 [256, 260, 264, 266, 269, 270, 301]
+encode_pad_true 85 [83, 83, 84, 85, 85, 85, 106]
+transcode_pad_true 296 [290, 293, 294, 296, 303, 308, 313]

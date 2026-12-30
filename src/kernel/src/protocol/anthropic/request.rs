@@ -459,7 +459,9 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
             if messages.is_empty() || m.role == "developer" {
                 systems.extend(content);
             } else {
-                messages.push(json!({"role":"system","content":content}));
+                let mut message = json!({"role":"system","content":null});
+                message["content"] = Value::Array(content);
+                messages.push(message);
             }
         } else {
             let role = if m.role == "tool" { "user" } else { &m.role };
@@ -470,13 +472,16 @@ pub(super) fn encode(r: &GenerateRequest) -> Result<Value> {
                     .expect("array")
                     .extend(content);
             } else {
-                messages.push(json!({"role":role,"content":content}));
+                let mut message = json!({"role":role,"content":null});
+                message["content"] = Value::Array(content);
+                messages.push(message);
             }
         }
     }
-    v = json!({"model":r.model,"messages":messages,"max_tokens":max,"stream":r.stream});
+    v = json!({"model":r.model,"messages":null,"max_tokens":max,"stream":r.stream});
+    v["messages"] = Value::Array(messages);
     if !systems.is_empty() {
-        v["system"] = json!(systems);
+        v["system"] = Value::Array(systems);
     }
     if let Some(n) = r.temperature {
         v["temperature"] = json!(n);

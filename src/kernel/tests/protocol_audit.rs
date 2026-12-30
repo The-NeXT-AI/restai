@@ -391,3 +391,90 @@ fn rerank_separates_prompt_tokens_from_billed_tokens() {
     result["usage"]["prompt_tokens"] = json!(10);
     assert!(convert(&result).is_err());
 }
+
+#[test]
+fn chat_text_and_tool_fragments_preserve_escaping_and_padding_boundaries() {
+    let adapter = builtin_adapter("openai").unwrap();
+    for pad in [true, false] {
+        let request = adapter
+            .decode_request(json!({
+                "model":"m","stream":true,"stream_options":{"include_obfuscation":pad},
+                "messages":[{"role":"user","content":"hi"}]
+            }))
+            .unwrap();
+        let mut encoder = adapter.stream_encoder("m", true, 1 << 20);
+        encoder.set_response_context(ResponseContext::new("openai", &request));
+        encoder
+            .encode(Delta::Start {
+                id: "id".into(),
+                model: "m".into(),
+                usage: Usage::default(),
+            })
+            .unwrap();
+        encoder
+            .encode(Delta::ToolStart {
+                index: 7,
+                id: "call".into(),
+                name: "f".into(),
+                thought_signature: None,
+            })
+            .unwrap();
+        for n in 0..64 {
+            let text = format!("你好\n\"\\\0{}", "x".repeat(n));
+            for (events, pointer) in [
+                (
+                    encoder.encode_text(&text).unwrap(),
+                    "/choices/0/delta/content",
+                ),
+                (
+                    encoder.encode_arguments(7, &text).unwrap(),
+                    "/choices/0/delta/tool_calls/0/function/arguments",
+                ),
+            ] {
+                let data = &events[0].data;
+                let value: Value = serde_json::from_slice(data).unwrap();
+                assert_eq!(value.pointer(pointer).unwrap(), &text);
+                if pad {
+                    let tag = value["obfuscation"].as_str().unwrap();
+                    assert!((1..=32).contains(&tag.len()));
+                    assert!(tag.bytes().all(|b| b.is_ascii_hexdigit()));
+                    assert_eq!(data.len() % 32, 0);
+                } else {
+                    assert!(value.get("obfuscation").is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn anthropic_delta_checks_trailing_fields_and_last_key() {
+    let adapter = builtin_adapter("anthropic").unwrap();
+    let mut decoder = adapter.stream_decoder(1 << 20);
+    for v in [
+        json!({"type":"message_start","message":{"id":"id","model":"m"}}),
+        json!({"type":"content_block_start","index":7,"content_block":{"type":"text","text":""}}),
+    ] {
+        decoder.decode(Event::json(None, &v).unwrap()).unwrap();
+    }
+    let prefix =
+        r#"{"delta":{"type":"text_delta","text":"ok"},"type":"content_block_delta","index":7,"#;
+    for tail in [
+        r#""error":null}"#,
+        r#""replayed":true}"#,
+        r#""incomplete":true}"#,
+        r#""index":8}"#,
+        r#""type":"error"}"#,
+        r#""delta":{"type":"text_delta","text":"no","stop_details":{"resumption":{"token":"t"}}}}"#,
+        &format!(r#""modelVersion":"{}"}}"#, "a".repeat(513)),
+    ] {
+        assert!(
+            decoder
+                .decode(Event::data(format!("{prefix}{tail}")))
+                .is_err(),
+            "{tail}"
+        );
+    }
+    let event = Event::data(format!(r#"{prefix}"replayed":true,"replayed":false}}"#));
+    assert!(matches!(&decoder.decode(event).unwrap()[..], [Delta::Text(t)] if t=="ok"));
+}

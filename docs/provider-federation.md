@@ -47,7 +47,7 @@ dial_token_env = "GPU_1_FED_KEY"
 token_env = "GPU_1_TUNNEL_KEY"
 ```
 
-边缘按[现有配置](../README.md#无公网边缘反向-wss-联邦)设置 `node_id = "gpu-1"`，向 `center` 共享 `qwen`。中心启动后，`cloud/qwen` 是静态模型，`lab/qwen` 随目录出现。没有名为 `qwen` 的自动路由组。
+边缘按[现有配置](../README.zh-CN.md#反向联邦无公网边缘节点)设置 `node_id = "gpu-1"`，向 `center` 共享 `qwen`。中心启动后，`cloud/qwen` 是静态模型，`lab/qwen` 随目录出现。没有名为 `qwen` 的自动路由组。
 
 ### 2.2 只增加一个模型组
 
@@ -205,7 +205,7 @@ flowchart TD
 | Provider 简写 | `simple.*` ID、嵌套模型名、Key 覆盖、原有计量名和共享映射不变 |
 | 显式部署 | 旧 ID、quota、限流状态、路由绑定和插件契约不变。新 ID 表示独立部署，共用供应商额度时显式共享 quota |
 | 联邦 | URL 与反向配置互斥，双密钥分离，Access/Portal 服务身份、目录前缀和隧道白名单不变 |
-| 协议 | 保留原生直连无状态 Responses 的显式路径及限制。反向支持目录、Chat JSON/SSE 和[单独授权的固定模型 Responses WebSocket](../README.md#codex-通过反向隧道使用-responses-websocket)。WS 不参加混合组调度 |
+| 协议 | 保留原生直连无状态 Responses 的显式路径及限制。反向支持目录、Chat JSON/SSE 和[单独授权的固定模型 Responses WebSocket](../README.zh-CN.md#codex-通过反向隧道使用-responses-websocket)。WS 不参加混合组调度 |
 | Portal | 保留 Portal 管理的入口、模型、凭据和价格归属。禁止本地新增部署覆盖 Portal 管理的路由 |
 | 热重载 | 先完整准备并校验，再一次发布。失败不替换旧代。来源、凭据、证书、过滤或传输变化后不沿用旧授权快照 |
 

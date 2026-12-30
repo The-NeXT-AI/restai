@@ -253,22 +253,29 @@ pub fn provider_response(source: &str, v: &mut Value) {
 }
 
 pub fn provider_buffer(source: &str, data: &mut bytes::BytesMut) -> Result<()> {
-    let needles: &[&[u8]] = match source {
-        RESPONSES => &[b"web_search_call", b"encrypted_content"],
-        MESSAGES => &[
-            b"server_tool_use",
-            b"web_search_tool_result",
-            b"web_fetch_tool_result",
-            b"signature",
-            b"redacted_thinking",
-            b"citations",
-        ],
+    use memchr::memmem::Finder;
+    use std::sync::LazyLock;
+    // The needles are constant across all requests. Build their search tables
+    // once, retaining the exact same triggers for response normalization.
+    static RESPONSES_MARKERS: LazyLock<[Finder<'static>; 2]> =
+        LazyLock::new(|| ["web_search_call", "encrypted_content"].map(Finder::new));
+    static MESSAGES_MARKERS: LazyLock<[Finder<'static>; 6]> = LazyLock::new(|| {
+        [
+            "server_tool_use",
+            "web_search_tool_result",
+            "web_fetch_tool_result",
+            "signature",
+            "redacted_thinking",
+            "citations",
+        ]
+        .map(Finder::new)
+    });
+    let markers: &[Finder<'_>] = match source {
+        RESPONSES => &*RESPONSES_MARKERS,
+        MESSAGES => &*MESSAGES_MARKERS,
         _ => return Ok(()),
     };
-    if needles
-        .iter()
-        .any(|n| memchr::memmem::find(data, n).is_some())
-    {
+    if markers.iter().any(|marker| marker.find(data).is_some()) {
         let mut v: Value = crate::json::from_slice(data)
             .map_err(|_| Error::Protocol("invalid upstream JSON".into()))?;
         if source == RESPONSES
