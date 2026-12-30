@@ -380,6 +380,7 @@ impl PreparedGateway {
             .as_ref()
             .and_then(RequestTicket::delegation_stop)
             .unwrap_or_default();
+        let client_headers = req.headers();
         let opening = async {
             timeout(
                 Duration::from_secs(self.config.upstream_header_timeout_secs),
@@ -387,6 +388,9 @@ impl PreparedGateway {
             )
             .await
             .map_err(|_| Error::Timeout("WebSocket open hooks"))??;
+            if let (Some(policy), Some(request)) = (&route.http_policy, &upstream_request) {
+                policy.upstream_headers(client_headers, request.headers());
+            }
             let connected = timeout(
                 Duration::from_secs(
                     self.config.connect_timeout_secs + self.config.upstream_header_timeout_secs,

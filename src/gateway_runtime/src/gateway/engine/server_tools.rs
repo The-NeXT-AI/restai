@@ -599,6 +599,7 @@ impl PreparedGateway {
         let response = self
             .send_inference(
                 InferenceTarget {
+                    client_headers: None,
                     peer_permit: None,
                     deployment: None,
                     route,

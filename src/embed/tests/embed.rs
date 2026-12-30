@@ -103,8 +103,22 @@ async fn injected_credentials_are_snapshotted_never_forward_client_auth_and_fail
         ("gateway-ref".into(), "host-key".into()),
     ]));
     assert!(!format!("{secrets:?}").contains("secret"));
+    struct Dispatch(AtomicUsize);
+    impl plugin::HttpPolicy for Dispatch {
+        fn upstream_headers(&self, client: &http::HeaderMap, outbound: &http::HeaderMap) {
+            assert_eq!(client["cookie"], "private-cookie");
+            assert_eq!(outbound["authorization"], "Bearer upstream-secret");
+            assert!(!outbound.contains_key("cookie"));
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let dispatch = Arc::new(Dispatch(AtomicUsize::new(0)));
+    let mut plugins = registry();
+    plugins
+        .register_http_policy("/custom", dispatch.clone())
+        .unwrap();
     let g = EmbeddedGateway::builder(c)
-        .registry(registry())
+        .registry(plugins)
         .secrets(Arc::new(secrets))
         .auth(AuthPolicy::ApiKey {
             secret: "gateway-ref".into(),
@@ -122,6 +136,7 @@ async fn injected_credentials_are_snapshotted_never_forward_client_auth_and_fail
     r.headers_mut()
         .insert("cookie", "private-cookie".parse().unwrap());
     assert_eq!(g.handle(r).await.status(), StatusCode::OK);
+    assert_eq!(dispatch.0.load(Ordering::SeqCst), 1);
     assert_eq!(
         *seen.lock().unwrap(),
         vec![("Bearer upstream-secret".into(), false)]

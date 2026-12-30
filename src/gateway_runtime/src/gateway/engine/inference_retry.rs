@@ -138,6 +138,7 @@ impl PreparedGateway {
             let outcome = self
                 .send_inference(
                     InferenceTarget {
+                        client_headers,
                         peer_permit: peer_permit.take(),
                         deployment: life.deployment.as_mut(),
                         route,

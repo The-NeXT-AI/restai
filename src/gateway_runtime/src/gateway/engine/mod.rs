@@ -96,6 +96,7 @@ struct PreparedRoute {
 }
 
 struct InferenceTarget<'a> {
+    client_headers: Option<&'a http::HeaderMap>,
     peer_permit: Option<Box<federation::Permit>>,
     deployment: Option<&'a mut crate::routing::Lease>,
     route: &'a PreparedRoute,
@@ -3703,6 +3704,7 @@ impl PreparedGateway {
         access: Option<&mut RequestTicket>,
     ) -> Result<transport::UpstreamResponse> {
         let InferenceTarget {
+            client_headers,
             peer_permit,
             deployment,
             route,
@@ -3796,6 +3798,9 @@ impl PreparedGateway {
             t.credit_headers(headers)?;
         }
         let request = append_correlation(client, request, correlation)?;
+        if let (Some(policy), Some(input)) = (&route.http_policy, client_headers) {
+            policy.upstream_headers(input, request.headers());
+        }
         // Inference may spend an unbounded time computing before the first byte.
         // Preserve the reverse tunnel's dispatch notification and cancellation.
         let _ = header_timeout;

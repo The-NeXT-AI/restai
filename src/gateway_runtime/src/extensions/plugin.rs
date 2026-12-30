@@ -212,6 +212,11 @@ pub trait InferenceObserver: Send + Sync {
 
 /// HTTP policy hooks for inference and remote token counts.
 pub trait HttpPolicy: Send + Sync {
+    /// Observe each client inference attempt or outbound WebSocket handshake
+    /// after authentication, header filtering and per-request overrides.
+    /// Both maps may contain credentials. Never log or retain sensitive values.
+    fn upstream_headers(&self, _client: &HeaderMap, _outbound: &HeaderMap) {}
+
     /// Return false to require strict conversion on this route. The host
     /// must resolve stateful references before dispatch in either mode.
     fn compatible_conversion(&self) -> bool {
