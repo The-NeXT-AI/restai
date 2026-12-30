@@ -1,0 +1,33 @@
+# The public WebSocket endpoint is /v1/responses on this HTTP listener.
+# For remote clients terminate HTTPS/WSS at an HTTP/1.1 Upgrade proxy.
+listen = "127.0.0.1:8080"
+gateway_api_key_env = "RESTAI_API_KEY"
+
+[federation]
+node_id = "center"
+
+# Dedicated layer-4 ingress. Remove this table for a WSS-only center.
+[federation.tls]
+listen = "0.0.0.0:9443"
+cert_file = "center-chain.pem"
+key_file = "center-key.pem"
+
+[[federation.peers]]
+id = "edge"
+import = true
+import_model_alias_prefix = "edge/"
+dial_token_env = "EDGE_FEDERATION_TOKEN"
+
+[federation.peers.reverse]
+token_env = "EDGE_TUNNEL_TOKEN"
+data_connections = 2
+streams_per_connection = 16
+# Optional with mixed Chat and Codex traffic. Dedicate the last channel to WS.
+# websocket_connections = 1
+
+[[routes]]
+path = "/v1/responses"
+client_protocol = "openai-responses-ws"
+upstream_protocol = "openai-responses-ws"
+upstream_url = "peer:edge"
+upstream_model = "your-responses-model"

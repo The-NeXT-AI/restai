@@ -1,0 +1,9 @@
+trial,mode,case,concurrency,error
+1,cli-tls,small,16,502 Bad Gateway
+1,inline-tls,small,16,502 Bad Gateway
+2,inline-tls,small,16,502 Bad Gateway
+2,cli-tls,big,8,UnexpectedEof / IncompleteBody
+3,inline-tls,small,16,502 Bad Gateway
+3,cli-tls,big,8,UnexpectedEof / IncompleteBody
+4,cli-tls,big,8,UnexpectedEof / IncompleteBody
+4,inline-tls,small,16,502 Bad Gateway

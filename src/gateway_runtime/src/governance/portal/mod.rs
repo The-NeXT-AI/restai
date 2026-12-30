@@ -282,6 +282,10 @@ struct Cached {
 #[derive(Clone, Deserialize)]
 struct GrantWire {
     #[serde(default)]
+    pool_size: Option<usize>,
+    #[serde(default)]
+    pool_finalize: bool,
+    #[serde(default)]
     prefetched: Vec<String>,
     grant_id: String,
     account_id: String,
@@ -294,10 +298,12 @@ struct GrantWire {
     meter_budget: Option<Vec<crate::kernel::billing::metering::Budget>>,
 }
 struct Credit {
+    uses: usize,
     money: u128,
     tokens: u64,
 }
 struct Grant {
+    free_slots: AtomicUsize,
     claimed: AtomicBool,
     idle_until: Option<Instant>,
     wire: GrantWire,
@@ -994,7 +1000,20 @@ impl Portal {
     ) -> Result<Arc<Grant>> {
         let metered = quoted.metered_plan.is_some();
         let single = metered || admission.is_some() || bounds.is_some() || sales.is_some();
+        let pool = if metered
+            && quoted.metering_profile.as_deref() == Some("text-tokens-v1")
+            && bounds.is_none()
+            && admission.is_none()
+            && sales.is_none()
+            && minimum > 0
+            && tokens > 0
+        {
+            self.shared.config.v3_pool_size
+        } else {
+            1
+        };
         let batch = if metered
+            && pool == 1
             && sales.is_none()
             && admission.is_none()
             && !quoted.portal_video_task()
@@ -1029,7 +1048,8 @@ impl Portal {
                             g.wire.account_id == binding.account_id
                                 && !g.claimed.load(Acquire)
                                 && (if single {
-                                    batch > 1
+                                    ((pool > 1 && g.wire.pool_size.is_some())
+                                        || (batch > 1 && g.wire.pool_size.is_none()))
                                         && g.wire.models.len() == 1
                                         && g.wire.models.first().is_some_and(|m| {
                                             m.model == quoted.model
@@ -1050,7 +1070,15 @@ impl Portal {
                                 && g.credit
                                     .lock()
                                     .is_ok_and(|c| c.money >= minimum && c.tokens >= tokens)
-                                && (!single || !g.claimed.swap(true, AcqRel))
+                                && (!single
+                                    || if g.wire.pool_size.is_some() {
+                                        // Claim while the grant map is locked. Refunds never mint new slots.
+                                        g.free_slots
+                                            .fetch_update(AcqRel, Acquire, |n| n.checked_sub(1))
+                                            .is_ok()
+                                    } else {
+                                        !g.claimed.swap(true, AcqRel)
+                                    })
                         })
                         .cloned()
                 })
@@ -1128,6 +1156,12 @@ impl Portal {
                     "minimum_tokens":tokens.to_string(),
                     "event_id_format":"grant-v1"
                 });
+                if pool > 1 {
+                    template["pool_size"] = serde_json::json!(pool);
+                    if self.shared.config.v3_pool_finalize {
+                        template["pool_finalize"] = serde_json::json!(true);
+                    }
+                }
                 let n = batch.min(
                     self.shared
                         .config
@@ -1225,6 +1259,15 @@ impl Portal {
             .lock()
             .map_err(|_| unavailable())?
             .remove(&request_key);
+        let size = wire.pool_size.unwrap_or(1);
+        if (wire.pool_finalize
+            && (!self.shared.config.v3_pool_finalize || wire.pool_size.is_none()))
+            || size == 0
+            || size > pool
+            || (wire.pool_size.is_some() && (pool == 1 || ids.len() != 1))
+        {
+            return Err(unavailable());
+        }
         if wire.account_id != binding.account_id
             || wire.key_id != binding.key_id
             || wire.models.len() > 4096
@@ -1258,9 +1301,18 @@ impl Portal {
                 || wire.models[0].metered_plan.as_ref().is_none_or(|p| {
                     p.budget().ok() != wire.meter_budget
                         || (bounds.is_none()
-                            && (p.upper_bound().ok().map(|n| n.to_string()).as_deref()
+                            && (p
+                                .upper_bound()
+                                .ok()
+                                .and_then(|n| n.checked_mul(size as u128))
+                                .map(|n| n.to_string())
+                                .as_deref()
                                 != Some(wire.money_peta.as_str())
-                                || p.token_bound().ok().map(|n| n.to_string()).as_deref()
+                                || p.token_bound()
+                                    .ok()
+                                    .and_then(|n| n.checked_mul(size as u64))
+                                    .map(|n| n.to_string())
+                                    .as_deref()
                                     != Some(wire.tokens.as_str())))
                 }))
         {
@@ -1274,12 +1326,18 @@ impl Portal {
         for (i, id) in ids.into_iter().enumerate() {
             wire.grant_id = id;
             list.push(Arc::new(Grant {
-                claimed: AtomicBool::new(i == 0 && single),
-                // Only speculative, unclaimed grants have a short idle lifetime.
-                idle_until: (i > 0).then(|| Instant::now() + Duration::from_secs(5)),
+                free_slots: AtomicUsize::new(size - 1),
+                claimed: AtomicBool::new(i == 0 && single && wire.pool_size.is_none()),
+                // Bound speculative and partially used credit. Active reservations delay returns.
+                idle_until: (i > 0 || wire.pool_size.is_some())
+                    .then(|| Instant::now() + Duration::from_secs(5)),
                 wire: wire.clone(),
                 weight,
-                credit: Mutex::new(Credit { money, tokens }),
+                credit: Mutex::new(Credit {
+                    money,
+                    tokens,
+                    uses: 0,
+                }),
                 active: AtomicUsize::new(0),
                 returning: AtomicBool::new(false),
                 retire: AtomicBool::new(false),
@@ -1629,7 +1687,12 @@ impl Ticket {
                     return Err(unavailable());
                 }
             };
-            if model.metered_plan.is_some()
+            if let Some(size) = grant.wire.pool_size {
+                credit.uses += 1;
+                if credit.uses == size {
+                    grant.retire.store(true, Release);
+                }
+            } else if model.metered_plan.is_some()
                 || self.admission.is_some()
                 || bounds.is_some()
                 || self.sales.is_some()
@@ -1744,7 +1807,7 @@ impl Ticket {
             return Err(Error::Protocol("conflicting terminal usage".into()));
         }
         let v3 = r.model.metered_plan.is_some();
-        if v3 && record.provider_details.as_ref().is_some_and(|d| d.invalid) {
+        if record.provider_details.as_ref().is_some_and(|d| d.invalid) {
             // Do not promote a malformed snapshot to a reconciliation floor.
             self.invalidate_usage();
             return Ok(());

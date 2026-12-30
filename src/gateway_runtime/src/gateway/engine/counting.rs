@@ -195,6 +195,11 @@ impl PreparedGateway {
         let mut selected = None;
         for target in candidates {
             let route = &self.routes[target];
+            // Federation v1 grants chat inference only. Never forward a
+            // peer token or use a tunnel as a token-counting endpoint.
+            if route.peer_provider.is_some() {
+                continue;
+            }
             let identity = route
                 .metering_model
                 .as_deref()

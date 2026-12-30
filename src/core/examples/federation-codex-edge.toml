@@ -1,0 +1,28 @@
+listen = "127.0.0.1:8081"
+gateway_api_key_env = "EDGE_API_KEY"
+# For private PKI add the issuer to upstream trust (also used for provider WSS).
+# upstream_ca_file = "private-ca.pem"
+
+[federation]
+node_id = "edge"
+
+[federation.reverse]
+center_url = "tls://center.example.com:9443"
+# Or use the existing WSS route through your HTTPS proxy:
+# center_url = "wss://center.example.com/_restai/federation/v1/tunnel"
+token_env = "EDGE_TUNNEL_TOKEN"
+data_connections = 2
+
+[[federation.peers]]
+id = "center"
+share = true
+share_responses_ws_model = "your-responses-model"
+accept_token_env = "EDGE_FEDERATION_TOKEN"
+
+[[routes]]
+path = "/v1/responses"
+client_protocol = "openai-responses-ws"
+upstream_protocol = "openai-responses-ws"
+upstream_url = "wss://api.openai.com/v1/responses"
+upstream_model = "your-responses-model"
+api_key_env = "OPENAI_API_KEY"

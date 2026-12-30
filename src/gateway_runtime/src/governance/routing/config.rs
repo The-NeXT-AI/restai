@@ -85,6 +85,35 @@ pub struct DeploymentConfig {
     pub tokens: Option<DeploymentTokenLimit>,
     pub quota: Option<String>,
 }
+impl DeploymentConfig {
+    pub(crate) fn peer_id(&self) -> Option<&str> {
+        self.url.strip_prefix("peer:")
+    }
+
+    fn validate_peer(&self, c: &Config, id: &str) -> Result<()> {
+        let peer = c
+            .federation
+            .as_ref()
+            .ok_or_else(|| Error::Config("peer requires federation".into()))?
+            .provider(id)?;
+        let public = self
+            .model
+            .as_deref()
+            .and_then(|m| peer.imported_name(m))
+            .ok_or_else(|| Error::Config("invalid or excluded peer model".into()))?;
+        if self.protocol != "openai"
+            || self.byok
+            || self.api_key_env.is_some()
+            || self.metering_model.as_deref() != Some(&public)
+            || c.portal_channels.contains_key(&self.id)
+        {
+            return Err(Error::Config(
+                "invalid peer deployment identity or credential".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentTokenLimit {
@@ -128,9 +157,6 @@ fn strategy() -> String {
 }
 impl RoutingConfig {
     pub(crate) fn validate(&self, c: &Config, registry: &Registry) -> Result<()> {
-        if self.deployments.len() > 4096 || self.models.len() > 65536 {
-            return Err(Error::Config("routing table capacity exceeded".into()));
-        }
         if self.quotas.len() > 4096 || self.policies.len() > 4096 {
             return Err(Error::Config("too many upstream quotas".into()));
         }
@@ -324,6 +350,10 @@ impl RoutingConfig {
                 ));
             }
 
+            if let Some(id) = d.peer_id() {
+                d.validate_peer(c, id)?;
+                continue;
+            }
             let url = reqwest::Url::parse(&d.url)
                 .map_err(|_| Error::Config("invalid deployment URL".into()))?;
             let ws = adapter.websocket_protocol().is_some()
@@ -362,7 +392,6 @@ impl RoutingConfig {
             adapter.upstream_urls(url, d.model.as_deref())?;
         }
         let mut bound_models: HashMap<&str, Vec<&str>> = HashMap::new();
-        let mut expanded = HashSet::new();
         let mut keys = HashSet::new();
         for m in &self.models {
             if !c.routes.iter().any(|r| r.path == m.path)
@@ -373,6 +402,12 @@ impl RoutingConfig {
                 || !keys.insert((&m.path, &m.model))
             {
                 return Err(Error::Config("invalid/duplicate model route".into()));
+            }
+            if m.deployments
+                .iter()
+                .any(|id| ids.get(id.as_str()).is_some_and(|d| d.peer_id().is_some()))
+            {
+                validate_peer_group(c, registry, m, &ids)?;
             }
             if !matches!(
                 m.strategy.as_str(),
@@ -413,12 +448,6 @@ impl RoutingConfig {
             }
             let mut seen = HashSet::new();
             for id in &m.deployments {
-                expanded.insert((&m.path, id));
-                if expanded.len() > 4096 {
-                    return Err(Error::Config(
-                        "compiled deployment route capacity exceeded".into(),
-                    ));
-                }
                 if let Some(d) = ids.get(id.as_str()) {
                     let entry = c.routes.iter().find(|r| r.path == m.path).expect("entry");
                     if entry.portal_models
@@ -449,6 +478,75 @@ impl RoutingConfig {
         }
         Ok(())
     }
+}
+
+fn validate_peer_group(
+    config: &Config,
+    registry: &Registry,
+    rule: &ModelRoute,
+    ids: &HashMap<&str, &DeploymentConfig>,
+) -> Result<()> {
+    use crate::config::federation::{CHAT, ShareModels, valid_model};
+    let entry = config
+        .routes
+        .iter()
+        .find(|r| r.path == rule.path)
+        .expect("validated entry");
+    let federation = config.federation.as_ref().expect("validated peer");
+    // A models shorthand entry copies its first deployment into the base
+    // route. Its public name is provider/model, not that raw wire model.
+    if entry.upstream_model.as_ref() == Some(&rule.model)
+        && !ids.values().any(|d| {
+            d.id.starts_with("simple.")
+                && d.url == entry.upstream_url
+                && d.model == entry.upstream_model
+        })
+    {
+        return Err(Error::Config(
+            "peer group conflicts with a fixed model".into(),
+        ));
+    }
+    if rule.path != CHAT
+        || entry.client_protocol != "openai"
+        || entry.portal_models
+        || entry.byok
+        || !entry.filters.is_empty()
+        || !valid_model(&rule.model)
+        || config.request_fields.contains_key(CHAT)
+        || registry.http_policy(CHAT).is_some()
+        || registry
+            .server_tools()
+            .is_some_and(|tools| tools.routes.iter().any(|t| t.path == CHAT))
+        || !matches!(
+            rule.strategy.as_str(),
+            "weighted" | "priority" | "least_inflight"
+        )
+        || rule.retry.is_some_and(|r| r.enabled == Some(true))
+        || rule.deployments.iter().any(|id| {
+            ids.get(id.as_str()).is_none_or(|d| {
+                d.protocol != "openai"
+                    || d.byok
+                    || d.model.is_none()
+                    || config.portal_channels.contains_key(id)
+            })
+        })
+    {
+        return Err(Error::Config("peer groups require explicit OpenAI Chat deployments, a built-in strategy and no hooks, bindings, BYOK, portal channels or retries".into()));
+    }
+    for peer in &federation.peers {
+        if peer.import && peer.prefix().is_some_and(|p| rule.model.starts_with(p)) {
+            return Err(Error::Config(
+                "peer group conflicts with an import prefix".into(),
+            ));
+        }
+        if peer.share
+            && (matches!(&peer.share_models, ShareModels::Models(names) if names.contains(&rule.model))
+                || peer.share_responses_models.contains(&rule.model))
+        {
+            return Err(Error::Config("cannot re-export a peer group".into()));
+        }
+    }
+    Ok(())
 }
 
 fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {

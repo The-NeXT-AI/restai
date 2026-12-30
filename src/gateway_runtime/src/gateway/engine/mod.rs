@@ -11,6 +11,7 @@ mod gemini_history;
 mod http_policy;
 mod inference_retry;
 mod live_webrtc;
+mod sealed_chat;
 mod upstream_error;
 use admission::RequestTicket;
 pub(crate) mod body;
@@ -87,7 +88,7 @@ struct PreparedRoute {
     operation_price: Option<Arc<crate::billing::Pricing>>,
     urls: [reqwest::Url; 2],
     pools: [Option<Arc<transport::OriginPool>>; 2],
-    reverse_federation: Option<Arc<federation::CenterPeer>>,
+    peer_provider: Option<Arc<federation::Import>>,
     path_metadata: Option<crate::protocol::RequestMetadata>,
     admission: Arc<Scope>,
     reading_admission: Arc<Scope>,
@@ -95,12 +96,44 @@ struct PreparedRoute {
 }
 
 struct InferenceTarget<'a> {
+    peer_permit: Option<Box<federation::Permit>>,
+    deployment: Option<&'a mut crate::routing::Lease>,
     route: &'a PreparedRoute,
     credential: Option<&'a crate::config::Credential>,
     http: http_policy::RequestChanges,
     header_timeout: Duration,
 }
+struct CandidateAdmission {
+    origin: ScopePermit,
+    peer: Option<Box<federation::Permit>>,
+}
+
 impl PreparedRoute {
+    fn admit_candidate(
+        &self,
+        catalogs: Option<&federation::Catalogs<'_>>,
+        model: &str,
+        limit: usize,
+    ) -> Result<Option<CandidateAdmission>> {
+        let origin = match self.upstream_admission.acquire(limit) {
+            Ok(permit) => permit,
+            Err(Error::Busy) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let peer = if let Some(provider) = &self.peer_provider {
+            let Some(permit) = catalogs
+                .expect("peer group snapshots")
+                .reserve(provider, self.authorization_model(model))?
+            else {
+                return Ok(None);
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        Ok(Some(CandidateAdmission { origin, peer }))
+    }
+
     fn compatible_conversion(&self, strict: bool) -> bool {
         !strict
             && self.client.builtin_protocol().is_some()
@@ -519,7 +552,7 @@ impl PreparedGateway {
             self.resources.otel.commit(runtime);
         }
         self.resources.routing.commit(&self.routing);
-        self.resources.federation.commit(self.federation.as_ref());
+        self.resources.federation.commit(self);
         self.start_federation();
     }
     #[doc(hidden)]
@@ -746,6 +779,18 @@ impl PreparedGateway {
             .as_ref()
             .map(|_| resources.upstream("s3:media-storage"));
         let http = transport::ClientPool::prepare(&config, previous.map(|old| &old.http))?;
+        let gateway_key = config
+            .gateway_api_key_env
+            .as_deref()
+            .map(|name| secrets.get(name))
+            .transpose()?;
+        let sources = federation::Sources::prepare(
+            &config,
+            &resources,
+            secrets,
+            &http,
+            gateway_key.as_deref(),
+        )?;
         let (routing, expanded) = crate::routing::PreparedRouting::prepare_resolved(
             &config,
             &registry,
@@ -766,6 +811,26 @@ impl PreparedGateway {
                 )
             })
             .collect();
+        // BYOK exposure is a path property. Index it once before expanding
+        // routes to avoid scanning every group and deployment for each route.
+        let byok_ids: std::collections::HashSet<_> = config
+            .routing
+            .deployments
+            .iter()
+            .filter(|d| d.byok)
+            .map(|d| d.id.as_str())
+            .collect();
+        let byok_paths: std::collections::HashSet<_> = config
+            .routing
+            .models
+            .iter()
+            .filter(|m| {
+                m.deployments
+                    .iter()
+                    .any(|id| byok_ids.contains(id.as_str()))
+            })
+            .map(|m| m.path.as_str())
+            .collect();
         let base_count = config.routes.len();
         let all_routes: Vec<_> = config.routes.iter().chain(expanded.iter()).collect();
         let mut routes = all_routes
@@ -779,7 +844,19 @@ impl PreparedGateway {
                     .as_deref()
                     .map(|name| secrets.get(name))
                     .transpose()?;
-                let url = reqwest::Url::parse(&r.upstream_url).expect("validated URL");
+                let peer_provider = sources.resolve(&r.upstream_url)?;
+                let url = peer_provider.as_ref().map_or_else(
+                    || reqwest::Url::parse(&r.upstream_url).expect("validated URL"),
+                    |peer| {
+                        let mut url = peer.inference_url();
+                        if r.upstream_protocol == "openai-responses-ws" {
+                            url.set_path(crate::config::federation::RESPONSES);
+                        }
+                        url
+                    },
+                );
+                let origin = url.origin().ascii_serialization();
+                let reverse = peer_provider.as_ref().is_some_and(|peer| peer.is_reverse());
                 let urls = if r.portal_models
                     && crate::config::catalog_protocols::is_pending(&r.upstream_url)
                 {
@@ -791,7 +868,9 @@ impl PreparedGateway {
                     upstream.upstream_urls(url, r.upstream_model.as_deref())?
                 };
                 let mut headers = upstream.upstream_headers(key.as_deref())?;
-                if let Some(name) = config.upstream_key_env.get(&format!(
+                if let Some(peer) = &peer_provider {
+                    peer.authorize(&mut headers);
+                } else if let Some(name) = config.upstream_key_env.get(&format!(
                     "{}#{}",
                     r.upstream_url,
                     r.upstream_model.as_deref().unwrap_or("")
@@ -849,23 +928,9 @@ impl PreparedGateway {
                 Ok(PreparedRoute {
                     billing,
                     operation_price,
-                    reverse_federation: None,
+                    peer_provider,
                     byok: r.byok,
-                    byok_exposed: r.byok
-                        || config
-                            .routing
-                            .models
-                            .iter()
-                            .filter(|m| m.path == r.path)
-                            .any(|m| {
-                                m.deployments.iter().any(|id| {
-                                    config
-                                        .routing
-                                        .deployments
-                                        .iter()
-                                        .any(|d| &d.id == id && d.byok)
-                                })
-                            }),
+                    byok_exposed: r.byok || byok_paths.contains(r.path.as_str()),
                     s3_audio: config
                         .media_storage
                         .as_ref()
@@ -875,7 +940,13 @@ impl PreparedGateway {
                         .as_ref()
                         .is_some_and(|s| s.video_routes.contains(&r.path)),
                     access_route_id: None,
-                    config: r.clone(),
+                    config: {
+                        let mut route = r.clone();
+                        if route.upstream_url.starts_with("peer:") {
+                            route.upstream_url = urls[0].as_str().to_owned();
+                        }
+                        route
+                    },
                     label: r.path.as_str().into(),
                     metering_model: routing.metering_model(route_index).map(Arc::from),
                     portal_channel: routing
@@ -883,16 +954,15 @@ impl PreparedGateway {
                         .and_then(|id| config.portal_channels.get(id))
                         .cloned(),
                     effective_model,
-                    pools: [http.origin(&urls[0]), http.origin(&urls[1])],
+                    pools: if reverse {
+                        [None, None]
+                    } else {
+                        [http.origin(&urls[0]), http.origin(&urls[1])]
+                    },
                     urls,
                     admission: resources.route(&r.path),
                     reading_admission: resources.reader(&r.path),
-                    upstream_admission: resources.upstream(
-                        &reqwest::Url::parse(&r.upstream_url)
-                            .expect("validated URL")
-                            .origin()
-                            .ascii_serialization(),
-                    ),
+                    upstream_admission: resources.upstream(&origin),
                     path_metadata: registry
                         .adapter(&r.client_protocol)?
                         .path_metadata(&r.path)?,
@@ -916,11 +986,6 @@ impl PreparedGateway {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let gateway_key = config
-            .gateway_api_key_env
-            .as_deref()
-            .map(|name| secrets.get(name))
-            .transpose()?;
         let live_webrtc = config
             .live_webrtc
             .as_ref()
@@ -1060,11 +1125,10 @@ impl PreparedGateway {
         let federation = federation::Prepared::prepare(
             &config,
             &resources,
-            secrets,
+            sources,
             &mut routes,
             &routing,
             &http,
-            gateway_key.as_deref(),
             federation_synthetic_entry,
         )?;
         let models_metrics = if config.observability.enabled {
@@ -1158,6 +1222,25 @@ impl PreparedGateway {
         B::Error: Send,
     {
         let id = REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        if matches!(
+            req.uri().path(),
+            crate::config::federation::INFERENCE | crate::config::federation::RESPONSES_INFERENCE
+        ) && self
+            .config
+            .federation
+            .as_ref()
+            .is_some_and(|f| f.chat_opener.is_some())
+        {
+            // Cover every return path, including early errors, before any wire
+            // logging or peer-controlled response processing.
+            let mut req = req;
+            let channel = Arc::new(sealed_chat::Channel::new(observer));
+            req.extensions_mut().insert(channel.clone());
+            let response = self
+                .handle_inner(req, Some(channel.clone()), id, None)
+                .await?;
+            return Ok(channel.seal(response));
+        }
         let Some(log) = self.logs.begin_request(&req, id) else {
             return self.handle_inner(req, observer, id, None).await;
         };
@@ -1876,6 +1959,8 @@ impl PreparedGateway {
             .map(|spec| operations::RequestHead::new(&req, spec))
             .transpose()?;
         let (parts, body) = req.into_parts();
+        let chat_proof = parts.extensions.get::<federation::ChatProof>().cloned();
+        let sealed = parts.extensions.get::<Arc<sealed_chat::Channel>>().cloned();
         let manual_requested = self.routing.manual_requested(&parts.headers);
         let replay_identity = self
             .gemini_replay
@@ -1905,6 +1990,52 @@ impl PreparedGateway {
         .await
         .map_err(|_| Error::Timeout("request body"))??;
         if let Some(caller) = peer {
+            if let Some(opener) = c.federation.as_ref().and_then(|f| f.chat_opener.as_ref()) {
+                let denied = || Error::Policy {
+                    status: StatusCode::FORBIDDEN,
+                    reason: "federation_chat_denied",
+                    retry_after: None,
+                };
+                let proof = chat_proof.as_ref().ok_or_else(denied)?;
+                let channel = sealed.as_ref().ok_or_else(denied)?;
+                let opened = timeout(
+                    Duration::from_secs(c.body_timeout_secs),
+                    opener.open(&proof.0, lease.data_mut()),
+                )
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(denied)?;
+                if opened.json.len() > c.max_request_bytes {
+                    return Err(Error::Limit("request body bytes"));
+                }
+                channel.key.set(opened.response_key).map_err(|_| denied())?;
+                request_budget.resize(opened.json.len())?;
+                lease.data_mut().clear();
+                lease.data_mut().extend_from_slice(&opened.json);
+            }
+            if let Some(gate) = c
+                .federation
+                .as_ref()
+                .and_then(|f| f.chat_authorizer.as_ref())
+            {
+                let accepted = match chat_proof {
+                    Some(proof) => timeout(
+                        Duration::from_secs(c.body_timeout_secs),
+                        gate.authorize(&proof.0, lease.data_mut()),
+                    )
+                    .await
+                    .unwrap_or(false),
+                    None => false,
+                };
+                if !accepted {
+                    return Err(Error::Policy {
+                        status: StatusCode::FORBIDDEN,
+                        reason: "federation_chat_denied",
+                        retry_after: None,
+                    });
+                }
+            }
             caller.validate_request(lease.data_mut())?;
         }
         drop(reading);
@@ -2256,6 +2387,8 @@ impl PreparedGateway {
         let mut routing_scan = None;
         let has_routing = self.routing.has_path(index);
         let mut imported = false;
+        let mut peer_group = false;
+        let mut peer_permit = None;
         let mut retry_output_cap = None;
         let mut peer_alias = None;
         let mut peer_request_fields = None;
@@ -2309,6 +2442,7 @@ impl PreparedGateway {
             }
             if let Some(remote) = remote {
                 imported = true;
+                peer_permit = Some(remote.permit);
                 peer_alias = remote.alias;
                 peer_request_fields = remote.request_fields;
                 routing_scan = scanned.map(crate::json::raw::Metadata::into_owned);
@@ -2343,6 +2477,10 @@ impl PreparedGateway {
                 // BYOK channels only take requests that actually carry a caller
                 // key; otherwise they stay out of the candidate set entirely.
                 let byok_blocked = AtomicBool::new(false);
+                peer_group = self.routing.peer_group(index, model);
+                let catalogs =
+                    peer_group.then(|| federation::Catalogs::for_group(&self, index, model));
+                let unavailable_peer = AtomicBool::new(false);
                 let resolved = self
                     .routing
                     .resolve_request(
@@ -2385,19 +2523,39 @@ impl PreparedGateway {
                                             target.portal_channel.as_deref(),
                                         )
                                 })
+                                && target.peer_provider.as_ref().is_none_or(|provider| {
+                                    let available = catalogs.as_ref().is_some_and(|catalogs| {
+                                        catalogs
+                                            .eligible(provider, target.authorization_model(model))
+                                    });
+                                    if !available {
+                                        unavailable_peer.store(true, Ordering::Relaxed);
+                                    }
+                                    available
+                                })
                         },
-                        |target| match self.routes[target]
-                            .upstream_admission
-                            .acquire(self.upstream_limit)
-                        {
-                            Ok(p) => Ok(Some(p)),
-                            Err(Error::Busy) => Ok(None),
-                            Err(e) => Err(e),
+                        |target| {
+                            self.routes[target].admit_candidate(
+                                catalogs.as_ref(),
+                                model,
+                                self.upstream_limit,
+                            )
                         },
                     )
                     .await;
-                let (selection, origin_permit) = match resolved {
+                let (selection, admission) = match resolved {
                     Ok(ok) => ok,
+                    Err(Error::Policy {
+                        status: StatusCode::FORBIDDEN,
+                        reason: "no_authorized_deployment",
+                        ..
+                    }) if unavailable_peer.load(Ordering::Relaxed) => {
+                        return Err(Error::Policy {
+                            status: StatusCode::SERVICE_UNAVAILABLE,
+                            reason: "no_available_deployment",
+                            retry_after: Some(1),
+                        });
+                    }
                     // Every candidate the caller could use needs the key they did
                     // not supply; that is a caller failure, not a pool outage.
                     Err(Error::Policy { status, reason, .. })
@@ -2416,7 +2574,8 @@ impl PreparedGateway {
                     }
                     Err(e) => return Err(e),
                 };
-                life._scopes.push(origin_permit);
+                peer_permit = admission.peer;
+                life._scopes.push(admission.origin);
                 if let Some(o) = &mut life.observation {
                     o.report.deployment = Some(selection.lease.id());
                     o.report.client_model = Some(selection.model.clone());
@@ -2438,7 +2597,7 @@ impl PreparedGateway {
             index
         };
         let selected_route = &self.routes[selected];
-        if imported && native_identity.is_some() {
+        if selected_route.peer_provider.is_some() && native_identity.is_some() {
             return Err(Error::Unsupported(
                 "native agent requests cannot use federation".into(),
             ));
@@ -2865,7 +3024,7 @@ impl PreparedGateway {
         let include_usage = metadata.include_usage;
         let check_candidates = (stream
             && !convert
-            && route.reverse_federation.is_some()
+            && route.peer_provider.as_ref().is_some_and(|p| p.is_reverse())
             && route.upstream.name() == "openai"
             && !life.strict_metering()
             && !life.byok_active
@@ -2997,7 +3156,7 @@ impl PreparedGateway {
                 .await?;
         }
         life.ctx.state.advance(Phase::Connecting)?;
-        if route.reverse_federation.is_none()
+        if route.peer_provider.is_none()
             && let Some(access) = &mut life.access
         {
             access.dispatched();
@@ -3005,6 +3164,7 @@ impl PreparedGateway {
         let protocol = &route.config.upstream_protocol;
         let target_url = &route.urls[usize::from(stream)];
         let federation_forward = imported
+            || peer_group
             || matches!(
                 target_url.path(),
                 crate::config::federation::INFERENCE
@@ -3023,6 +3183,7 @@ impl PreparedGateway {
         let (response, winning_route) = match self
             .dispatch_inference(
                 inference_retry::Dispatch {
+                    peer_permit,
                     route,
                     exchange: exchange.as_ref(),
                     client_headers: client_head.as_ref().map(|(_, headers)| headers),
@@ -3048,7 +3209,7 @@ impl PreparedGateway {
         };
         let route = winning_route.map_or(route, |i| &self.routes[i]);
         if let Some(o) = &mut life.observation
-            && route.reverse_federation.is_none()
+            && !route.peer_provider.as_ref().is_some_and(|p| p.is_reverse())
             && (!stream || route.urls[0].origin() == route.urls[1].origin())
         {
             o.bind_billing(route.billing.as_ref());
@@ -3537,6 +3698,8 @@ impl PreparedGateway {
         access: Option<&mut RequestTicket>,
     ) -> Result<transport::UpstreamResponse> {
         let InferenceTarget {
+            peer_permit,
+            deployment,
             route,
             credential,
             http,
@@ -3631,13 +3794,19 @@ impl PreparedGateway {
         // Inference may spend an unbounded time computing before the first byte.
         // Preserve the reverse tunnel's dispatch notification and cancellation.
         let _ = header_timeout;
-        let response = if let Some(peer) = &route.reverse_federation {
-            peer.send(request, None, || {
-                if let Some(access) = access {
-                    access.dispatched();
-                }
-            })
-            .await?
+        let response = if let Some(peer) = &route.peer_provider {
+            let permit =
+                peer_permit.ok_or_else(|| Error::Config("missing peer reservation".into()))?;
+            permit
+                .send(peer, client, request, || {
+                    if let Some(d) = deployment {
+                        d.dispatched();
+                    }
+                    if let Some(access) = access {
+                        access.dispatched();
+                    }
+                })
+                .await?
         } else {
             client.execute(request).await.map_err(|error| {
                 let error = error.without_url();

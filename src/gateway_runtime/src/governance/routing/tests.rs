@@ -42,6 +42,81 @@ fn prepare(c: &Config, bank: &StateBank) -> PreparedRouting {
     routing
 }
 #[test]
+fn peer_groups_rank_only_eligible_deployments_and_honor_live_load() {
+    let mut c: Config = toml::from_str(
+        r#"
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+routing_only = true
+[federation]
+node_id = "center"
+[[federation.peers]]
+id = "edge"
+import = true
+url = "https://edge.example"
+import_model_alias_prefix = "lab/"
+dial_token_env = "DIAL"
+[[routing.deployments]]
+id = "gpu"
+provider = "peer:edge"
+model = "local"
+weight = 6
+max_inflight = 1
+[[routing.deployments]]
+id = "a"
+protocol = "openai"
+url = "https://a.example"
+model = "upstream"
+weight = 1
+[[routing.deployments]]
+id = "b"
+protocol = "openai"
+url = "https://b.example"
+model = "upstream"
+weight = 3
+[[routing.models]]
+path = "/v1/chat/completions"
+model = "pool"
+deployments = ["gpu", "a", "b"]
+strategy = "weighted"
+"#,
+    )
+    .unwrap();
+    let r = prepare(&c, &StateBank::default());
+    let gpu = r.exact_candidates(0, "pool").next().unwrap();
+    for online in [true, false] {
+        let mut counts = [0; 3];
+        for _ in 0..100 {
+            let s = r
+                .select_with(0, "pool", Some(8), |i| online || i != gpu)
+                .unwrap();
+            counts[match s.lease.id().as_ref() {
+                "gpu" => 0,
+                "a" => 1,
+                "b" => 2,
+                _ => unreachable!(),
+            }] += 1;
+        }
+        assert_eq!(counts, if online { [60, 10, 30] } else { [0, 25, 75] });
+    }
+    let saturated = r.select(0, "pool").unwrap();
+    assert_eq!(saturated.lease.id().as_ref(), "gpu");
+    let chosen_a = (0..100)
+        .filter(|_| r.select(0, "pool").unwrap().lease.id().as_ref() == "a")
+        .count();
+    assert_eq!(chosen_a, 25);
+    drop(saturated);
+    c.routing.deployments[0].max_inflight = 8;
+    c.routing.models[0].strategy = "least_inflight".into();
+    let r = prepare(&c, &StateBank::default());
+    let busy = r.select(0, "pool").unwrap();
+    assert_eq!(busy.lease.id().as_ref(), "gpu");
+    for _ in 0..6 {
+        assert_ne!(r.select(0, "pool").unwrap().lease.id().as_ref(), "gpu");
+    }
+}
+#[test]
 fn weighted_distribution_and_warmed_selection_are_allocation_free() {
     let r = prepare(&config(), &StateBank::default());
     let mut a = 0;

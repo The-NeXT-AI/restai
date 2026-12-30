@@ -70,6 +70,7 @@ pub struct ShutdownReport {
     pub fully_drained: bool,
 }
 pub(crate) struct Generation {
+    imports: crate::config::federation::ImportPolicy,
     pub(crate) id: u64,
     pub(crate) gateway: Arc<PreparedGateway>,
     config: GatewayConfig,
@@ -115,6 +116,7 @@ pub struct GatewayControl {
     inner: Arc<Instance>,
 }
 pub struct Builder {
+    imports: crate::config::federation::ImportPolicy,
     config: GatewayConfig,
     registry: Registry,
     auth: Option<AuthPolicy>,
@@ -124,6 +126,15 @@ pub struct Builder {
     limits: InstanceLimits,
     tool_config: Option<crate::server_tools::ServerToolsConfig>,
 }
+fn provider_config(text: &str) -> Result<(GatewayConfig, crate::config::federation::ImportPolicy)> {
+    let mut file: toml::Value = toml::from_str(text).map_err(|e| Error::Config(e.to_string()))?;
+    let imports = crate::config::federation::ImportPolicy::extract(&mut file)?;
+    let config = file
+        .try_into::<crate::config::Config>()
+        .map_err(|e| Error::Config(e.to_string()))?;
+    Ok((config.into(), imports))
+}
+
 impl Builder {
     pub fn server_tools(mut self, config: crate::server_tools::ServerToolsConfig) -> Self {
         self.tool_config = Some(config);
@@ -235,6 +246,7 @@ impl Builder {
         let mut config = self.config.legacy(&auth);
         resolve_tokenizer_paths(&mut config, self.base_dir.as_ref())?;
         let mut base_registry = self.registry;
+        base_registry.import_policy = self.imports.clone();
         if let Some(tools) = self.tool_config {
             base_registry.register_server_tools(tools)?;
         }
@@ -253,6 +265,7 @@ impl Builder {
         let js_untracked = cfg!(feature = "javascript");
         let generation = Arc::new(Generation {
             id: 1,
+            imports: self.imports,
             gateway,
             config: self.config,
             capabilities,
@@ -377,9 +390,18 @@ fn capabilities(config: &GatewayConfig) -> Capabilities {
     }
 }
 impl EmbeddedGateway {
+    /// Parse request policy including generation-local private peer visibility.
+    pub fn builder_from_toml(text: &str) -> Result<Builder> {
+        let (config, imports) = provider_config(text)?;
+        let mut builder = Self::builder(config);
+        builder.imports = imports;
+        Ok(builder)
+    }
+
     /// Empty registry and explicit auth by design; no implicit builtin installation.
     pub fn builder(config: GatewayConfig) -> Builder {
         Builder {
+            imports: Default::default(),
             tool_config: None,
             config,
             registry: Registry::default(),
@@ -588,7 +610,12 @@ impl GatewayControl {
             .map(|g| g.config.clone())
     }
     pub async fn reload(&self, next: GatewayConfig) -> Result<ReloadReport> {
-        self.reload_impl(next, None).await
+        self.reload_impl(next, None, None).await
+    }
+    /// Replace both request policy and import visibility in one generation.
+    pub async fn reload_toml(&self, text: &str) -> Result<ReloadReport> {
+        let (config, imports) = provider_config(text)?;
+        self.reload_impl(config, None, Some(imports)).await
     }
     /// Atomically publish request policy and a replacement HTTP MCP sidecar (None disables it).
     pub async fn reload_server_tools(
@@ -596,12 +623,13 @@ impl GatewayControl {
         next: GatewayConfig,
         tools: Option<crate::server_tools::ServerToolsConfig>,
     ) -> Result<ReloadReport> {
-        self.reload_impl(next, Some(tools)).await
+        self.reload_impl(next, Some(tools), None).await
     }
     async fn reload_impl(
         &self,
         next: GatewayConfig,
         tools: Option<Option<crate::server_tools::ServerToolsConfig>>,
+        imports: Option<crate::config::federation::ImportPolicy>,
     ) -> Result<ReloadReport> {
         let _serialize = self.inner.reload.lock().await;
         let (previous, activity) = {
@@ -681,6 +709,7 @@ impl GatewayControl {
             ));
         }
         let mut config = next.legacy(&self.inner.auth);
+        let imports = imports.unwrap_or_else(|| previous.imports.clone());
         resolve_tokenizer_paths(&mut config, self.inner.base_dir.as_ref())?;
         // Cancellation drops candidate async preparation, never the published snapshot.
         let (registry, secrets) = tokio::select! {
@@ -688,6 +717,7 @@ impl GatewayControl {
             _ = self.inner.tasks.stop.cancelled() => return Err(Error::Busy),
             prepared = async {
                 let mut base_registry = self.inner.base_registry.clone();
+                base_registry.import_policy = imports.clone();
                 base_registry.replace_server_tools(match tools {
                     Some(tools) => tools.map(Arc::new),
                     None => previous.gateway.server_tools_config(),
@@ -708,6 +738,7 @@ impl GatewayControl {
         )?;
         let generation = Arc::new(Generation {
             id: previous.id + 1,
+            imports,
             gateway,
             capabilities: capabilities(&next),
             config: next,

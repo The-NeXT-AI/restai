@@ -49,6 +49,7 @@ impl RateLimitedReply {
 }
 
 pub(super) struct Dispatch<'a> {
+    pub peer_permit: Option<Box<federation::Permit>>,
     pub route: &'a PreparedRoute,
     pub exchange: Option<&'a http_policy::Exchange<'a>>,
     pub client_headers: Option<&'a http::HeaderMap>,
@@ -81,6 +82,7 @@ impl PreparedGateway {
         life: &mut Lifecycle,
     ) -> Result<Outcome> {
         let Dispatch {
+            mut peer_permit,
             route,
             exchange,
             client_headers,
@@ -123,7 +125,9 @@ impl PreparedGateway {
             } else {
                 request_changes.take().expect("request headers")
             };
-            if let Some(d) = &mut life.deployment {
+            if route.peer_provider.is_none()
+                && let Some(d) = &mut life.deployment
+            {
                 d.dispatched();
             }
             if let Some(schedule) = &mut life.schedule {
@@ -134,6 +138,8 @@ impl PreparedGateway {
             let outcome = self
                 .send_inference(
                     InferenceTarget {
+                        peer_permit: peer_permit.take(),
+                        deployment: life.deployment.as_mut(),
                         route,
                         credential: life.byok_active.then_some(life.byok.as_ref()).flatten(),
                         http,

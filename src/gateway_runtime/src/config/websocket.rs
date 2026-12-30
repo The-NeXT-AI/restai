@@ -150,13 +150,33 @@ impl WebSocketConfig {
                     "WebSocket requires a pinned model, no stream override or local model fallback",
                 ));
             }
-            if c.upstream_ca_file.is_some() {
-                return Err(fail(
-                    "custom upstream CA is not yet supported by WebSocket transport",
-                ));
-            }
-            let mut url =
-                reqwest::Url::parse(&r.upstream_url).map_err(|_| fail("invalid WebSocket URL"))?;
+            let mut url = if let Some(id) = r.upstream_url.strip_prefix("peer:") {
+                let peer = c
+                    .federation
+                    .as_ref()
+                    .ok_or_else(|| fail("missing federation"))?
+                    .provider(id)?;
+                if dual
+                    || r.byok
+                    || r.portal_models
+                    || r.api_key_env.is_some()
+                    || r.client_protocol != "openai-responses-ws"
+                    || r.upstream_protocol != "openai-responses-ws"
+                    || peer.reverse.is_none()
+                    || r.upstream_model
+                        .as_deref()
+                        .and_then(|m| peer.imported_name(m))
+                        .is_none()
+                {
+                    return Err(fail(
+                        "peer WebSocket requires a reverse peer and an allowed pinned native Responses model without local credentials",
+                    ));
+                }
+                reqwest::Url::parse("wss://peer.federation.invalid/v1/responses")
+                    .expect("static logical origin")
+            } else {
+                reqwest::Url::parse(&r.upstream_url).map_err(|_| fail("invalid WebSocket URL"))?
+            };
             if matches!(
                 upstream_protocol,
                 Protocol::OpenaiLive | Protocol::GeminiLiveInteractions

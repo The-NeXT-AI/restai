@@ -599,6 +599,8 @@ impl PreparedGateway {
         let response = self
             .send_inference(
                 InferenceTarget {
+                    peer_permit: None,
+                    deployment: None,
                     route,
                     credential: life.byok_active.then_some(life.byok.as_ref()).flatten(),
                     http: http_policy::RequestChanges::default(),

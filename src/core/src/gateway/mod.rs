@@ -168,6 +168,38 @@ impl Gateway {
     pub(crate) fn reserve_connection(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.resources.connections.clone().try_acquire_owned().ok()
     }
+    pub(crate) fn federation_tls_addr(&self) -> Option<SocketAddr> {
+        self.engine.federation_tls_addr()
+    }
+
+    pub(crate) async fn serve_federation_tls(
+        listener: TcpListener,
+        current: impl Fn() -> Arc<Self>,
+    ) -> Result<()> {
+        let mut tasks = JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "federation TLS task failed");
+                    }
+                }
+                accepted = listener.accept() => {
+                    let (socket, peer) = accepted?;
+                    let gateway = current();
+                    let Some(permit) = gateway.reserve_connection() else { continue };
+                    let engine = gateway.engine.clone();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        if let Err(error) = engine.accept_federation_tls(socket).await {
+                            tracing::debug!(%peer, status=?error.status(), "federation TLS registration rejected");
+                        }
+                    });
+                }
+            }
+        }
+    }
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -176,6 +208,13 @@ impl Gateway {
         listener: TcpListener,
         stop: CancellationToken,
     ) -> Result<()> {
+        if let Some(addr) = self.federation_tls_addr() {
+            let tls = TcpListener::bind(addr).await?;
+            return tokio::select! {
+                result = Self::serve_federation_tls(tls, || self.clone()) => result,
+                result = Self::serve_source(GatewaySource::Fixed(self.clone()), Connections::Listener(listener), stop) => result,
+            };
+        }
         Self::serve_source(
             GatewaySource::Fixed(self),
             Connections::Listener(listener),

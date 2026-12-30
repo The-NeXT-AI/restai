@@ -20,6 +20,9 @@ use tokio_tungstenite::{
     },
 };
 
+trait Socket: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Socket for T {}
+
 fn ws_error() -> Error {
     Error::Protocol("WebSocket upstream/transport failure".into())
 }
@@ -28,9 +31,9 @@ fn ws_error() -> Error {
 // handing upgraded I/O (including already buffered frames) to tungstenite.
 async fn connect_websocket(
     request: Request<()>,
-    ws_config: WebSocketConfig,
     config: &Config,
-) -> Result<(WebSocketStream<reqwest::Upgraded>, http::HeaderMap)> {
+    ca: &[u8],
+) -> Result<(reqwest::Upgraded, http::HeaderMap)> {
     let (parts, _) = request.into_parts();
     let mut url = reqwest::Url::parse(&parts.uri.to_string()).map_err(|_| ws_error())?;
     let scheme = if url.scheme() == "wss" {
@@ -51,6 +54,11 @@ async fn connect_websocket(
         .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy();
+    if !ca.is_empty() {
+        for cert in reqwest::Certificate::from_pem_bundle(ca).map_err(Error::http)? {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
     for proxy in config.upstream_proxy.proxies()? {
         builder = builder.proxy(proxy);
     }
@@ -77,10 +85,7 @@ async fn connect_websocket(
     }
     let headers = headers.clone();
     let io = response.upgrade().await.map_err(|_| ws_error())?;
-    Ok((
-        WebSocketStream::from_raw_socket(io, Role::Client, Some(ws_config)).await,
-        headers,
-    ))
+    Ok((io, headers))
 }
 
 fn clean_close(frame: &Option<CloseFrame>) -> bool {
@@ -146,7 +151,24 @@ impl PreparedGateway {
         } else {
             false
         };
-        let mut response = handshake(&req, &self.config, protocol == Protocol::OpenaiRealtime)?;
+        let grant = req
+            .extensions()
+            .get::<federation::ResponsesStream>()
+            .cloned();
+        let tunnel = grant.is_some();
+        let mut response = if tunnel {
+            if protocol != Protocol::OpenaiResponsesWs
+                || entry.peer_provider.is_some()
+                || entry.byok
+                || entry.config.portal_models
+                || self.routing.has_path(index)
+            {
+                return Err(crate::access::Rejection::Forbidden.error());
+            }
+            Response::new(full(Bytes::new()))
+        } else {
+            handshake(&req, &self.config, protocol == Protocol::OpenaiRealtime)?
+        };
         if browser {
             response.headers_mut().insert(
                 "sec-websocket-protocol",
@@ -209,7 +231,7 @@ impl PreparedGateway {
                 .await?;
             t.end_reading()?;
         }
-        if let Some(key) = &self.gateway_key {
+        if !tunnel && let Some(key) = &self.gateway_key {
             let supplied =
                 single(req.headers(), "authorization")?.and_then(|s| s.strip_prefix("Bearer "));
             if !supplied.is_some_and(|s| constant_time_eq(s.as_bytes(), key.as_bytes())) {
@@ -225,7 +247,10 @@ impl PreparedGateway {
                 model,
                 policy,
                 strict,
-                self.access.is_some() || self.portal.is_some(),
+                tunnel
+                    || route.peer_provider.is_some()
+                    || self.access.is_some()
+                    || self.portal.is_some(),
             );
             let mut bridge = RealtimeBridge::new(
                 protocol,
@@ -286,28 +311,36 @@ impl PreparedGateway {
         if upstream_protocol == Protocol::OpenaiLive {
             live::Session::new(model, &public_model, shared_live_key).for_path(url.path())?;
         }
-        let mut upstream_request = url.as_str().into_client_request().map_err(|_| ws_error())?;
-        for (key, value) in route
-            .request_headers(route.byok.then_some(credential.as_ref()).flatten())?
-            .iter()
-        {
-            upstream_request
-                .headers_mut()
-                .insert(key.clone(), value.clone());
-        }
-        http_policy::Exchange::new(
-            route,
-            &entry.config.client_protocol,
-            req.uri(),
-            req.headers(),
-        )
-        .websocket_headers(upstream_request.headers_mut())?;
-        if let Some(correlation) = ticket.as_ref().and_then(|t| t.correlation()) {
-            upstream_request.headers_mut().insert(
-                "x-restai-request-id",
-                correlation.parse().map_err(|_| ws_error())?,
-            );
-        }
+        // A peer session sends only a CONNECT with the federation credential.
+        // Never assemble provider headers for that logical destination.
+        let upstream_request = if route.peer_provider.is_some() {
+            None
+        } else {
+            let mut upstream_request =
+                url.as_str().into_client_request().map_err(|_| ws_error())?;
+            for (key, value) in route
+                .request_headers(route.byok.then_some(credential.as_ref()).flatten())?
+                .iter()
+            {
+                upstream_request
+                    .headers_mut()
+                    .insert(key.clone(), value.clone());
+            }
+            http_policy::Exchange::new(
+                route,
+                &entry.config.client_protocol,
+                req.uri(),
+                req.headers(),
+            )
+            .websocket_headers(upstream_request.headers_mut())?;
+            if let Some(correlation) = ticket.as_ref().and_then(|t| t.correlation()) {
+                upstream_request.headers_mut().insert(
+                    "x-restai-request-id",
+                    correlation.parse().map_err(|_| ws_error())?,
+                );
+            }
+            Some(upstream_request)
+        };
         #[cfg(feature = "otel")]
         let otel_call = observation.as_ref().and_then(|o| o.otel.as_ref()).map(|o| {
             o.begin(
@@ -319,11 +352,16 @@ impl PreparedGateway {
             )
         });
         #[cfg(feature = "otel")]
-        if let Some(trace) = otel_call.as_ref().and_then(|c| c.trace()) {
+        let upstream_request = if let Some(trace) = otel_call.as_ref().and_then(|c| c.trace()) {
+            upstream_request.map(|mut upstream_request| {
+                upstream_request
+                    .headers_mut()
+                    .insert("traceparent", trace.header());
+                upstream_request
+            })
+        } else {
             upstream_request
-                .headers_mut()
-                .insert("traceparent", trace.header());
-        }
+        };
         let mut context = RequestContext::new(id, route.config.path.clone());
         context.client_model = public_model.clone();
         for phase in [Phase::Reading, Phase::Routing, Phase::Connecting] {
@@ -353,16 +391,34 @@ impl PreparedGateway {
                 Duration::from_secs(
                     self.config.connect_timeout_secs + self.config.upstream_header_timeout_secs,
                 ),
-                connect_websocket(upstream_request, ws_config, &self.config),
+                async {
+                    let (io, headers, slot): (Box<dyn Socket>, _, _) =
+                        if let Some(peer) = &route.peer_provider {
+                            let (io, permit) = peer.open_responses_stream(model).await?;
+                            (Box::new(io), http::HeaderMap::new(), Some(permit))
+                        } else {
+                            let (io, headers) = connect_websocket(
+                                upstream_request.ok_or_else(ws_error)?,
+                                &self.config,
+                                self.http.ca_pem(),
+                            )
+                            .await
+                            .map_err(|_| ws_error())?;
+                            (Box::new(io), headers, None)
+                        };
+                    let ws =
+                        WebSocketStream::from_raw_socket(io, Role::Client, Some(ws_config)).await;
+                    Ok::<_, Error>((ws, headers, slot))
+                },
             )
             .await
-            .map_err(|_| Error::Timeout("WebSocket upstream handshake"))?
-            .map_err(|_| ws_error())?;
+            .map_err(|_| Error::Timeout("WebSocket upstream handshake"))??;
             Ok::<_, Error>(connected)
         };
-        let (upstream, upstream_response) = tokio::select! {
+        let (upstream, upstream_response, stream_slot) = tokio::select! {
             biased;
             _=delegated.cancelled()=>return Err(Error::Protocol("delegation expired or revoked".into())),
+            _=federation::ResponsesStream::revoked(grant.as_ref())=>return Err(crate::access::Rejection::Forbidden.error()),
             result=opening=>result?,
         };
         #[cfg(feature = "otel")]
@@ -425,6 +481,7 @@ impl PreparedGateway {
         let live_model = (upstream_protocol == Protocol::OpenaiLive)
             .then(|| route.effective_model.as_ref().expect("fixed model").clone());
         tokio::spawn(async move {
+            let _stream_slot = stream_slot;
             let (_permit, _scopes, _budget, _activity, _owner, _connection) =
                 (permit, scopes, budget, activity, owner, connection);
             let operation = async {
@@ -477,6 +534,12 @@ impl PreparedGateway {
                         meter.poison();
                     }
                     Err(Error::Protocol("delegation expired or revoked".into()))
+                },
+                _ = federation::ResponsesStream::revoked(grant.as_ref()) => {
+                    if let Some((meter, _)) = realtime.as_mut() {
+                        meter.poison();
+                    }
+                    Err(Error::Protocol("federation WebSocket grant revoked".into()))
                 },
                 result = operation => result,
             };

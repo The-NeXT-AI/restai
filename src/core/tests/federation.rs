@@ -32,6 +32,8 @@ const CHAT: &str = "/v1/chat/completions";
 const PEER_CHAT: &str = "/_restai/federation/v1/chat/completions";
 const CATALOG: &str = "/_restai/federation/v1/catalog";
 const WAIT: Duration = Duration::from_secs(12);
+#[path = "federation/provider_groups.rs"]
+mod provider_groups;
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 struct Gateway {
@@ -996,10 +998,89 @@ accept_token_env = "TEST_A_TO_B"
     )
 }
 
-async fn wait_ok(client: &reqwest::Client, center: &Gateway) -> reqwest::Response {
+#[tokio::test]
+async fn one_reverse_peer_syncs_a_large_catalog_with_distinct_deployments() {
+    use std::fmt::Write;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    let upstream = upstream().await;
+    let (mut center, mut edge) = (Gateway::new(), Gateway::new());
+    let names: Vec<_> = (0..8193)
+        .map(|i| format!("m{i:05}-{}", "x".repeat(224)))
+        .collect();
+    let mut config = reverse_edge(&edge, &center, &upstream, 1)
+        .replace("workers = 2", "workers = 1")
+        .replace(
+            r#"share_models = ["local"]"#,
+            &format!("share_models = {}", json!(names)),
+        );
+    for (i, name) in names.iter().enumerate() {
+        writeln!(
+            config,
+            r#"
+[[routing.deployments]]
+id = "d{i}"
+protocol = "openai"
+url = "http://{}/upstream"
+model = "b-backup"
+api_key_env = "TEST_UPSTREAM"
+[[routing.models]]
+path = "{CHAT}"
+model = "{name}"
+deployments = ["d{i}"]"#,
+            upstream.address
+        )
+        .unwrap();
+    }
+    center.write(&reverse_center(&center, 1, 128));
+    edge.write(&config);
+    center.start(&client).await;
+    edge.start(&client).await;
+    let catalog = client
+        .get(edge.url(CATALOG))
+        .bearer_auth("peer-a-to-b")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(catalog.len() > 2 * 1024 * 1024);
+    let last = format!("b/{}", names.last().unwrap());
     timeout(WAIT, async {
         loop {
-            let response = call(client, center, "b/local").await;
+            let imported = models(&client, &center).await;
+            if imported.len() == names.len() {
+                assert!(imported.contains(&last));
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The control connection can publish the catalog before the independent
+    // reverse data slot finishes connecting. Exercise the last model on it.
+    wait_for_model(&client, &center, &last).await;
+}
+
+async fn wait_ok(client: &reqwest::Client, center: &Gateway) -> reqwest::Response {
+    wait_for_model(client, center, "b/local").await
+}
+
+async fn wait_for_model(
+    client: &reqwest::Client,
+    center: &Gateway,
+    model: &str,
+) -> reqwest::Response {
+    timeout(WAIT, async {
+        loop {
+            let response = call(client, center, model).await;
             if response.status() == StatusCode::OK {
                 return response;
             }
@@ -1487,3 +1568,6 @@ async fn reverse_chat_error_before_done_is_forwarded_and_logged_as_failure() {
     );
     assert!(!log.contains("test-private-detail"));
 }
+
+#[path = "federation/responses_ws.rs"]
+mod responses_ws;

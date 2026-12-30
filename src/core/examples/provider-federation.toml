@@ -1,0 +1,50 @@
+# Center. The edge shares qwen with center and opens the reverse tunnel.
+listen = "127.0.0.1:8080"
+gateway_api_key_env = "GATEWAY_KEY"
+
+[[providers]]
+name = "cloud"
+upstream_protocol = "openai"
+upstream_url = "https://cloud.example.com/v1/chat/completions"
+api_key_env = "CLOUD_KEY"
+
+[[routes]]
+path = "/v1/chat/completions"
+client_protocol = "openai"
+# To offer only the group, replace this line with routing_only = true
+# and set expose_imports = false below.
+models = ["cloud/qwen"]
+
+[federation]
+node_id = "center"
+
+[[federation.peers]]
+id = "gpu-1"
+import = true
+import_model_alias_prefix = "lab/"
+dial_token_env = "GPU_1_FED_KEY"
+# expose_imports = false
+
+# For a directly reachable peer replace this table with url = "https://..."
+# in the peer above.
+[federation.peers.reverse]
+token_env = "GPU_1_TUNNEL_KEY"
+
+[[routing.deployments]]
+id = "lab-qwen"
+provider = "peer:gpu-1"
+model = "qwen"
+max_inflight = 16
+
+[[routing.deployments]]
+id = "cloud-qwen"
+provider = "cloud"
+model = "qwen"
+
+# Only add the cloud deployment if sending requests there is permitted.
+[[routing.models]]
+path = "/v1/chat/completions"
+model = "qwen"
+deployments = ["lab-qwen", "cloud-qwen"]
+strategy = "priority"
+retry = { enabled = false }

@@ -209,7 +209,6 @@ impl StateBank {
             .states
             .lock()
             .map_err(|_| Error::Config("deployment states poisoned".into()))?;
-        map.retain(|_, entry| entry.prepared.strong_count() != 0);
         if let Some(s) = map.get(&c.id).and_then(|entry| entry.prepared.upgrade()) {
             // Keep debt across workers/reloads; changing the rate cannot mint a new burst.
             if s.rate_config != c.rate
@@ -221,11 +220,6 @@ impl StateBank {
                 ));
             }
             return Ok(s);
-        }
-        if map.len() >= 4096 {
-            return Err(Error::Config(
-                "live deployment state capacity exhausted".into(),
-            ));
         }
         let state = Arc::new(State {
             id: c.id.as_str().into(),
@@ -255,6 +249,20 @@ struct Deployment {
     config: DeploymentConfig,
     state: Arc<State>,
 }
+impl Deployment {
+    // Only a scheduling hint. The authoritative checks and reservations
+    // still happen together in admit(), including the half-open probe.
+    fn has_capacity(&self) -> bool {
+        let state = &self.state;
+        let gate = state.gate.load(Relaxed);
+        (gate == 0 || (gate >= 2 && state.now() >= gate))
+            && state.inflight.load(Relaxed) < self.config.max_inflight
+            && state
+                .quota
+                .as_ref()
+                .is_none_or(|q| q.inflight.load(Relaxed) < q.config.max_inflight)
+    }
+}
 enum Strategy {
     Tiered(Arc<tiered::Compiled>),
     Weighted,
@@ -265,6 +273,7 @@ enum Strategy {
     Plugin(Arc<dyn super::RoutingStrategy>),
 }
 pub(super) struct Group {
+    peer_group: bool,
     model_label: Arc<str>,
     /// Wildcard ("*") rule: the group serves any model without an explicit
     /// rule, so selections keep the caller's model instead of the label.
@@ -525,6 +534,17 @@ impl PreparedRouting {
             }
             _ => None,
         };
+        // Reap dead generations once per preparation, not once per deployment.
+        bank.states
+            .lock()
+            .map_err(|_| Error::Config("deployment states poisoned".into()))?
+            .retain(|_, entry| entry.prepared.strong_count() != 0);
+        let by_id: HashMap<_, _> = c
+            .routing
+            .deployments
+            .iter()
+            .map(|d| (d.id.as_str(), d))
+            .collect();
         let mut deployments = Vec::new();
         let mut expanded = Vec::new();
         let mut indices = HashMap::new();
@@ -544,12 +564,7 @@ impl PreparedRouting {
                 let index = if let Some(i) = indices.get(&(base, id.clone())) {
                     *i
                 } else {
-                    let d = c
-                        .routing
-                        .deployments
-                        .iter()
-                        .find(|d| d.id == *id)
-                        .expect("validated deployment");
+                    let d = by_id[id.as_str()];
                     let mut route = c.routes[base].clone();
                     route.upstream_protocol = d.protocol.clone();
                     route.upstream_url = d.url.clone();
@@ -676,6 +691,9 @@ impl PreparedRouting {
             groups.entry(base).or_default().insert(
                 rule.model.clone(),
                 Group {
+                    peer_group: members
+                        .iter()
+                        .any(|i| deployments[*i].config.peer_id().is_some()),
                     model_label: rule.model.as_str().into(),
                     wildcard: rule.model == "*",
                     retry: rule.retry,
@@ -724,16 +742,17 @@ impl PreparedRouting {
             expanded,
         ))
     }
+    // Expanded routes are appended in deployment order after the base routes.
+    fn deployment_for_route(&self, route: usize) -> Option<&Deployment> {
+        let base = self.deployments.first()?.route;
+        self.deployments.get(route.checked_sub(base)?)
+    }
     pub(crate) fn deployment_id(&self, route: usize) -> Option<&str> {
-        self.deployments
-            .iter()
-            .find(|d| d.route == route)
+        self.deployment_for_route(route)
             .map(|d| d.config.id.as_str())
     }
     pub(crate) fn metering_model(&self, route: usize) -> Option<&str> {
-        self.deployments
-            .iter()
-            .find(|d| d.route == route)
+        self.deployment_for_route(route)
             .and_then(|d| d.config.metering_model.as_deref())
     }
     pub(crate) fn has_token_limits(&self, index: usize) -> bool {
@@ -783,6 +802,12 @@ impl PreparedRouting {
     pub(crate) fn has_path(&self, index: usize) -> bool {
         self.paths.contains(&index)
     }
+    pub(crate) fn peer_group(&self, index: usize, model: &str) -> bool {
+        self.groups
+            .get(&index)
+            .and_then(|g| g.get(model))
+            .is_some_and(|g| g.peer_group)
+    }
     #[cfg(all(test, feature = "protocol-openai"))]
     pub(crate) fn select(&self, index: usize, model: &str) -> Result<Selection> {
         self.select_with(index, model, Some(8), |_| true)
@@ -825,16 +850,55 @@ impl PreparedRouting {
         eligible: &impl Fn(usize) -> bool,
     ) -> Result<super::CandidateOrder> {
         let mut order = super::CandidateOrder::default();
-        let n = group.deployments.len();
         let sequence = group.sequence.fetch_add(1, Relaxed);
+        // Exclude missing or unauthorized peer-group members before computing
+        // relative weights. Static groups keep their original ranking.
+        let mut positions = smallvec::SmallVec::<[usize; 64]>::new();
+        let n = if group.peer_group {
+            positions.extend(
+                group
+                    .deployments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, id)| eligible(self.deployments[*id].route).then_some(i)),
+            );
+            if positions.is_empty() {
+                return Ok(order);
+            }
+            positions.len()
+        } else {
+            group.deployments.len()
+        };
+        let position = |i: usize| if group.peer_group { positions[i] } else { i };
+        let deployment = |i: usize| &self.deployments[group.deployments[position(i)]];
         let first = match &group.strategy {
             Strategy::Tiered(_) => return Err(binding_unavailable("tiered_requires_request")),
             Strategy::Priority => 0,
             Strategy::Weighted => {
-                let mut ticket = sequence % group.total_weight;
+                let mut weights = smallvec::SmallVec::<[u64; 64]>::new();
+                let total = if group.peer_group {
+                    weights.extend((0..n).map(|i| {
+                        let d = deployment(i);
+                        if d.has_capacity() {
+                            u64::from(d.config.weight)
+                        } else {
+                            0
+                        }
+                    }));
+                    weights.iter().sum()
+                } else {
+                    group.total_weight
+                };
+                // If all candidates look busy, let admission produce the
+                // usual capacity error or take a slot just released.
+                let mut ticket = sequence % total.max(1);
                 let mut first = 0;
-                for (i, id) in group.deployments.iter().enumerate() {
-                    let w = u64::from(self.deployments[*id].config.weight);
+                for i in 0..n {
+                    let w = if group.peer_group {
+                        weights[i]
+                    } else {
+                        u64::from(deployment(i).config.weight)
+                    };
                     if ticket < w {
                         first = i;
                         break;
@@ -848,7 +912,7 @@ impl PreparedRouting {
                 (0..n)
                     .map(|i| (offset + i) % n)
                     .min_by_key(|i| {
-                        let d = &self.deployments[group.deployments[*i]];
+                        let d = deployment(*i);
                         (d.state.inflight.load(Relaxed) as u128 * 1_000_000)
                             / u128::from(d.config.weight)
                     })
@@ -915,7 +979,7 @@ impl PreparedRouting {
             }
         };
         for offset in 0..n {
-            order.push((first + offset) % n)?;
+            order.push(position((first + offset) % n))?;
         }
         Ok(order)
     }

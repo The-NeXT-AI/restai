@@ -648,3 +648,162 @@ async fn gemini_includes_tool_and_thinking_usage_once_in_the_wallet() {
 #[cfg(any(feature = "protocol-typesafe", feature = "protocol-cloudflare"))]
 #[path = "decisions.rs"]
 mod decisions;
+
+#[tokio::test]
+async fn contradictory_total_cannot_charge_even_without_reconciliation() {
+    let server = mock(|_| async {
+        let mut v = response();
+        v["usage"]["total_tokens"] = json!(999);
+        Response::new(json_body(v))
+    })
+    .await;
+    let path = journal();
+    let g = build(openai_config(&server.url), funded(path.clone())).await;
+    let r = g.handle(call(false)).await;
+    assert_eq!(r.status(), 200);
+    drop(text(r).await);
+    close(&g).await;
+    let events = records(&path);
+    assert_eq!(events[0]["outcome"], "unknown");
+    assert!(events[0]["charge_peta"].is_null());
+}
+
+#[tokio::test]
+async fn legacy_price_edits_require_a_new_version_without_corrupting_the_journal() {
+    let server = mock(|_| async { Response::new(json_body(response())) }).await;
+    let path = journal();
+    let mut p = funded(path.clone());
+    let g = build(openai_config(&server.url), p.clone()).await;
+    drop(text(g.handle(call(false)).await).await);
+    close(&g).await;
+    let before = std::fs::read(&path).unwrap();
+    p.accounting.as_mut().unwrap().models[0]
+        .pricing
+        .input_per_million = Some("2".into());
+    assert!(try_start(&server.url, p.clone()).await.is_err());
+    assert_eq!(before, std::fs::read(&path).unwrap());
+    p.accounting.as_mut().unwrap().models[0].price_version = 2;
+    close(&build(openai_config(&server.url), p).await).await;
+}
+
+#[tokio::test]
+async fn released_tokens_can_fund_the_next_request_before_restart() {
+    let server = mock(|_| async {
+        let mut v = response();
+        v.as_object_mut().unwrap().remove("usage");
+        Response::new(json_body(v))
+    })
+    .await;
+    let path = journal();
+    let proof = path.with_extension("proof");
+    let mut p = itemized(&path, standard());
+    let a = p.accounting.as_mut().unwrap();
+    a.reconciliation_file = Some(proof.clone());
+    a.accounts[0].daily_tokens = Some(1056);
+    a.credit_block_requests = 1;
+    let g = build(openai_config(&server.url), p.clone()).await;
+    drop(text(g.handle(call(false)).await).await);
+    until(|| g.control().status().accounting.unwrap().unknown == 1).await;
+    let event = records(&path).remove(0);
+    let boot: [u8; 16] = serde_json::from_value(event["boot"].clone()).unwrap();
+    let receipt = json!([{
+        "event_id":format!("{:032x}:{}",u128::from_be_bytes(boot),event["sequence"]),
+        "receipt_id":"free","account_id":42,"grant_id":event["grant_id"],"model":"client-model",
+        "currency":"USD","price_version":2,"result":{"outcome":"NO_CHARGE"}
+    }]);
+    std::fs::write(&proof, receipt.to_string()).unwrap();
+    until(|| g.control().status().accounting.unwrap().unknown == 0).await;
+    let next = g.handle(call(false)).await;
+    assert_eq!(next.status(), 200);
+    drop(text(next).await);
+    close(&g).await;
+    let g = build(openai_config(&server.url), p).await;
+    assert_eq!(g.control().status().accounting.unwrap().unknown, 1);
+    assert_ne!(g.handle(call(false)).await.status(), 200);
+    close(&g).await;
+    let events = records(&path);
+    assert_eq!(events.len(), 2);
+    assert_ne!(events[0]["grant_id"], events[1]["grant_id"]);
+    for line in std::fs::read_to_string(&path).unwrap().lines() {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        if entry["event"] == "Topup" {
+            assert_eq!(entry["tokens"].as_u64().unwrap_or(0), 0);
+        }
+    }
+    std::fs::remove_file(proof).unwrap();
+}
+
+#[tokio::test]
+async fn portal_v2_contradictory_totals_remain_unknown() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let upstream = mock(|_| async {
+        let mut v = response();
+        v["usage"]["total_tokens"] = json!(999);
+        Response::new(json_body(v))
+    })
+    .await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = log.clone();
+    let server = mock(move |req| {
+        let sink = sink.clone();
+        async move {
+            let path = req.uri().path().to_owned();
+            let model = json!({
+                "model":"client-model","price_version":"1","max_input_tokens":1024,
+                "max_output_tokens":32,
+                "pricing":{"currency":"USD","input_per_million":"1","output_per_million":"4"}
+            });
+            let reply = match path.as_str() {
+                "/api/billing/gateway/resolve" => json!({
+                    "key_id":"7","tenant_id":"1","account_id":"42","currency":"USD",
+                    "version":1,"routes":["/custom"],"models":[model],"valid_for_ms":5000
+                }),
+                "/api/billing/gateway/changes" => json!({"events":[],"cursor":"0"}),
+                "/api/billing/gateway/grants" => {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                    json!({
+                        "grant_id":"grant-1","key_id":"7","account_id":"42",
+                        "money_peta":"1000000000000000","tokens":"1000000",
+                        "expires_at_ms":now.as_millis() as u64 + 60000,"models":[model]
+                    })
+                }
+                "/api/billing/gateway/settle" => {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let batch: Value = serde_json::from_slice(&body).unwrap();
+                    sink.lock().unwrap().push(batch);
+                    json!({"accepted":1,"duplicates":0})
+                }
+                "/api/billing/gateway/returns" => json!({"returned":true}),
+                _ => panic!("unexpected path {path}"),
+            };
+            Response::new(json_body(reply))
+        }
+    })
+    .await;
+    let mut cfg = openai_config(&upstream.url);
+    cfg.portal = Some(Arc::new(portal::PortalConfig {
+        url: server.url.clone(),
+        journal: journal(),
+        durable_request: true,
+        ..Default::default()
+    }));
+    let g = EmbeddedGateway::builder(cfg)
+        .registry(plugin::Registry::builtins())
+        .secrets(Arc::new(MapSecrets(HashMap::from([(
+            "RESTAI_PORTAL_TOKEN".into(),
+            "mock-service-token-for-billing-tests".into(),
+        )]))))
+        .build()
+        .await
+        .unwrap();
+    let r = g.handle(call(false)).await;
+    let status = r.status();
+    let body = text(r).await;
+    assert_eq!(status, 200, "{body}");
+    until(|| !log.lock().unwrap().is_empty()).await;
+    g.control().shutdown(Duration::from_secs(3)).await;
+    let log = log.lock().unwrap();
+    let e = &log[0]["records"][0];
+    assert_eq!(e["outcome"], "UNKNOWN", "{e}");
+    assert!(e["charge_peta"].is_null());
+}

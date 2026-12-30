@@ -49,7 +49,7 @@ async fn websocket_proxy_auth_and_invalid_upgrade() {
         request
             .headers_mut()
             .insert("authorization", "Bearer origin".parse().unwrap());
-        let result = connect_websocket(request, WebSocketConfig::default(), &config).await;
+        let result = connect_websocket(request, &config, &[]).await;
         assert!(result.is_err());
         let headers = tokio::time::timeout(Duration::from_secs(3), peer)
             .await

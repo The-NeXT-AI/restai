@@ -296,7 +296,7 @@ dial_token_env = "EDGE_B_FEDERATION_TOKEN"
 [federation.peers.reverse]
 token_env = "EDGE_B_TUNNEL_TOKEN"
 data_connections = 2           # 1–8，默认 2，与边缘一致
-streams_per_connection = 16    # 1–64，默认 16；不含控制通道
+streams_per_connection = 16    # 正整数，默认 16；不含控制通道
 ```
 
 **边缘**（另行配置可达的本地或内网上游；把 `local-model` 换成已配置的模型 ID）：
@@ -318,10 +318,62 @@ accept_token_env = "EDGE_B_FEDERATION_TOKEN"
 # 启用 access 或 Portal 时还应设置 service_key_env。
 ```
 
-- 两端分别配置相同的隧道密钥和联邦密钥；两把密钥必须不同。为每个边缘独立生成密钥。隧道只允许目录和 Chat Completions（普通 JSON 与 SSE）；不开放管理、任意 URL、端口转发、Realtime 或 Responses。`edge-b/local-model` 是客户端在中心请求时使用的模型名。
+- 联邦目录、模型路由和部署总数没有固定条数上限。目录收发遵循各端的 `max_response_bytes`，发送时也占用 `max_buffered_body_bytes`。大目录部署需为两端留足内存。
+- 两端分别配置相同的隧道密钥和联邦密钥；两把密钥必须不同。为每个边缘独立生成密钥。默认只允许目录和 Chat Completions（普通 JSON 与 SSE）。可另行授权下文的原生 Responses WebSocket。隧道不开放管理、任意 URL、端口转发、Realtime 或 HTTP Responses。`edge-b/local-model` 是客户端在中心请求时使用的模型名。
 - 中心现有 HTTPS 入口须对 `/_restai/federation/v1/tunnel` 转发 HTTP/1.1 WebSocket Upgrade、`Authorization`、子协议和 `X-RestAI-*` 握手头；建议代理空闲超时至少 60 秒。外部使用 `wss://`；`ws://` 只允许边缘配置为 IP loopback 测试地址。私有 CA 在边缘用 `upstream_ca_file` 加入信任，仍校验证书名。
 - 每个边缘一条控制连接、若干条数据连接；每条连接承载有界的 HTTP/2 流。控制断开时目录立即失效，同一会话的数据连接关闭；单条数据连接断开不影响其他数据连接。边缘退避重连，中心重新拉取目录，不重放已发出的请求。连接离线或池满时，新调用返回 `503`；已开始的 SSE 在连接中断时终止。
 - 隧道池由中心**进程内**的 workers 共享。首版不跨中心进程共享会话：一个边缘的控制连接、数据连接及对它的推理请求需落到同一中心进程。常驻隧道连接也占用中心 `max_connections`，部署时与业务连接一起预留容量。
+
+### 原生 TCP + TLS + HTTP/2 反向联邦
+
+中心可以同时接受 WSS 和原生 TLS 连接。边缘通过 `center_url` 选择一种传输。两种方式都由边缘出站连接，中心通过 HTTP/2 发起调用，共用节点身份、目录、会话、流配额和重连逻辑。旧 WSS 配置继续生效。先升级中心，再逐个切换边缘。切换传输会重连，建议先排空请求。
+
+在中心配置中增加独立的四层监听，证书链与私钥均为 PEM，相对路径按配置文件目录解析。
+
+```toml
+[federation.tls]
+listen = "0.0.0.0:9443"
+cert_file = "center-chain.pem"
+key_file = "center-key.pem"
+```
+
+边缘将已有 `[federation.reverse]` 的 `center_url` 改成 `"tls://center.example.com:9443"`。必须显式指定端口，证书需匹配主机名或 IP。私有 CA 可用顶层 `upstream_ca_file` 添加信任，该设置也适用于业务上游的 HTTPS/WSS。支持原有 HTTP CONNECT 和 SOCKS5 代理。不会自动降级到明文或切换到另一个地址。
+
+- 原生监听仅用于节点注册和反向 HTTP/2，使用 ALPN `restai-federation-h2-v1`。它不提供客户端 API。负载均衡需使用 TCP 透传，同一节点的连接与对应业务请求仍须落在同一中心进程。
+- CLI 启动和 `--check` 会读取证书与私钥。重载后新连接使用新证书，增加、删除或修改监听地址需要重启。仅修改目录轮询周期、陈旧时间不会中断现有隧道流。撤销节点或更换隧道凭据会关闭连接。
+- 两种隧道均占用中心 `max_connections`。同一节点只建立一套会话。使用 WSS 时仍需转发前述 Upgrade 和握手头。
+
+### Codex 通过反向隧道使用 Responses WebSocket
+
+可直接复制[中心示例](src/core/examples/federation-codex-center.toml)与[边缘示例](src/core/examples/federation-codex-edge.toml)。中心示例默认启用原生 TLS，若只用 WSS，删除中心 `[federation.tls]` 并切换边缘的 `center_url`。把两端和客户端的 `your-responses-model` 替换为同一原生 Responses 模型名。
+
+1. 两端设置相同的 `EDGE_TUNNEL_TOKEN` 和 `EDGE_FEDERATION_TOKEN`，两个值必须不同。中心设置 `RESTAI_API_KEY`，边缘设置自己的 `EDGE_API_KEY` 和供应商 `OPENAI_API_KEY`。启用 Access 或 Portal 时还需为共享方配置 `service_key_env`。
+2. 中心 `openai-responses-ws` 路由使用 `upstream_url = "peer:edge"`。边缘仅通过 `share_responses_ws_model` 允许该调用方使用本地固定的 `/v1/responses` WS 路由。模型必须通过中心的导入过滤。无需共享 Chat 模型，`share_models = "all"` 也不会授予 WS 权限。每次打开会话时由边缘校验权限，撤销共享并重载会关闭对应会话。
+3. 启动两端后，在 Codex 配置中启用 WebSocket。在中心同机可使用下列地址。远程访问时请改用支持 WebSocket Upgrade 的 HTTPS 业务入口。
+
+```toml
+model_provider = "restai"
+model = "your-responses-model"
+
+[model_providers.restai]
+name = "RestAI"
+base_url = "http://127.0.0.1:8080/v1"
+env_key = "RESTAI_API_KEY"
+wire_api = "responses"
+supports_websockets = true
+```
+
+每个客户端连接占用一个 HTTP/2 CONNECT 流，并绑定一个边缘上游 WebSocket。内部 CONNECT 只接受固定服务标识。客户端凭据留在中心，供应商密钥留在边缘。支持同连接内通过 `previous_response_id` 续接已完成的响应，跨节点会话强制 `store=false`。断线不会迁移会话或重放已派发请求。两端分别执行原有 WebSocket 限额、过滤与计量策略。预付模式仍受已有工具类型、消息字段及会话预算限制。
+
+默认与 Chat 共用数据通道。混合流量下可在中心 `[federation.peers.reverse]` 设置 `websocket_connections = 1`，将最后一条数据连接专用于 WS。数量必须小于 `data_connections`，两端设置相同的数据连接总数。专用通道满载或离线时新会话返回 503，不挤占 Chat 容量。全局连接数与并发限制仍然生效。
+
+这条固定模型 WS 路由不提供 HTTP Responses 回退、BYOK、跨节点二次导出或 Chat 模型转换。上面的 Codex + Qwen HTTP 示例仍需关闭 WebSocket。
+
+```sh
+cargo test --locked -p restai --test federation --test websocket
+# 可选，要求 PATH 中有 codex。使用临时配置和本地模拟上游。
+cargo test --locked -p restai --test federation codex_cli_loopback -- --ignored
+```
 
 ### 边缘通过 HTTP 或 SOCKS5 代理连接中心
 
@@ -339,7 +391,7 @@ proxy_username = "edge-user"
 proxy_password_env = "RESTAI_EDGE_PROXY_PASSWORD"
 ```
 
-`proxy_url` 作用于边缘发起的全部隧道连接，包括控制连接和数据连接。中心的 WSS 地址和证书校验仍以 `center_url` 为准。代理不可用时，隧道继续通过已配置的代理重试。省略 `proxy_url` 时直连中心。
+`proxy_url` 作用于边缘发起的全部隧道连接，包括控制连接和数据连接。中心的 TLS 或 WSS 地址和证书校验仍以 `center_url` 为准。代理不可用时，隧道继续通过已配置的代理重试。省略 `proxy_url` 时直连中心。
 
 ## 简化配置：多 Provider、多模型与模型列表
 
@@ -365,6 +417,32 @@ models = ["provider/modela", "provider/modelb"]
 多 Provider 示例见 [providers.toml](src/core/examples/providers.toml)。
 
 不同网关可以按对端独立导入和共享模型，支持按供应商选择和自动同步。
+
+### 同一模型优先用内网 GPU，满载时用云端
+
+在已有 `cloud` Provider、导入节点 `gpu-1` 和 OpenAI Chat 入口上追加下面的模型组。部署里的 `model` 填上游原始 ID。直连和反向隧道共用同一种引用写法。
+
+```toml
+[[routing.deployments]]
+id = "lab-qwen"
+provider = "peer:gpu-1"
+model = "qwen"
+
+[[routing.deployments]]
+id = "cloud-qwen"
+provider = "cloud"
+model = "qwen"
+
+[[routing.models]]
+path = "/v1/chat/completions"
+model = "qwen"
+deployments = ["lab-qwen", "cloud-qwen"]
+strategy = "priority"
+```
+
+调用 `qwen` 时，只有已授权且目录有效的远程部署参与调度。准入时隧道已满或节点离线，可选择已授权的云端。**请先确认允许把请求发往云端。** 请求派发后，即使收到 429 或 SSE 中断，也不会自动重放。还可使用 `weighted` 和 `least_inflight`。
+
+原有 `cloud/qwen` 和导入别名仍可独立调用。若只希望公开组名，在 peer 上设置 `expose_imports = false`，并将此入口的 `models` 换成 `routing_only = true`。详见[完整中心配置](src/core/examples/provider-federation.toml)及[配置限制、权限与回滚](docs/provider-federation.md)。
 
 ## Count Tokens 与开源模型 Tokenizer
 

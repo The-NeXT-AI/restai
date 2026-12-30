@@ -1,4 +1,4 @@
-//! Establish a byte tunnel to the center before starting TLS and WebSocket.
+//! Establish a byte tunnel to the center before starting TLS or WebSocket.
 use crate::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderValue, Method, Request, header, uri::Authority};
@@ -29,7 +29,9 @@ impl Proxy {
             TcpStream::connect((proxy_host.trim_matches(['[', ']']), proxy_port)).await?;
         socket.set_nodelay(true)?;
         let host = center.host_str().expect("validated center host");
-        let port = center.port_or_known_default().expect("validated WS scheme");
+        let port = center
+            .port_or_known_default()
+            .expect("validated center port");
         if self.url.scheme() == "http" {
             self.http_connect(socket, host, port).await
         } else {

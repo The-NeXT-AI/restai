@@ -58,6 +58,142 @@ fn completion(model: &str) -> Value {
 }
 
 #[tokio::test]
+async fn peer_visibility_reloads_atomically_and_group_429_is_not_replayed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let peer = mock({
+        let calls = calls.clone();
+        move |req| {
+            let calls = calls.clone();
+            async move {
+                assert_eq!(req.headers()["authorization"], "Bearer upstream-secret");
+                assert!(!req.headers().contains_key("x-restai-upstream-key"));
+                let response = Response::builder().header("content-type", "application/json");
+                match req.uri().path() {
+                    "/_restai/federation/v1/catalog" => response
+                        .body(json_body(json!({
+                            "node_id":"gpu",
+                            "models":[{"id":"org/qwen","operation":"openai-chat-completions"}]
+                        })))
+                        .unwrap(),
+                    "/_restai/federation/v1/chat/completions" => {
+                        let body: Value = serde_json::from_slice(
+                            &req.into_body().collect().await.unwrap().to_bytes(),
+                        )
+                        .unwrap();
+                        assert_eq!(body["model"], "org/qwen");
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            response
+                                .status(429)
+                                .header("retry-after", "0")
+                                .body(json_body(json!({"error":{"message":"busy"}})))
+                                .unwrap()
+                        } else {
+                            response.body(json_body(completion("org/qwen"))).unwrap()
+                        }
+                    }
+                    other => panic!("unexpected path {other}"),
+                }
+            }
+        }
+    })
+    .await;
+    let cloud = mock(|_| async { panic!("no fallback after dispatch") }).await;
+    let config = format!(
+        r#"
+[inference_retry.defaults]
+enabled = true
+max_retries = 2
+[[providers]]
+name = "cloud"
+upstream_protocol = "openai"
+upstream_url = "{}/chat"
+api_key_env = "other-key"
+[[routes]]
+client_protocol = "openai"
+path = "/v1/chat/completions"
+models = ["cloud/org/qwen"]
+[federation]
+node_id = "center"
+[[federation.peers]]
+id = "gpu"
+url = "{}"
+import = true
+expose_imports = false
+import_model_alias_prefix = "lab/"
+import_model_prefix = "org/"
+dial_token_env = "provider-key"
+[[routing.deployments]]
+id = "edge"
+provider = "peer:gpu"
+model = "org/qwen"
+[[routing.deployments]]
+id = "backup"
+provider = "cloud"
+model = "org/qwen"
+[[routing.models]]
+path = "/v1/chat/completions"
+model = "org/qwen"
+deployments = ["edge", "backup"]
+strategy = "priority"
+[[routing.models]]
+path = "/v1/chat/completions"
+model = "edge-only"
+deployments = ["edge"]
+"#,
+        cloud.url, peer.url
+    );
+    assert!(GatewayConfig::from_toml(&config).is_err());
+    let gateway = EmbeddedGateway::builder_from_toml(&config)
+        .unwrap()
+        .registry(plugin::Registry::builtins())
+        .auth(AuthPolicy::HostManaged)
+        .secrets(credentials())
+        .build()
+        .await
+        .unwrap();
+    let control = gateway.control();
+    let call = |model: &str| {
+        request_at(
+            "/v1/chat/completions",
+            json!({
+                "model":model,"messages":[{"role":"user","content":"hello"}]
+            }),
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ids(&value(gateway.handle(get(None)).await).await).contains(&"edge-only") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        ids(&value(gateway.handle(get(None)).await).await),
+        ["cloud/org/qwen", "edge-only", "org/qwen"]
+    );
+    assert_eq!(gateway.handle(call("lab/org/qwen")).await.status(), 404);
+    assert_eq!(gateway.handle(call("org/qwen")).await.status(), 429);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cloud.accepted.load(Ordering::SeqCst), 0);
+    control.reload(control.config().unwrap()).await.unwrap();
+    let public = config.replace("expose_imports = false", "expose_imports = true");
+    assert!(
+        control
+            .reload_toml(&public.replace("priority", "invalid"))
+            .await
+            .is_err()
+    );
+    assert_eq!(gateway.handle(call("lab/org/qwen")).await.status(), 404);
+    control.reload_toml(&public).await.unwrap();
+    assert!(ids(&value(gateway.handle(get(None)).await).await).contains(&"lab/org/qwen"));
+    assert_eq!(gateway.handle(call("lab/org/qwen")).await.status(), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn discovery_is_authenticated_deduplicated_and_never_calls_upstreams() {
     let server = mock(|_| async { panic!("discovery must not dispatch upstream") }).await;
     let mut c = config_for(&server.url, &["provider/model-b", "provider/model-a"]);

@@ -30,12 +30,9 @@ const RELOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// Load a file and its JS exports. Environment credentials are validated at startup.
 pub async fn load_config(path: impl AsRef<Path>) -> Result<(Config, Registry)> {
     let path = path.as_ref();
-    let (mut config, tools) = crate::server_tools::load_config(path)?;
-    load_upstream_key_files(&mut config, path.parent().unwrap_or_else(|| Path::new(".")))?;
     let mut registry = Registry::builtins();
-    if let Some(tools) = tools {
-        registry.register_server_tools(tools)?;
-    }
+    let mut config = crate::server_tools::load_with_registry(path, &mut registry)?;
+    load_upstream_key_files(&mut config, path.parent().unwrap_or_else(|| Path::new(".")))?;
     crate::javascript::install(
         &mut registry,
         &config.javascript,
@@ -363,6 +360,11 @@ async fn swap_generation(
             )
         })
         .collect::<Result<Vec<_>>>()?;
+    if next[0].federation_tls_addr() != current.federation_tls_addr() {
+        return Err(Error::Config(
+            "federation.tls.listen cannot be reloaded; restart required".into(),
+        ));
+    }
     for gateway in &next {
         gateway.commit_prepared_state();
     }

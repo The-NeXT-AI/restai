@@ -226,7 +226,24 @@ impl Journal {
         Ok(())
     }
 }
+// Only live metered completions on independent grants may bypass each other.
+// Recovered WAL records, task bindings and legacy settlements remain barriers.
+fn metered_account(p: &Completion) -> Option<&str> {
+    let g = &p.refund.as_ref()?.0;
+    (p.delivery.path == "settle" && g.wire.meter_budget.is_some() && g.wire.pool_size.is_none())
+        .then_some(g.wire.account_id.as_str())
+}
+fn pool_id(p: &Completion) -> Option<&str> {
+    let g = &p.refund.as_ref()?.0;
+    (p.delivery.path == "settle" && g.wire.pool_size.is_some()).then_some(g.wire.grant_id.as_str())
+}
+fn finalizing_account(p: &Completion) -> Option<&str> {
+    let g = &p.refund.as_ref()?.0;
+    (pool_id(p).is_some() && g.wire.pool_finalize).then_some(g.wire.account_id.as_str())
+}
 struct InFlight {
+    pools: HashSet<String>,
+    parallel: bool,
     path: String,
     ids: HashSet<String>,
     count: usize,
@@ -279,7 +296,7 @@ pub(super) fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<(
     let _ = ready.send(Ok(()));
     let mut failures = 0u32;
     let mut retry_at = Instant::now();
-    let mut settlement: Option<InFlight> = None;
+    let mut flights = Vec::<InFlight>::new();
     let mut changes = None::<tokio::task::JoinHandle<Result<serde_json::Value>>>;
     let mut intents = HashMap::<String, Delivery>::new();
     let mut stop_since = None;
@@ -366,8 +383,8 @@ pub(super) fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<(
                     let _ = tx.send(());
                 }
             }
-            if settlement.as_ref().is_some_and(|f| f.task.is_finished()) {
-                let flight = settlement.take().ok_or_else(unavailable)?;
+            while let Some(index) = flights.iter().position(|f| f.task.is_finished()) {
+                let flight = flights.swap_remove(index);
                 let response = runtime.block_on(flight.task).map_err(|_| unavailable())?;
                 if matches!(&response,Err(Error::Policy{status,..}) if status.is_client_error()) {
                     return Err(unavailable());
@@ -377,9 +394,10 @@ pub(super) fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<(
                     retry_at = Instant::now() + Duration::from_millis(25 * (1u64 << failures));
                 }
                 if let Ok(response) = response {
-                    failures = 0;
-                    retry_at = Instant::now();
-                    if flight.path == "settle"
+                    if Instant::now() >= retry_at {
+                        failures = 0;
+                    }
+                    if matches!(flight.path.as_str(), "settle" | "settle-many")
                         && response["accepted"]
                             .as_u64()
                             .unwrap_or(u64::MAX)
@@ -423,58 +441,140 @@ pub(super) fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<(
                     }
                 }
             }
-            if settlement.is_none()
+            while flights.len() < s.config.settlement_concurrency
                 && Instant::now() >= retry_at
-                && let Some(first) = pending.front()
+                && flights.iter().all(|f| f.parallel)
             {
-                let first_delivery = first.delivery.clone();
-                let mut count = 1;
-                let mut body = first_delivery.body.clone();
-                if first_delivery.path == "settle" {
-                    let mut batch: Batch =
-                        serde_json::from_value(body).map_err(|_| unavailable())?;
-                    for p in pending
-                        .iter()
-                        .skip(1)
+                let mut ready = pending.iter().filter(|p| {
+                    !flights.iter().any(|f| {
+                        f.ids.contains(&p.delivery.id)
+                            || pool_id(p).is_some_and(|id| f.pools.contains(id))
+                    })
+                });
+                let Some(first) = ready.next() else { break };
+                let account = metered_account(first);
+                let pool = pool_id(first);
+                if pool.is_none() && account.is_none() && !flights.is_empty() {
+                    break;
+                }
+                let delivery = &first.delivery;
+                let mut ids = HashSet::from([delivery.id.clone()]);
+                let mut body = delivery.body.clone();
+                let mut path = delivery.path.clone();
+                let mut pools = HashSet::new();
+                if let Some(id) = pool {
+                    pools.insert(id.to_owned());
+                }
+                if let Some(owner) =
+                    finalizing_account(first).filter(|_| s.config.v3_settle_batch > 1)
+                {
+                    // Only live, negotiated pools can coalesce. WAL replay, task and
+                    // return records are barriers. Keep each grant in one flight.
+                    let mut batches =
+                        vec![serde_json::from_value::<Batch>(body).map_err(|_| unavailable())?];
+                    let mut bytes = serde_json::to_vec(&delivery.body)
+                        .map_err(|_| unavailable())?
+                        .len();
+                    for p in ready
+                        .take_while(|p| finalizing_account(p).is_some())
                         .filter(|p| {
-                            p.delivery.path == "settle"
-                                && p.delivery.body["grant_id"] == first_delivery.body["grant_id"]
-                                && p.delivery.body["boot"] == first_delivery.body["boot"]
+                            finalizing_account(p) == Some(owner)
+                                && p.delivery.body["boot"] == delivery.body["boot"]
                         })
                         .take(s.config.batch_records - 1)
                     {
+                        bytes += serde_json::to_vec(&p.delivery.body)
+                            .map_err(|_| unavailable())?
+                            .len();
+                        if bytes > 960 * 1024 {
+                            break;
+                        }
+                        let next: Batch = serde_json::from_value(p.delivery.body.clone())
+                            .map_err(|_| unavailable())?;
+                        if let Some(batch) =
+                            batches.iter_mut().find(|b| b.grant_id == next.grant_id)
+                        {
+                            batch.records.extend(next.records);
+                        } else if batches.len() < s.config.v3_settle_batch {
+                            pools.insert(next.grant_id.clone());
+                            batches.push(next);
+                        } else {
+                            break;
+                        }
+                        ids.insert(p.delivery.id.clone());
+                    }
+                    body = if batches.len() > 1 {
+                        path = "settle-many".into();
+                        serde_json::to_value(batches)
+                    } else {
+                        serde_json::to_value(&batches[0])
+                    }
+                    .map_err(|_| unavailable())?;
+                } else if let Some(account) = account {
+                    let mut batches = vec![body];
+                    let mut bytes = serde_json::to_vec(&batches[0])
+                        .map_err(|_| unavailable())?
+                        .len();
+                    let limit = s.config.v3_settle_batch.min(s.config.batch_records);
+                    for p in ready
+                        .take_while(|p| metered_account(p).is_some())
+                        .filter(|p| {
+                            metered_account(p) == Some(account)
+                                && p.delivery.body["boot"] == delivery.body["boot"]
+                        })
+                        .take(limit - 1)
+                    {
+                        bytes += serde_json::to_vec(&p.delivery.body)
+                            .map_err(|_| unavailable())?
+                            .len();
+                        // Leave space for envelope and separators under Portal's 1 MiB cap.
+                        if bytes > 960 * 1024 {
+                            break;
+                        }
+                        batches.push(p.delivery.body.clone());
+                        ids.insert(p.delivery.id.clone());
+                    }
+                    if batches.len() > 1 {
+                        path = "settle-many".into();
+                        body = serde_json::Value::Array(batches);
+                    } else {
+                        body = batches.pop().ok_or_else(unavailable)?;
+                    }
+                } else if path == "settle" {
+                    let mut batch: Batch =
+                        serde_json::from_value(body).map_err(|_| unavailable())?;
+                    // A shared grant must use the same-grant, ordered path.
+                    let mut bytes = serde_json::to_vec(&delivery.body)
+                        .map_err(|_| unavailable())?
+                        .len();
+                    for p in ready
+                        .filter(|p| {
+                            p.delivery.path == "settle"
+                                && p.delivery.body["grant_id"] == delivery.body["grant_id"]
+                                && p.delivery.body["boot"] == delivery.body["boot"]
+                        })
+                        .take(s.config.batch_records - 1)
+                    {
+                        bytes += serde_json::to_vec(&p.delivery.body)
+                            .map_err(|_| unavailable())?
+                            .len();
+                        if bytes > 960 * 1024 {
+                            break;
+                        }
                         let more: Batch = serde_json::from_value(p.delivery.body.clone())
                             .map_err(|_| unavailable())?;
                         batch.records.extend(more.records);
-                        count += 1;
+                        ids.insert(p.delivery.id.clone());
                     }
                     body = serde_json::to_value(batch).map_err(|_| unavailable())?;
                 }
-                let ids: HashSet<String> = if first_delivery.path == "settle" {
-                    pending
-                        .iter()
-                        .filter(|p| {
-                            p.delivery.path == "settle"
-                                && p.delivery.body["grant_id"] == first_delivery.body["grant_id"]
-                                && p.delivery.body["boot"] == first_delivery.body["boot"]
-                        })
-                        .take(count)
-                        .map(|p| p.delivery.id.clone())
-                        .collect()
-                } else {
-                    [first_delivery.id.clone()].into_iter().collect()
-                };
-                let task = remote(
-                    &runtime,
-                    &client,
-                    &s,
-                    first_delivery.path.clone(),
-                    Some(body),
-                );
-                settlement = Some(InFlight {
-                    path: first_delivery.path,
+                let task = remote(&runtime, &client, &s, path.clone(), Some(body));
+                flights.push(InFlight {
+                    parallel: account.is_some() || pool.is_some(),
+                    pools,
+                    path,
+                    count: ids.len(),
                     ids,
-                    count,
                     task,
                 });
             }
@@ -649,6 +749,11 @@ pub(super) fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<(
                     {
                         let c = g.credit.lock().map_err(|_| unavailable())?;
                         if g.active.load(Acquire) > 0 || g.returning.swap(true, AcqRel) {
+                            continue;
+                        }
+                        // Only after all slots are consumed and ACKed. The Portal
+                        // keeps unresolved reservations and releases the rest atomically.
+                        if g.wire.pool_finalize && g.wire.pool_size == Some(c.uses) {
                             continue;
                         }
                         if c.money == 0 && c.tokens == 0 {

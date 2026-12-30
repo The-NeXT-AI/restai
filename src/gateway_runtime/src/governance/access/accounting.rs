@@ -26,7 +26,7 @@ use std::{
     sync::{
         Arc,
         atomic::{
-            AtomicBool, AtomicU8, AtomicU64, AtomicUsize,
+            AtomicBool, AtomicU64, AtomicUsize,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
     },
@@ -142,6 +142,8 @@ pub struct AccountingStatus {
     pub closed: bool,
     pub healthy: bool,
     pub settled: u64,
+    /// Local/Postgres: unresolved non-video records as of the last ledger sync.
+    /// Portal: unknown settlements acknowledged for this process.
     pub unknown: u64,
     pub boot: [u8; 16],
     pub video_tasks: u64,
@@ -166,7 +168,9 @@ struct Account {
     needed: AtomicU64,
     needed_tokens: AtomicU64,
     queued: AtomicBool,
-    blocked: AtomicU8,
+    // Last observed hard ceilings, only used to classify a failed reservation.
+    balance_left: AtomicU64,
+    budget_left: AtomicU64,
 }
 struct Shared {
     #[cfg(test)]
@@ -228,7 +232,8 @@ impl Accounting {
                     needed: AtomicU64::new(0),
                     needed_tokens: AtomicU64::new(0),
                     queued: AtomicBool::new(false),
-                    blocked: AtomicU8::new(0),
+                    balance_left: AtomicU64::new(u64::MAX),
+                    budget_left: AtomicU64::new(u64::MAX),
                 })
                 .collect(),
             refills: ArrayQueue::new(config.accounts.len()),
@@ -278,7 +283,7 @@ impl Accounting {
             pending: self.shared.pending.load(Acquire) & PENDING_MASK,
             healthy: self.shared.healthy.load(Acquire),
             settled: self.shared.settled.load(Relaxed),
-            unknown: self.shared.unknown.load(Relaxed),
+            unknown: self.shared.unknown.load(Acquire),
             boot: self.shared.boot,
             video_tasks: self.shared.video_tasks.load(Relaxed),
             video_unsettled: self.shared.video_unsettled.load(Relaxed),
@@ -304,8 +309,9 @@ impl Accounting {
                     local.borrow_mut().remove(&(s.id, account_id));
                 });
                 account.needed_tokens.fetch_max(tokens, Relaxed);
-                request_refill(s, index, quanta(money_peta)?.max(1));
-                return Err(blocked(account));
+                let need = quanta(money_peta)?.max(1);
+                request_refill(s, index, need);
+                return Err(blocked(account, need));
             }
         };
         if grant.retired.load(Acquire) {
@@ -357,14 +363,7 @@ impl Accounting {
             if local.tokens < token_cost {
                 let need = token_cost - local.tokens;
                 let amount = take_block(&grant.tokens, need, token_cost.saturating_mul(block))
-                    .map_err(|_| {
-                        if s.shared_balance {
-                            grant
-                                .money
-                                .fetch_add(std::mem::take(&mut local.money), Release);
-                        }
-                        Rejection::TokenQuota
-                    })?;
+                    .map_err(|_| Rejection::TokenQuota)?;
                 local.tokens += amount;
             }
             if local.next_sequence == local.sequence_end {
@@ -384,11 +383,16 @@ impl Accounting {
         let sequence = match result {
             Ok(sequence) => sequence,
             Err(e) => {
+                // Include this worker's unused slice in the refill calculation.
+                // Otherwise a token miss can strand money and vice versa.
+                LOCAL.with(|local| {
+                    local.borrow_mut().remove(&(s.id, account_id));
+                });
                 s.pending.fetch_sub(1, Release);
                 account.needed_tokens.fetch_max(tokens, Relaxed);
                 request_refill(s, index, money.max(1));
                 return Err(if matches!(e, Rejection::GrantNotReady) {
-                    blocked(account)
+                    blocked(account, money.max(1))
                 } else {
                     e
                 });
@@ -439,17 +443,19 @@ fn reserve_completion_slot(s: &Shared) -> std::result::Result<(), Rejection> {
     }
     Err(Rejection::Contended)
 }
-fn blocked(account: &Account) -> Rejection {
-    match account.blocked.load(Acquire) {
-        1 => Rejection::InsufficientBalance,
-        2 => Rejection::SpendBudget,
-        _ => Rejection::GrantNotReady,
+fn blocked(account: &Account, need: u64) -> Rejection {
+    if need > account.balance_left.load(Acquire) {
+        Rejection::InsufficientBalance
+    } else if need > account.budget_left.load(Acquire) {
+        Rejection::SpendBudget
+    } else {
+        Rejection::GrantNotReady
     }
 }
 fn request_refill(s: &Shared, index: usize, minimum: u64) {
     let account = &s.accounts[index];
     account.needed.fetch_max(minimum, Relaxed);
-    if !account.queued.swap(true, Relaxed) && s.refills.push(index).is_err() {
+    if !account.queued.swap(true, AcqRel) && s.refills.push(index).is_err() {
         account.queued.store(false, Relaxed);
     }
 }
@@ -926,6 +932,17 @@ impl Ledger {
     fn validate_books(&mut self, config: &AccountingConfig) -> Result<()> {
         let ledger = self;
         ledger.media_versions(&config.speech_models, &config.video_models)?;
+        for m in &config.models {
+            if ledger
+                .model_versions
+                .get(&(m.model.clone(), m.price_version))
+                .is_some_and(|old| old != m)
+            {
+                return Err(Error::Config(
+                    "model price changed without a new price version".into(),
+                ));
+            }
+        }
         for t in &config.tariffs {
             if ledger
                 .tariff_versions
@@ -971,17 +988,18 @@ impl Ledger {
                 tariffs,
             } => {
                 self.media_versions(speech_models, video_models)?;
-                if self.backend.shared() {
-                    for m in models {
-                        if self
-                            .model_versions
-                            .insert((m.model.clone(), m.price_version), m.clone())
-                            .is_some_and(|old| old != *m)
-                        {
-                            return Err(Error::Config(
-                                "shared model price changed without a version change".into(),
-                            ));
-                        }
+                // Old local journals may already contain same-version edits. Replay
+                // them in order, then validate new config against the last definition.
+                for m in models {
+                    if self
+                        .model_versions
+                        .insert((m.model.clone(), m.price_version), m.clone())
+                        .is_some_and(|old| old != *m)
+                        && self.backend.shared()
+                    {
+                        return Err(Error::Config(
+                            "shared model price changed without a version change".into(),
+                        ));
                     }
                 }
                 self.reconciliation
@@ -1349,36 +1367,34 @@ impl Ledger {
             spent(self.daily.get(&(id, day))),
             spent(self.monthly.get(&(id, month))),
         );
-        let need = account.needed.load(Relaxed).max(1);
         let c = &account.config;
-        let state = if (c.initial_quanta + self.credits.get(&id).copied().unwrap_or_default())
-            .saturating_sub(spent)
-            < need
-        {
-            1
-        } else if c
+        let funded = c.initial_quanta + self.credits.get(&id).copied().unwrap_or_default();
+        let budget = c
             .daily_spend_quanta
-            .is_some_and(|n| n.saturating_sub(daily) < need)
-            || c.monthly_spend_quanta
-                .is_some_and(|n| n.saturating_sub(monthly) < need)
-        {
-            2
-        } else {
-            0
-        };
-        account.blocked.store(state, Release);
+            .map_or(u64::MAX, |v| v.saturating_sub(daily))
+            .min(
+                c.monthly_spend_quanta
+                    .map_or(u64::MAX, |v| v.saturating_sub(monthly)),
+            );
+        account
+            .balance_left
+            .store(funded.saturating_sub(spent), Release);
+        account.budget_left.store(budget, Release);
     }
-    fn allocate(&mut self, s: &Shared, index: usize) -> Result<Option<Arc<Grant>>> {
+    fn allocate(
+        &mut self,
+        s: &Shared,
+        index: usize,
+        need: u64,
+        token_need: u64,
+    ) -> Result<Option<Arc<Grant>>> {
         let a = &s.accounts[index].config;
         let (day, month) = day_month();
         self.begin()?;
         let (mut money, mut tokens, _) = self.available(a.id, day, month)?;
         if let Some(db) = self.backend.config() {
-            money = money.min(db.lease_quanta.max(s.accounts[index].needed.load(Relaxed)));
-            tokens = tokens.min(
-                db.lease_tokens
-                    .max(s.accounts[index].needed_tokens.load(Relaxed)),
-            );
+            money = money.min(db.lease_quanta.max(need));
+            tokens = tokens.min(db.lease_tokens.max(token_need));
         }
         let unit_price = s
             .config
@@ -1455,7 +1471,7 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>, databa
         if !s.config.prewarm_accounts.contains(&s.accounts[i].config.id) {
             continue;
         }
-        match ledger.allocate(&s, i) {
+        match ledger.allocate(&s, i, 0, 0) {
             Ok(Some(g)) => {
                 grants.insert(g.id, g.clone());
                 s.accounts[i].current.store(Some(g));
@@ -1469,7 +1485,7 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>, databa
     }
     let mut next_check = std::time::Instant::now();
     s.unknown
-        .store(ledger.reconciliation.pending_count(), Relaxed);
+        .store(ledger.reconciliation.unknown_count(), Release);
     let tasks = ledger.video_jobs.len() as u64;
     let settled = ledger
         .video_jobs
@@ -1532,15 +1548,14 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>, databa
                 };
                 ledger.append(&event)?;
                 ledger.ack_batch()?;
+                s.unknown
+                    .store(ledger.reconciliation.unknown_count(), Release);
                 if let Event::Batch { records, .. } = event {
                     for r in &records {
                         if let Some(g) = grants.get(&r.grant_id) {
                             let (money, tokens) = match r.outcome {
                                 Outcome::Unsent => (r.reserved_quanta, r.reserved_tokens),
-                                Outcome::Unknown => {
-                                    s.unknown.fetch_add(1, Relaxed);
-                                    (0, 0)
-                                }
+                                Outcome::Unknown => (0, 0),
                                 Outcome::Final => {
                                     s.settled.fetch_add(1, Relaxed);
                                     (
@@ -1564,43 +1579,74 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>, databa
                     batch = records;
                 }
             }
+            let mut resolved_local = false;
             if let Some(path) = &s.config.reconciliation_file
                 && (ledger.backend.shared() || ledger.reconciliation.pending_count() > 0)
                 && std::time::Instant::now() >= next_check
             {
                 let (resolved, paid) = ledger.reconcile(path)?;
-                if ledger.backend.shared() {
-                    s.unknown
-                        .store(ledger.reconciliation.pending_count(), Relaxed);
-                } else {
-                    s.unknown.fetch_sub(resolved, Relaxed);
-                }
+                resolved_local = resolved > 0 && !ledger.backend.shared();
                 s.settled.fetch_add(paid, Relaxed);
                 next_check = std::time::Instant::now() + Duration::from_secs(1);
             }
             let stopping = s.stop.load(Acquire);
             let (day, month) = day_month();
             for g in grants.values() {
-                if !g.retired.load(Acquire) && (stopping || g.day != day || g.month != month) {
+                if g.retired.load(Acquire) {
+                    continue;
+                }
+                // Local grants take the entire remaining token budget. A resolution
+                // can release part of that budget at the root. Reissue it using
+                // Return + Grant, which old local readers can also replay. Check
+                // again on demand for late returns from still-running requests.
+                let expired = g.day != day || g.month != month;
+                let account = &s.accounts[g.index];
+                let reissue = !s.shared_balance
+                    && !stopping
+                    && !expired
+                    && g.token_limited
+                    && (resolved_local
+                        || (account.queued.load(Acquire)
+                            && account.needed_tokens.load(Relaxed) > g.tokens.load(Relaxed)))
+                    && ledger.available(g.account, day, month)?.1 > 0;
+                if stopping || expired || reissue {
                     g.retired.store(true, Release);
-                    s.accounts[g.index].current.store(None);
+                    account.current.store(None);
+                    if reissue {
+                        request_refill(&s, g.index, 1);
+                    }
+                }
+            }
+            // Only known free credits are returned. Old-boot grants are NEVER reclaimed here.
+            for g in grants.values() {
+                if g.retired.load(Acquire) {
+                    let money = g.money.swap(0, Relaxed);
+                    let tokens = g.tokens.swap(0, Relaxed);
+                    if money > 0 || tokens > 0 {
+                        ledger.append(&Event::Return {
+                            id: g.id,
+                            money,
+                            tokens,
+                        })?;
+                        ledger.file.sync_all()?;
+                    }
                 }
             }
             if !stopping {
                 for _ in 0..s.config.batch_records {
                     let Some(index) = s.refills.pop() else { break };
                     let account = &s.accounts[index];
-                    account.queued.store(false, Relaxed);
+                    // Consume the hints even if this refill cannot be funded. A large
+                    // rejected request must not set a permanent minimum for this account.
+                    account.queued.swap(false, AcqRel);
+                    let need = account.needed.swap(0, AcqRel);
+                    let requested_tokens = account.needed_tokens.swap(0, AcqRel);
                     ledger.begin()?;
                     ledger.update_blocked(&s, index, day, month);
                     if let Some(g) = account.current.load_full() {
-                        let need = account.needed.load(Relaxed);
                         let pool = g.money.load(Relaxed);
                         let token_need = if g.token_limited && ledger.backend.shared() {
-                            account
-                                .needed_tokens
-                                .load(Relaxed)
-                                .saturating_sub(g.tokens.load(Relaxed))
+                            requested_tokens.saturating_sub(g.tokens.load(Relaxed))
                         } else {
                             0
                         };
@@ -1632,9 +1678,6 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>, databa
                                 ledger.file.sync_all()?;
                                 g.money.fetch_add(money, Release);
                                 g.tokens.fetch_add(tokens, Release);
-                                account.needed.store(0, Relaxed);
-                                account.needed_tokens.store(0, Relaxed);
-                                account.blocked.store(0, Release);
                             }
                         }
                     } else if grants
@@ -1642,31 +1685,16 @@ fn writer(s: Arc<Shared>, ready: std::sync::mpsc::SyncSender<Result<()>>, databa
                         .filter(|g| g.account == account.config.id)
                         .count()
                         < 8
-                        && let Some(g) = ledger.allocate(&s, index)?
+                        && let Some(g) = ledger.allocate(&s, index, need, requested_tokens)?
                     {
                         grants.insert(g.id, g.clone());
                         account.current.store(Some(g));
-                        account.needed.store(0, Relaxed);
-                        account.needed_tokens.store(0, Relaxed);
                     }
                     ledger.finish_read()?;
                 }
             }
-            // Only known free credits are returned. Old-boot grants are NEVER reclaimed here.
-            for g in grants.values() {
-                if g.retired.load(Acquire) {
-                    let money = g.money.swap(0, Relaxed);
-                    let tokens = g.tokens.swap(0, Relaxed);
-                    if money > 0 || tokens > 0 {
-                        ledger.append(&Event::Return {
-                            id: g.id,
-                            money,
-                            tokens,
-                        })?;
-                        ledger.file.sync_all()?;
-                    }
-                }
-            }
+            s.unknown
+                .store(ledger.reconciliation.unknown_count(), Release);
             grants.retain(|id, g| {
                 !(g.retired.load(Acquire)
                     && g.active.load(Acquire) == 0
@@ -1876,6 +1904,86 @@ mod tests {
         drop(reopened);
         std::fs::remove_file(c.journal).unwrap();
     }
+    fn text_price() -> super::super::ModelConfig {
+        serde_json::from_value(serde_json::json!({
+            "model":"text","price_version":1,"max_input_tokens":10,"max_output_tokens":5,
+            "pricing":{"currency":"USD","input_per_million":"0.001","output_per_million":"0.002"}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn legacy_same_version_edits_replay_but_only_the_last_definition_can_restart() {
+        let mut cfg = config();
+        cfg.models.push(text_price());
+        let mut ledger = Ledger::open(&cfg).unwrap();
+        // Reproduce a journal written before local model versions were checked.
+        for (boot, rate) in [(1, "0.001"), (2, "0.003")] {
+            cfg.models[0].pricing.input_per_million = Some(rate.into());
+            ledger
+                .append(&Event::PriceBook {
+                    boot: [boot; 16],
+                    models: cfg.models.clone(),
+                    tariffs: vec![],
+                    speech_models: vec![],
+                    video_models: vec![],
+                })
+                .unwrap();
+        }
+        drop(ledger);
+        let before = std::fs::read(&cfg.journal).unwrap();
+        drop(Ledger::open(&cfg).unwrap());
+        cfg.models[0] = text_price();
+        assert!(Ledger::open(&cfg).is_err());
+        assert_eq!(before, std::fs::read(&cfg.journal).unwrap());
+        std::fs::remove_file(cfg.journal).unwrap();
+    }
+
+    #[test]
+    fn partial_resolution_and_late_release_restore_only_unused_monthly_tokens() {
+        let mut cfg = config();
+        cfg.accounts[0].monthly_tokens = Some(30);
+        cfg.models.push(text_price());
+        let path = cfg.journal.with_extension("receipts");
+        cfg.reconciliation_file = Some(path.clone());
+        let a = Accounting::start(&cfg).unwrap();
+        let mut unknown = a.reserve(0, 20 * QUANTUM, 15).unwrap();
+        let in_flight = a.reserve(0, 20 * QUANTUM, 15).unwrap();
+        unknown.record_mut().reconcile_output_cap = Some(5);
+        unknown.record_mut().price_version = 1;
+        unknown.dispatched();
+        let proof = serde_json::json!([{
+            "event_id": unknown.correlation().unwrap(), "receipt_id": "partial",
+            "grant_id": unknown.grant.id, "account_id": 1, "model": "text",
+            "currency": "USD", "price_version": 1,
+            "result": {"outcome":"FINAL","input":4,"output":2,"total":6,"cached":0,"created":0}
+        }]);
+        drop(unknown);
+        wait(|| a.status().unknown == 1);
+        std::fs::write(&path, proof.to_string()).unwrap();
+        wait(|| a.status().unknown == 0);
+        assert_eq!(a.status().settled, 1);
+        assert!(a.reserve(0, 20 * QUANTUM, 10).is_err());
+        // The outstanding request belongs to the old grant. Its unused tokens
+        // must combine with the nine just released by the receipt.
+        drop(in_flight);
+        wait(|| a.reserve(0, 20 * QUANTUM, 24).is_ok());
+        wait(|| a.status().pending == 0);
+        assert!(a.reserve(0, 20 * QUANTUM, 25).is_err());
+        a.stop();
+        wait(|| a.status().closed);
+        assert!(a.status().healthy);
+        wait(|| !cfg.journal.with_extension("accounting.lock").exists());
+        let mut ledger = Ledger::open(&cfg).unwrap();
+        let (day, month) = day_month();
+        assert_eq!(ledger.reconcile(&path).unwrap(), (0, 0));
+        assert_eq!(ledger.available(1, day, month).unwrap(), (100, 24, 0));
+        assert_eq!(ledger.totals[&1].spent, 8);
+        drop(ledger);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(cfg.journal).unwrap();
+    }
+
     #[test]
     fn reconciliation_conserves_grant_and_period_limits_across_wal_replay() {
         use serde_json::json;
@@ -1884,15 +1992,10 @@ mod tests {
         cfg.accounts[0].monthly_spend_quanta = Some(100);
         let mut ledger = Ledger::open(&cfg).unwrap();
         let boot = [1; 16];
-        let price = serde_json::from_value(json!({
-            "model":"text","price_version":1,"max_input_tokens":10,"max_output_tokens":5,
-            "pricing":{"currency":"USD","input_per_million":"0.001","output_per_million":"0.002"}
-        }))
-        .unwrap();
         ledger
             .append(&Event::PriceBook {
                 boot,
-                models: vec![price],
+                models: vec![text_price()],
                 tariffs: vec![],
                 speech_models: vec![],
                 video_models: vec![],
@@ -1987,6 +2090,66 @@ mod tests {
         std::fs::remove_file(cfg.journal).unwrap();
     }
     #[test]
+    fn cached_tokens_do_not_block_a_money_refill() {
+        let mut c = config();
+        c.accounts[0].daily_tokens = Some(20);
+        c.credit_block_requests = 2;
+        let a = Accounting::start(&c).unwrap();
+        let mut r = a.reserve(0, 80 * QUANTUM, 10).unwrap();
+        r.dispatched();
+        r.final_usage(
+            TokenCounts {
+                input: Some(10),
+                output: Some(0),
+                ..Default::default()
+            },
+            80 * QUANTUM,
+        )
+        .unwrap();
+        drop(r);
+        wait(|| a.status().pending == 0);
+        wait(|| a.reserve(0, 80 * QUANTUM, 10).is_ok());
+        a.stop();
+        wait(|| a.status().closed);
+        assert!(a.status().healthy);
+    }
+    #[test]
+    fn rejected_refill_does_not_block_a_smaller_request() {
+        let mut c = config();
+        c.accounts[0].initial_quanta = 150;
+        let a = Accounting::start(&c).unwrap();
+        let mut r = a.reserve(0, 80 * QUANTUM, 1).unwrap();
+        r.dispatched();
+        r.final_usage(
+            TokenCounts {
+                input: Some(1),
+                output: Some(0),
+                ..Default::default()
+            },
+            80 * QUANTUM,
+        )
+        .unwrap();
+        drop(r);
+        wait(|| a.status().pending == 0);
+        assert!(a.reserve(0, 100 * QUANTUM, 1).is_err());
+        wait(|| {
+            matches!(
+                a.reserve(0, 100 * QUANTUM, 1),
+                Err(Rejection::InsufficientBalance)
+            )
+        });
+        wait(|| match a.reserve(0, 60 * QUANTUM, 1) {
+            Ok(_) => true,
+            Err(Rejection::GrantNotReady) => false,
+            Err(e) => panic!("unexpected rejection: {e:?}"),
+        });
+        wait(|| a.status().pending == 0);
+        assert!(a.reserve(0, 71 * QUANTUM, 1).is_err());
+        a.stop();
+        wait(|| a.status().closed);
+        assert!(a.status().healthy);
+    }
+    #[test]
     fn precision_and_conservative_rounding() {
         for n in 0..10000u128 {
             let q = quanta(n * 1234567).unwrap();
@@ -2013,6 +2176,7 @@ mod tests {
         wait(|| !c.journal.with_extension("accounting.lock").exists());
         let b = Accounting::start(&c).unwrap();
         assert_ne!(b.status().boot, boot);
+        assert_eq!(b.status().unknown, 1);
         assert!(b.reserve(0, 11 * QUANTUM, 1).is_err());
         assert!(b.reserve(0, 10 * QUANTUM, 1).is_ok());
         drop(b);

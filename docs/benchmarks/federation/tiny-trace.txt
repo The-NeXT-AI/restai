@@ -1,0 +1,40 @@
+2026-12-28T08:11:20.003022Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"too_many_data_frames", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:20.003137Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:20.003653Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"too_many_data_frames", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:20.003661Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:20.003894Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=497 kind=503 failure="request_or_gateway"
+2026-12-28T08:11:20.129919Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=4 kind=503 failure="request_or_gateway"
+2026-12-28T08:11:20.180717Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=5 kind=503 failure="request_or_gateway"
+2026-12-28T08:11:20.235206Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=6 kind=503 failure="request_or_gateway"
+2026-12-28T08:11:20.288946Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=7 kind=503 failure="request_or_gateway"
+2026-12-28T08:11:20.344282Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=8 kind=503 failure="request_or_gateway"
+2026-12-28T08:11:20.399826Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=9 kind=503 failure="request_or_gateway"
+2026-12-28T08:11:21.221911Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"too_many_data_frames", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:21.221930Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:21.222559Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"too_many_data_frames", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:21.222565Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:21.222731Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=508 kind=503 failure="request_or_gateway"
+2026-12-28T08:11:22.170086Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"too_many_data_frames", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:22.170111Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:22.170578Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"too_many_data_frames", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:22.170589Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:22.170861Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=500 kind=503 failure="request_or_gateway"
+2026-12-28T08:11:22.172502Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+2026-12-28T08:11:23.025284Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"too_many_data_frames", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:23.025321Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:23.025354Z DEBUG Connection{peer=Server}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+2026-12-28T08:11:23.025767Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"too_many_data_frames", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:23.025773Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:23.025911Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=497 kind=503 failure="request_or_gateway"
+2026-12-28T08:11:23.027059Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; IO error error=UnexpectedEof
+2026-12-28T08:11:23.916769Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"too_many_data_frames", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:23.916791Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:23.917147Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"too_many_data_frames", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:23.917152Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:23.917271Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=500 kind=503 failure="request_or_gateway"
+2026-12-28T08:11:23.918328Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", NO_ERROR, Library)
+2026-12-28T08:11:24.756929Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"too_many_data_frames", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:24.756956Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:24.757287Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"too_many_data_frames", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:24.757293Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:11:24.757481Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=497 kind=503 failure="request_or_gateway"

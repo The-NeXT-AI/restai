@@ -1,4 +1,9 @@
-//! The edge initiates WSS but serves HTTP/2; only the center can open streams.
+//! The edge initiates TLS or WSS but serves HTTP/2; only the center can open streams.
+#[path = "federation_responses.rs"]
+mod responses;
+#[path = "federation_tls.rs"]
+mod tls;
+
 use super::{PreparedGateway, WireBody, bearer, full, proxy::Proxy, wire};
 use crate::{Error, Result};
 use bytes::Bytes;
@@ -44,7 +49,6 @@ const HEADER_BYTES: u32 = 32 * 1024;
 const IDLE: Duration = Duration::from_secs(15);
 const DEAD: Duration = Duration::from_secs(10);
 const HANDSHAKE: Duration = Duration::from_secs(5);
-const EDGE_MAX_STREAMS: u32 = 64;
 
 fn ws_config() -> WebSocketConfig {
     WebSocketConfig::default()
@@ -127,6 +131,7 @@ struct Pool {
     data: Vec<Option<Arc<Channel>>>,
     epoch: u64,
     next: usize,
+    ws_connections: usize,
 }
 pub(crate) struct CenterPeer {
     token: [u8; 32],
@@ -134,6 +139,43 @@ pub(crate) struct CenterPeer {
     pool: Mutex<Pool>,
     stop: CancellationToken,
     pub(super) changed: Notify,
+}
+
+/// A non-cloneable stream reservation. The same slot is used for sending and
+/// its permit follows the response body through cancellation or EOF.
+pub(super) struct StreamSlot {
+    sender: client::SendRequest<reqwest::Body>,
+    permit: OwnedSemaphorePermit,
+    channel: Arc<Channel>,
+}
+
+impl StreamSlot {
+    pub(super) async fn send(
+        self,
+        request: reqwest::Request,
+        dispatched: impl FnOnce() -> Result<()>,
+    ) -> Result<reqwest::Response> {
+        let Self {
+            mut sender,
+            permit,
+            channel,
+        } = self;
+        let request = Request::try_from(request).map_err(Error::http)?;
+        sender.ready().await.map_err(|_| offline())?;
+        if channel.ready().is_none() {
+            return Err(offline());
+        }
+        dispatched()?;
+        let response = sender.send_request(request).await.map_err(Error::http)?;
+        Ok(response
+            .map(|inner| {
+                reqwest::Body::wrap(LeasedBody {
+                    inner,
+                    _permit: permit,
+                })
+            })
+            .into())
+    }
 }
 impl CenterPeer {
     pub(super) fn new(token: [u8; 32], config: &wire::ReversePeerConfig) -> Self {
@@ -146,6 +188,7 @@ impl CenterPeer {
                 data: vec![None; config.data_connections],
                 epoch: 0,
                 next: 0,
+                ws_connections: 0,
             }),
             stop: CancellationToken::new(),
             changed: Notify::new(),
@@ -163,6 +206,18 @@ impl CenterPeer {
             .as_ref()
             .filter(|ch| ch.ready().is_some())
             .map(|ch| ch.epoch)
+    }
+    pub(super) fn set_websocket_connections(&self, count: usize) {
+        let mut pool = self.pool.lock().expect("federation tunnel pool poisoned");
+        pool.ws_connections = count;
+    }
+    /// A ranking hint only. The actual reservation is exclusive in pick().
+    pub(super) fn has_capacity(&self) -> bool {
+        let pool = self.pool.lock().expect("federation tunnel pool poisoned");
+        pool.data[..pool.data.len() - pool.ws_connections]
+            .iter()
+            .flatten()
+            .any(|ch| ch.ready().is_some() && ch.permits.available_permits() > 0)
     }
     fn reserve(self: &Arc<Self>, slot: Slot, session: &str) -> Result<Reservation> {
         let mut pool = self.pool.lock().expect("federation tunnel pool poisoned");
@@ -208,10 +263,10 @@ impl CenterPeer {
             channel,
         })
     }
-    fn pick(
-        &self,
-        control_epoch: Option<u64>,
-    ) -> Result<(client::SendRequest<reqwest::Body>, OwnedSemaphorePermit)> {
+    pub(super) fn pick(&self, control_epoch: Option<u64>) -> Result<StreamSlot> {
+        self.select_stream(control_epoch, false)
+    }
+    fn select_stream(&self, control_epoch: Option<u64>, websocket: bool) -> Result<StreamSlot> {
         let mut pool = self.pool.lock().expect("federation tunnel pool poisoned");
         let control = pool
             .control
@@ -227,9 +282,17 @@ impl CenterPeer {
             // Rotate ties; prefer the connection with the fewest live streams.
             let start = pool.next;
             pool.next = (start + 1) % pool.data.len();
-            (0..pool.data.len())
-                .map(|i| (start + i) % pool.data.len())
-                .filter_map(|i| pool.data[i].as_ref())
+            // Zero preserves shared capacity. Otherwise reserve the last N
+            // channels exclusively for long-lived Responses sessions.
+            let split = pool.data.len() - pool.ws_connections;
+            let data = if websocket && pool.ws_connections > 0 {
+                &pool.data[split..]
+            } else {
+                &pool.data[..split]
+            };
+            (0..data.len())
+                .map(|i| (start + i) % data.len())
+                .filter_map(|i| data[i].as_ref())
                 .filter(|ch| ch.ready().is_some())
                 .max_by_key(|ch| ch.permits.available_permits())
                 .ok_or_else(offline)?
@@ -239,7 +302,11 @@ impl CenterPeer {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::Busy)?;
-        Ok((channel.ready().ok_or_else(offline)?.clone(), permit))
+        Ok(StreamSlot {
+            sender: channel.ready().ok_or_else(offline)?.clone(),
+            permit,
+            channel: channel.clone(),
+        })
     }
     pub(crate) async fn send(
         &self,
@@ -247,21 +314,12 @@ impl CenterPeer {
         epoch: Option<u64>,
         dispatched: impl FnOnce(),
     ) -> Result<reqwest::Response> {
-        let (mut sender, permit) = self.pick(epoch)?;
-        let request = Request::try_from(request).map_err(Error::http)?;
-        sender.ready().await.map_err(|_| offline())?;
-        // Pool saturation or a failed readiness check must not mark an
-        // unsent request as dispatched for accounting. Never replay a send.
-        dispatched();
-        let response = sender.send_request(request).await.map_err(Error::http)?;
-        Ok(response
-            .map(|inner| {
-                reqwest::Body::wrap(LeasedBody {
-                    inner,
-                    _permit: permit,
-                })
+        self.pick(epoch)?
+            .send(request, || {
+                dispatched();
+                Ok(())
             })
-            .into())
+            .await
     }
     pub(super) fn accept<B>(
         self: &Arc<Self>,
@@ -387,6 +445,13 @@ async fn center_channel(upgrade: hyper::upgrade::OnUpgrade, reservation: &Reserv
     let ws =
         WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(ws_config())).await;
     let (io, other) = duplex(2 * FRAME);
+    tokio::select! { _ = bridge(ws, other) => {}, _ = center_h2(io, reservation) => {} }
+}
+
+async fn center_h2<S>(io: S, reservation: &Reservation)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut h2 = client::Builder::new(TokioExecutor::new());
     h2.timer(TokioTimer::new())
         .keep_alive_interval(IDLE)
@@ -407,7 +472,7 @@ async fn center_channel(upgrade: hyper::upgrade::OnUpgrade, reservation: &Reserv
     {
         peer.changed.notify_one();
     }
-    tokio::select! { _ = bridge(ws, other) => {}, _ = driver => {} }
+    let _ = driver.await;
 }
 
 pub(super) fn single<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
@@ -443,7 +508,7 @@ struct EdgeRun {
     proxy: Option<Arc<Proxy>>,
     node: HeaderValue,
     token: HeaderValue,
-    tls: Connector,
+    tls: Arc<rustls::ClientConfig>,
     target: Arc<Mutex<Weak<PreparedGateway>>>,
 }
 pub(super) struct Edge {
@@ -469,20 +534,23 @@ impl Edge {
                 .add(cert)
                 .map_err(|_| Error::Config("invalid reverse federation CA".into()))?;
         }
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(Error::http)?
         .with_root_certificates(roots)
         .with_no_client_auth();
+        if url.scheme() == "tls" {
+            tls.alpn_protocols = vec![wire::NATIVE_ALPN.to_vec()];
+        }
         Ok(Self {
             run: EdgeRun {
                 url,
                 proxy,
                 node: HeaderValue::from_str(node).expect("validated node id"),
                 token: bearer(token)?,
-                tls: Connector::Rustls(Arc::new(tls)),
+                tls: Arc::new(tls),
                 target: Default::default(),
             },
             data,
@@ -556,6 +624,24 @@ impl EdgeRun {
         }
     }
     async fn connect(&self, slot: Slot, session: &HeaderValue) {
+        if self.url.scheme() == "tls" {
+            match timeout(HANDSHAKE, self.connect_tls(slot, session)).await {
+                Ok(Ok(socket)) => {
+                    let peer = socket
+                        .get_ref()
+                        .0
+                        .peer_addr()
+                        .ok()
+                        .map(crate::access::TransportPeer);
+                    self.serve_h2(socket, peer, slot).await;
+                }
+                _ => tracing::debug!(
+                    control = slot.control(),
+                    "reverse federation TLS registration failed"
+                ),
+            }
+            return;
+        }
         let Ok(mut request) = self.url.as_str().into_client_request() else {
             return;
         };
@@ -583,7 +669,7 @@ impl EdgeRun {
                     request,
                     socket,
                     Some(ws_config()),
-                    Some(self.tls.clone()),
+                    Some(Connector::Rustls(self.tls.clone())),
                 )
                 .await
                 .map_err(Error::http)
@@ -592,7 +678,7 @@ impl EdgeRun {
                     request,
                     Some(ws_config()),
                     true,
-                    Some(self.tls.clone()),
+                    Some(Connector::Rustls(self.tls.clone())),
                 )
                 .await
                 .map_err(Error::http)
@@ -618,6 +704,13 @@ impl EdgeRun {
             _ => None,
         }
         .map(crate::access::TransportPeer);
+        tokio::select! { _ = bridge(ws, other) => {}, _ = self.serve_h2(io, peer, slot) => {} }
+    }
+
+    async fn serve_h2<S>(&self, io: S, peer: Option<crate::access::TransportPeer>, slot: Slot)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let target = self.target.clone();
         let service = service_fn(move |mut req: Request<hyper::body::Incoming>| {
             if let Some(peer) = peer {
@@ -628,6 +721,18 @@ impl EdgeRun {
                 .expect("federation tunnel target poisoned")
                 .upgrade();
             async move {
+                if !slot.control()
+                    && req.method() == Method::CONNECT
+                    && let Some(gateway) = gateway.as_ref()
+                {
+                    if let Err(error) = gateway.authorize_responses_stream(&mut req) {
+                        return Ok(Response::builder()
+                            .status(error.status())
+                            .body(full(Bytes::new()))
+                            .expect("static rejection"));
+                    }
+                    return gateway.clone().handle(req, None).await;
+                }
                 let allowed = req.uri().query().is_none()
                     && match slot {
                         Slot::Control => {
@@ -656,7 +761,9 @@ impl EdgeRun {
             .initial_connection_window_size(CONNECTION_WINDOW)
             .max_send_buf_size(STREAM_WINDOW as usize)
             .max_header_list_size(HEADER_BYTES)
-            .max_concurrent_streams(if slot.control() { 1 } else { EDGE_MAX_STREAMS });
-        tokio::select! { _ = bridge(ws, other) => {}, _ = h2.serve_connection(TokioIo::new(io), service) => {} }
+            // The control slot polls one catalog at a time. Data streams are
+            // governed by the configured gateway and deployment admission limits.
+            .max_concurrent_streams(slot.control().then_some(1));
+        let _ = h2.serve_connection(TokioIo::new(io), service).await;
     }
 }

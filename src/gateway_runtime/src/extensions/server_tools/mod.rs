@@ -27,9 +27,31 @@ use std::{
 pub fn load_config(
     path: impl AsRef<Path>,
 ) -> Result<(crate::config::Config, Option<ServerToolsConfig>)> {
-    let path = path.as_ref();
+    load_file(path.as_ref(), None)
+}
+
+/// Load the CLI policy and its generation-local extensions together.
+pub fn load_with_registry(
+    path: &Path,
+    registry: &mut crate::plugin::Registry,
+) -> Result<crate::config::Config> {
+    let (config, tools) = load_file(path, Some(registry))?;
+    if let Some(tools) = tools {
+        registry.register_server_tools(tools)?;
+    }
+    Ok(config)
+}
+
+fn load_file(
+    path: &Path,
+    registry: Option<&mut crate::plugin::Registry>,
+) -> Result<(crate::config::Config, Option<ServerToolsConfig>)> {
     let text = std::fs::read_to_string(path)?;
     let mut file: toml::Value = toml::from_str(&text).map_err(|e| Error::Config(e.to_string()))?;
+    if let Some(registry) = registry {
+        registry.import_policy = crate::config::federation::ImportPolicy::extract(&mut file)?;
+        registry.import_policy.load_tls(&mut file, path)?;
+    }
     let tools = file
         .as_table_mut()
         .ok_or_else(|| Error::Config("configuration must be a table".into()))?

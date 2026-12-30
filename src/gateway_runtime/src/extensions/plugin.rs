@@ -275,6 +275,7 @@ pub trait HttpPolicy: Send + Sync {
 
 #[derive(Default, Clone)]
 pub struct Registry {
+    pub(crate) import_policy: crate::config::federation::ImportPolicy,
     adapters: HashMap<String, Arc<dyn ProtocolAdapter>>,
     modules: HashMap<String, Arc<dyn Module>>,
     http_policies: HashMap<String, Arc<dyn HttpPolicy>>,

@@ -13,7 +13,63 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Mutex, Weak},
 };
-pub(super) use tunnel::CenterPeer;
+use tunnel::CenterPeer;
+
+// Only the authenticated H2 tunnel can construct this marker. A public GET
+// still needs a complete HTTP/1.1 Upgrade and ordinary gateway credentials.
+#[derive(Clone)]
+pub(super) struct ResponsesStream(tokio_util::sync::CancellationToken);
+
+impl ResponsesStream {
+    pub(super) async fn revoked(stream: Option<&Self>) {
+        match stream {
+            Some(stream) => stream.0.cancelled().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct WsGrant {
+    peer: String,
+    model: String,
+    token: [u8; 32],
+    service: Option<[u8; 32]>,
+}
+
+impl Export {
+    fn ws_grant(&self, policy: &wire::ImportPolicy) -> Option<WsGrant> {
+        Some(WsGrant {
+            peer: self.peer_id.clone(),
+            model: policy.ws_exports.get(&self.peer_id)?.clone(),
+            token: self.token,
+            service: self.service.as_ref().map(|s| digest(s.as_bytes())),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ChatProof(pub(super) String);
+
+fn chat_proof<B>(req: &Request<B>, sealed: bool) -> Result<ChatProof> {
+    if req.method() != http::Method::POST
+        || req.uri().path() != wire::INFERENCE
+        || req.uri().query().is_some()
+        || req.headers().contains_key(header::CONTENT_ENCODING)
+        || tunnel::single(req.headers(), "content-type")
+            != Some(if sealed {
+                "application/octet-stream"
+            } else {
+                "application/json"
+            })
+    {
+        return Err(unauthorized());
+    }
+    tunnel::single(req.headers(), "x-restai-chat-proof")
+        .filter(|v| !v.is_empty() && v.len() <= 512)
+        .map(|v| ChatProof(v.to_owned()))
+        .ok_or_else(unauthorized)
+}
 
 const OPERATION: &str = "openai-chat-completions";
 const REQUEST_FIELDS_HEADER: &str = "x-restai-federation-request-fields";
@@ -29,6 +85,7 @@ struct ImportKey {
     reverse: Option<([u8; 32], wire::ReversePeerConfig)>,
     poll: Duration,
     stale: Duration,
+    max_response_bytes: usize,
     timeout: Duration,
 }
 impl ImportKey {
@@ -58,7 +115,8 @@ struct ProxyKey {
 
 #[derive(Default)]
 struct Active {
-    peers: Vec<Weak<CenterPeer>>,
+    imports: Vec<Weak<Import>>,
+    grants: HashMap<WsGrant, tokio_util::sync::CancellationToken>,
     edge: Option<Weak<tunnel::Edge>>,
 }
 
@@ -69,7 +127,7 @@ pub(super) struct Bank {
     active: Mutex<Active>,
 }
 
-struct Import {
+pub(super) struct Import {
     key: ImportKey,
     token: HeaderValue,
     client: reqwest::Client,
@@ -105,6 +163,123 @@ pub(super) struct Target {
     pub(super) route: usize,
     pub(super) alias: Option<Arc<ModelAlias>>,
     pub(super) request_fields: Option<Arc<request_fields::Prepared>>,
+    pub(super) permit: Box<Permit>,
+}
+
+/// Keep only one immutable snapshot per peer during candidate selection.
+/// Missing catalogues stay missing until the next request.
+#[derive(Default)]
+pub(super) struct Catalogs<'a>(HashMap<&'a str, Option<Arc<Snapshot>>>);
+
+impl<'a> Catalogs<'a> {
+    pub(super) fn all(gateway: &'a PreparedGateway) -> Self {
+        Self(
+            gateway
+                .federation
+                .iter()
+                .flat_map(|f| &f.imports)
+                .map(|(_, peer)| (peer.key.id.as_str(), peer.current()))
+                .collect(),
+        )
+    }
+    pub(super) fn contains(&self, peer: &str, public: &str) -> bool {
+        self.0
+            .get(peer)
+            .is_some_and(|s| s.as_ref().is_some_and(|s| s.models.contains_key(public)))
+    }
+    pub(super) fn for_group(gateway: &'a PreparedGateway, entry: usize, model: &str) -> Self {
+        let mut catalogs = Self::default();
+        for target in gateway.routing.exact_candidates(entry, model) {
+            if let Some(peer) = &gateway.routes[target].peer_provider {
+                catalogs.0.entry(&peer.key.id).or_insert_with(|| {
+                    // Model listing ignores transient pressure, ranking
+                    // excludes a full pool before summing its weight.
+                    peer.current()
+                        .filter(|_| peer.reverse.as_ref().is_none_or(|p| p.has_capacity()))
+                });
+            }
+        }
+        catalogs
+    }
+    pub(super) fn eligible(&self, peer: &Import, public: &str) -> bool {
+        self.contains(&peer.key.id, public)
+    }
+
+    pub(super) fn reserve(&self, peer: &Import, public: &str) -> Result<Option<Box<Permit>>> {
+        let Some(snapshot) = self
+            .0
+            .get(peer.key.id.as_str())
+            .and_then(Option::as_ref)
+            .filter(|s| s.models.contains_key(public))
+        else {
+            return Ok(None);
+        };
+        let slot = match peer
+            .reverse
+            .as_ref()
+            .map(|pool| pool.pick(None))
+            .transpose()
+        {
+            Ok(slot) => slot,
+            Err(
+                Error::Busy
+                | Error::Policy {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    ..
+                },
+            ) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(Some(Box::new(Permit {
+            snapshot: snapshot.clone(),
+            slot,
+        })))
+    }
+}
+
+/// Explicit groups reserve a slot during admission. A rejected candidate
+/// releases it immediately. A successful stream holds it through body EOF.
+pub(super) struct Permit {
+    snapshot: Arc<Snapshot>,
+    slot: Option<tunnel::StreamSlot>,
+}
+
+impl Permit {
+    pub(super) async fn send(
+        self,
+        peer: &Import,
+        client: &reqwest::Client,
+        request: reqwest::Request,
+        dispatched: impl FnOnce(),
+    ) -> Result<reqwest::Response> {
+        let Self { snapshot, slot } = self;
+        let commit = || {
+            // A 304 renews the same map. A replacement, revocation or new
+            // tunnel epoch invalidates an in-progress pre-dispatch decision.
+            if !peer.current().is_some_and(|now| {
+                now.epoch == snapshot.epoch && Arc::ptr_eq(&now.models, &snapshot.models)
+            }) {
+                return Err(policy(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "federation_catalog_changed",
+                ));
+            }
+            dispatched();
+            Ok(())
+        };
+        if let Some(pool) = &peer.reverse {
+            let slot = match slot {
+                Some(slot) => slot,
+                None => pool.pick(None)?,
+            };
+            return slot.send(request, commit).await;
+        }
+        commit()?;
+        client
+            .execute(request)
+            .await
+            .map_err(|e| Error::http(e.without_url()))
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -191,6 +366,7 @@ impl Bank {
             reverse,
             poll: Duration::from_secs(config.catalog_poll_secs),
             stale: Duration::from_secs(config.catalog_max_stale_secs),
+            max_response_bytes: c.max_response_bytes,
             timeout: Duration::from_secs(c.connect_timeout_secs.min(10)),
         };
         let mut slots = self
@@ -198,6 +374,7 @@ impl Bank {
             .lock()
             .expect("federation import bank poisoned");
         if let Some(import) = slots.get(&key).and_then(Weak::upgrade)
+            && !import.stop.is_cancelled()
             && !import.reverse.as_ref().is_some_and(|p| p.retired())
         {
             return Ok(import);
@@ -215,10 +392,23 @@ impl Bank {
             key: key.clone(),
             token: bearer(token)?,
             client: client.build().map_err(Error::http)?,
-            reverse: key
-                .reverse
-                .as_ref()
-                .map(|(token, config)| Arc::new(CenterPeer::new(*token, config))),
+            // Polling settings are not part of the transport identity. A
+            // policy/credential change still invalidates the entire session.
+            reverse: key.reverse.as_ref().map(|(token, config)| {
+                let existing = slots.iter().find_map(|(other, weak)| {
+                    if other.id != key.id
+                        || other.reverse != key.reverse
+                        || other.token != key.token
+                        || other.filter != key.filter
+                        || other.alias_prefix != key.alias_prefix
+                        || other.ca != key.ca
+                    {
+                        return None;
+                    }
+                    weak.upgrade()?.reverse.clone().filter(|p| !p.retired())
+                });
+                existing.unwrap_or_else(|| Arc::new(CenterPeer::new(*token, config)))
+            }),
             snapshot: ArcSwapOption::empty(),
             started: AtomicBool::new(false),
             stop: tokio_util::sync::CancellationToken::new(),
@@ -285,20 +475,47 @@ impl Bank {
         Ok(edge)
     }
 
-    pub(super) fn commit(&self, prepared: Option<&Prepared>) {
+    pub(super) fn commit(&self, gateway: &PreparedGateway) {
+        let prepared = gateway.federation.as_ref();
         let mut active = self.active.lock().expect("active federation bank poisoned");
         let imports = prepared.map(|p| p.imports.as_slice()).unwrap_or_default();
-        let peers: Vec<_> = imports
-            .iter()
-            .filter_map(|(_, i)| i.reverse.as_ref().map(Arc::downgrade))
-            .collect();
         let edge = prepared.and_then(|p| p.edge.as_ref()).map(Arc::downgrade);
-        for old in &active.peers {
-            if !peers.iter().any(|p| Weak::ptr_eq(old, p))
-                && let Some(old) = old.upgrade()
-            {
-                old.retire();
+        for (_, import) in imports {
+            if let Some(pool) = &import.reverse {
+                pool.set_websocket_connections(
+                    gateway
+                        .registry
+                        .import_policy
+                        .ws_connections
+                        .get(&import.key.id)
+                        .copied()
+                        .unwrap_or(0),
+                );
             }
+        }
+        for old in active.imports.iter().filter_map(Weak::upgrade) {
+            if !imports.iter().any(|(_, i)| Arc::ptr_eq(i, &old)) {
+                old.stop.cancel();
+            }
+            if let Some(pool) = &old.reverse
+                && !imports
+                    .iter()
+                    .any(|(_, i)| i.reverse.as_ref().is_some_and(|p| Arc::ptr_eq(p, pool)))
+            {
+                pool.retire();
+            }
+        }
+        let grants = prepared
+            .iter()
+            .flat_map(|p| &p.exports)
+            .filter_map(|e| e.ws_grant(&gateway.registry.import_policy))
+            .map(|grant| {
+                let token = active.grants.remove(&grant).unwrap_or_default();
+                (grant, token)
+            })
+            .collect();
+        for revoked in active.grants.values() {
+            revoked.cancel();
         }
         if let Some(old) = &active.edge
             && !edge.as_ref().is_some_and(|new| Weak::ptr_eq(old, new))
@@ -306,11 +523,18 @@ impl Bank {
         {
             old.retire();
         }
-        *active = Active { peers, edge };
+        *active = Active {
+            imports: imports.iter().map(|(_, i)| Arc::downgrade(i)).collect(),
+            grants,
+            edge,
+        };
     }
 }
 
 impl Import {
+    pub(super) fn is_reverse(&self) -> bool {
+        self.reverse.is_some()
+    }
     fn start(self: &Arc<Self>) {
         if self.started.load(Ordering::Relaxed) {
             return;
@@ -326,6 +550,7 @@ impl Import {
         runtime.spawn(async move {
             loop {
                 let Some(peer) = weak.upgrade() else { break };
+                if stop.is_cancelled() { break; }
                 let delay = peer.key.poll;
                 let refreshed = if peer.reverse.is_some() {
                     timeout(peer.key.timeout, peer.refresh()).await.unwrap_or(Err("timeout"))
@@ -394,22 +619,22 @@ impl Import {
             StatusCode::OK => {
                 if response
                     .content_length()
-                    .is_some_and(|n| n > wire::MAX_CATALOG_BYTES as u64)
+                    .is_some_and(|n| n > self.key.max_response_bytes as u64)
                 {
                     return Err("catalog size");
                 }
                 let etag = response.headers().get(header::ETAG).cloned();
                 let mut bytes = Vec::new();
                 while let Some(chunk) = response.chunk().await.map_err(|_| "catalog body")? {
-                    if bytes.len() + chunk.len() > wire::MAX_CATALOG_BYTES {
+                    if chunk.len() > self.key.max_response_bytes - bytes.len() {
                         return Err("catalog size");
                     }
                     bytes.extend_from_slice(&chunk);
                 }
                 let catalog: Catalog =
                     serde_json::from_slice(&bytes).map_err(|_| "catalog format")?;
-                if catalog.node_id != self.key.id || catalog.models.len() > wire::MAX_MODELS {
-                    return Err("catalog identity or count");
+                if catalog.node_id != self.key.id {
+                    return Err("catalog identity");
                 }
                 let mut models = BTreeMap::new();
                 let mut seen = HashSet::new();
@@ -417,20 +642,17 @@ impl Import {
                     if !wire::valid_model(&model.id) || !seen.insert(model.id.clone()) {
                         return Err("invalid catalog model");
                     }
-                    if model.operation != OPERATION
-                        || self
-                            .key
-                            .filter
-                            .as_deref()
-                            .is_some_and(|p| !model.id.starts_with(p))
-                    {
+                    if model.operation != OPERATION {
                         continue;
                     }
-                    let (public, alias) = if let Some(prefix) = &self.key.alias_prefix {
-                        let public = format!("{prefix}{}", model.id);
-                        if !wire::valid_model(&public) {
-                            continue;
-                        }
+                    let Some(public) = wire::import_name(
+                        &model.id,
+                        self.key.filter.as_deref(),
+                        self.key.alias_prefix.as_deref(),
+                    ) else {
+                        continue;
+                    };
+                    let (public, alias) = if let std::borrow::Cow::Owned(public) = public {
                         let json = serde_json::to_vec(&model.id)
                             .map_err(|_| "invalid catalog model alias")?;
                         (
@@ -509,6 +731,7 @@ pub(super) struct Prepared {
 }
 
 struct Export {
+    peer_id: String,
     token: [u8; 32],
     service: Option<HeaderValue>,
     models: BTreeMap<String, Vec<usize>>,
@@ -638,64 +861,29 @@ impl Caller {
     }
 }
 
-impl Prepared {
-    pub(super) fn add_import_entry(config: &mut Config) -> bool {
-        if !config.federation.as_ref().is_some_and(|f| f.imports())
-            || config.routes.iter().any(|r| r.path == wire::CHAT)
-        {
-            return false;
-        }
-        config.routes.push(Route {
-            path: wire::CHAT.into(),
-            client_protocol: "openai".into(),
-            upstream_protocol: "openai".into(),
-            upstream_url: "http://127.0.0.1:9".into(),
-            upstream_model: None,
-            api_key_env: None,
-            byok: false,
-            portal_models: false,
-            stream: None,
-            filters: Vec::new(),
-        });
-        true
-    }
+/// Prepared once per generation, before compiling the deployment routes.
+/// The import table is shared by explicit deployments and prefix lookups.
+/// Export credentials carry no grants until the local routes have been built.
+#[derive(Default)]
+pub(super) struct Sources {
+    imports: HashMap<String, Arc<Import>>,
+    exports: HashMap<String, ([u8; 32], Option<HeaderValue>)>,
+    edge: Option<Arc<tunnel::Edge>>,
+}
 
-    #[allow(clippy::too_many_arguments)]
+impl Sources {
     pub(super) fn prepare(
         config: &Config,
         resources: &Resources,
         secrets: &crate::config::secrets::ResolvedSecrets,
-        routes: &mut Vec<PreparedRoute>,
-        routing: &crate::routing::PreparedRouting,
         http: &transport::ClientPool,
         gateway_key: Option<&str>,
-        synthetic: bool,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Self> {
         let Some(federation) = &config.federation else {
-            return Ok(None);
+            return Ok(Self::default());
         };
-        let entry = config.routes.iter().position(|r| r.path == wire::CHAT);
-        let responses_entry = config
-            .routes
-            .iter()
-            .position(|r| r.path == wire::RESPONSES && r.client_protocol == "openai-responses");
-        if federation
-            .peers
-            .iter()
-            .any(|peer| peer.share || peer.import)
-            && entry.is_some_and(|i| {
-                let client = &routes[i].client;
-                client.builtin_protocol() != Some(crate::protocol::WireProtocol::Openai)
-                    || client.operation().is_some()
-                    || client.websocket_protocol().is_some()
-            })
-        {
-            return Err(Error::Config(
-                "federation requires the OpenAI chat adapter".into(),
-            ));
-        }
-        let mut imports = Vec::new();
-        let mut exports = Vec::new();
+        let mut imports = HashMap::new();
+        let mut exports = HashMap::new();
         let mut tokens = HashSet::new();
         let mut service_keys = Vec::new();
         let mut register = |token: &str| -> Result<[u8; 32]> {
@@ -741,40 +929,7 @@ impl Prepared {
                     resources
                         .federation
                         .prepare(config, peer, &token, http.ca_pem(), reverse)?;
-                let mut route = routes[entry.expect("federation import entry")].clone();
-                let url = import
-                    .key
-                    .url
-                    .join(wire::INFERENCE)
-                    .expect("static peer path");
-                route.config.upstream_url = url.as_str().into();
-                route.config.upstream_protocol = "openai".into();
-                route.config.upstream_model = None;
-                route.config.api_key_env = None;
-                route.config.stream = None;
-                route.config.byok = false;
-                route.byok = false;
-                route.byok_exposed = false;
-                route.effective_model = None;
-                route.metering_model = None;
-                route.model_json = None;
-                route.portal_channel = None;
-                route.request_fields = None;
-                route.upstream = route.client.clone();
-                route.headers = route.upstream.upstream_headers(Some(&token))?;
-                route
-                    .headers
-                    .insert(header::AUTHORIZATION, import.token.clone());
-                route.urls = [url.clone(), url.clone()];
-                route.reverse_federation = import.reverse.clone();
-                route.pools = if import.reverse.is_some() {
-                    [None, None]
-                } else {
-                    [http.origin(&url), http.origin(&url)]
-                };
-                route.upstream_admission = resources.upstream(&url.origin().ascii_serialization());
-                imports.push((routes.len(), import));
-                routes.push(route);
+                imports.insert(peer.id.clone(), import);
             }
             if !peer.share {
                 continue;
@@ -794,6 +949,142 @@ impl Prepared {
                     bearer(&value)
                 })
                 .transpose()?;
+            exports.insert(peer.id.clone(), (signature, service));
+        }
+        if service_keys.iter().any(|key| tokens.contains(key)) {
+            return Err(Error::Config(
+                "federation service keys must differ from peer tokens".into(),
+            ));
+        }
+        Ok(Self {
+            imports,
+            exports,
+            edge,
+        })
+    }
+
+    pub(super) fn resolve(&self, url: &str) -> Result<Option<Arc<Import>>> {
+        url.strip_prefix("peer:")
+            .map(|id| {
+                self.imports
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| Error::Config("unresolved peer deployment".into()))
+            })
+            .transpose()
+    }
+}
+
+impl Import {
+    pub(super) fn inference_url(&self) -> reqwest::Url {
+        self.key
+            .url
+            .join(wire::INFERENCE)
+            .expect("static peer path")
+    }
+
+    pub(super) fn authorize(&self, headers: &mut http::HeaderMap) {
+        headers.insert(header::AUTHORIZATION, self.token.clone());
+    }
+}
+
+impl Prepared {
+    pub(super) fn add_import_entry(config: &mut Config) -> bool {
+        if !config.federation.as_ref().is_some_and(|f| f.imports())
+            || config.routes.iter().any(|r| r.path == wire::CHAT)
+        {
+            return false;
+        }
+        config.routes.push(Route {
+            path: wire::CHAT.into(),
+            client_protocol: "openai".into(),
+            upstream_protocol: "openai".into(),
+            upstream_url: "http://127.0.0.1:9".into(),
+            upstream_model: None,
+            api_key_env: None,
+            byok: false,
+            portal_models: false,
+            stream: None,
+            filters: Vec::new(),
+        });
+        true
+    }
+
+    pub(super) fn prepare(
+        config: &Config,
+        resources: &Resources,
+        sources: Sources,
+        routes: &mut Vec<PreparedRoute>,
+        routing: &crate::routing::PreparedRouting,
+        http: &transport::ClientPool,
+        synthetic: bool,
+    ) -> Result<Option<Self>> {
+        let Some(federation) = &config.federation else {
+            return Ok(None);
+        };
+        let Sources {
+            imports: providers,
+            exports: mut credentials,
+            edge,
+        } = sources;
+        let entry = config.routes.iter().position(|r| r.path == wire::CHAT);
+        let responses_entry = config
+            .routes
+            .iter()
+            .position(|r| r.path == wire::RESPONSES && r.client_protocol == "openai-responses");
+        if federation
+            .peers
+            .iter()
+            .any(|peer| peer.share || peer.import)
+            && entry.is_some_and(|i| {
+                let client = &routes[i].client;
+                client.builtin_protocol() != Some(crate::protocol::WireProtocol::Openai)
+                    || client.operation().is_some()
+                    || client.websocket_protocol().is_some()
+            })
+        {
+            return Err(Error::Config(
+                "federation requires the OpenAI chat adapter".into(),
+            ));
+        }
+        let mut imports = Vec::new();
+        let mut exports = Vec::new();
+        for peer in &federation.peers {
+            if let Some(import) = providers.get(&peer.id) {
+                let mut route = routes[entry.expect("federation import entry")].clone();
+                let url = import.inference_url();
+                route.config.upstream_url = url.as_str().into();
+                route.config.upstream_protocol = "openai".into();
+                route.config.upstream_model = None;
+                route.config.api_key_env = None;
+                route.config.stream = None;
+                route.config.byok = false;
+                route.byok = false;
+                route.byok_exposed = false;
+                route.effective_model = None;
+                route.metering_model = None;
+                route.model_json = None;
+                route.portal_channel = None;
+                route.request_fields = None;
+                route.upstream = route.client.clone();
+                route.headers = route.upstream.upstream_headers(None)?;
+                import.authorize(&mut route.headers);
+                route.urls = [url.clone(), url.clone()];
+                route.peer_provider = Some(import.clone());
+                route.billing = None;
+                route.pools = if import.reverse.is_some() {
+                    [None, None]
+                } else {
+                    [http.origin(&url), http.origin(&url)]
+                };
+                route.upstream_admission = resources.upstream(&url.origin().ascii_serialization());
+                imports.push((routes.len(), import.clone()));
+                routes.push(route);
+            }
+            if !peer.share {
+                continue;
+            }
+            let (signature, service) = credentials.remove(&peer.id).expect("prepared export");
             let mut models = BTreeMap::new();
             if let Some(index) = entry.filter(|_| !synthetic) {
                 let selected_models = match &peer.share_models {
@@ -812,12 +1103,11 @@ impl Prepared {
                             || provider.is_some_and(|p| selected_providers.contains(p)))
                 };
                 if routing.has_path(index) {
-                    for rule in config
-                        .routing
-                        .models
-                        .iter()
-                        .filter(|r| r.path == wire::CHAT && wire::valid_model(&r.model))
-                    {
+                    for rule in config.routing.models.iter().filter(|r| {
+                        r.path == wire::CHAT
+                            && wire::valid_model(&r.model)
+                            && !routing.peer_group(index, &r.model)
+                    }) {
                         let candidates: Vec<_> = routing
                             .exact_candidates(index, &rule.model)
                             .filter(|target| {
@@ -844,11 +1134,6 @@ impl Prepared {
                 {
                     models.insert(model.into(), vec![index]);
                 }
-            }
-            if models.len() > wire::MAX_MODELS {
-                return Err(Error::Config(
-                    "federation export exceeds catalog model limit".into(),
-                ));
             }
             let request_fields = exported_request_fields(config, routes, &models);
             let (catalog, catalog_with_request_fields) =
@@ -898,6 +1183,7 @@ impl Prepared {
                 }
             }
             exports.push(Export {
+                peer_id: peer.id.clone(),
                 token: signature,
                 service,
                 models,
@@ -906,11 +1192,6 @@ impl Prepared {
                 catalog_with_request_fields,
                 request_fields,
             });
-        }
-        if service_keys.iter().any(|key| tokens.contains(key)) {
-            return Err(Error::Config(
-                "federation service keys must differ from peer tokens".into(),
-            ));
         }
         Ok(Some(Self {
             node_id: federation.node_id.clone(),
@@ -941,13 +1222,15 @@ impl Prepared {
             return Err(tunnel::unauthorized());
         }
         let id = tunnel::single(req.headers(), tunnel::NODE).ok_or_else(tunnel::unauthorized)?;
-        let peer = self
-            .imports
+        self.reverse_peer(id)?.accept(gateway, req)
+    }
+
+    fn reverse_peer(&self, id: &str) -> Result<&Arc<CenterPeer>> {
+        self.imports
             .iter()
             .find(|(_, i)| i.key.id == id)
             .and_then(|(_, i)| i.reverse.as_ref())
-            .ok_or_else(tunnel::unauthorized)?;
-        peer.accept(gateway, req)
+            .ok_or_else(tunnel::unauthorized)
     }
 
     pub(super) fn imports_at(&self, index: usize) -> bool {
@@ -1037,6 +1320,9 @@ impl Prepared {
             .iter()
             .find(|(_, peer)| model.starts_with(peer.key.prefix()))
         {
+            if !gateway.registry.import_policy.exposed(&peer.key.id) {
+                return Err(policy(StatusCode::NOT_FOUND, "unknown_federation_model"));
+            }
             if peer.reverse.as_ref().is_some_and(|p| p.epoch().is_none()) {
                 return Err(tunnel::offline());
             }
@@ -1057,6 +1343,12 @@ impl Prepared {
                     route: *route,
                     alias: imported.alias.clone(),
                     request_fields,
+                    // Legacy aliases have one possible destination. Keep their
+                    // original late acquisition, after request authorization.
+                    permit: Box::new(Permit {
+                        snapshot,
+                        slot: None,
+                    }),
                 }));
             }
             return Err(policy(StatusCode::NOT_FOUND, "unknown_federation_model"));
@@ -1075,11 +1367,14 @@ impl Prepared {
         &self,
         gateway: &PreparedGateway,
         auth: &catalog::MetadataAuth,
+        catalogs: &Catalogs<'_>,
         models: &mut BTreeSet<String>,
     ) {
         let Some(entry) = self.entry else { return };
         for (index, peer) in &self.imports {
-            if let Some(snapshot) = peer.current() {
+            if gateway.registry.import_policy.exposed(&peer.key.id)
+                && let Some(Some(snapshot)) = catalogs.0.get(peer.key.id.as_str())
+            {
                 for model in snapshot.models.keys() {
                     if !self.local_model(gateway, entry, model)
                         && gateway.metadata_allows(auth, &gateway.routes[*index], model)
@@ -1169,6 +1464,29 @@ impl PreparedGateway {
             federation.entry
         }
         .ok_or_else(|| policy(StatusCode::NOT_FOUND, "federation_route_unavailable"))?;
+        let sealed = self
+            .config
+            .federation
+            .as_ref()
+            .is_some_and(|f| f.chat_opener.is_some());
+        if sealed
+            || self
+                .config
+                .federation
+                .as_ref()
+                .is_some_and(|f| f.chat_authorizer.is_some())
+        {
+            let proof = chat_proof(req, sealed)?;
+            req.extensions_mut().insert(proof);
+        }
+        if sealed {
+            // Do not give the relay control over any inner request headers.
+            req.headers_mut().clear();
+            req.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+        }
         *req.headers_mut() = federation.owner_headers(req.headers(), caller);
         req.extensions_mut().insert(caller);
         Ok(index)
@@ -1194,9 +1512,6 @@ fn encode_catalog<'a>(
             .collect(),
     };
     let bytes = serde_json::to_vec(&catalog)?;
-    if bytes.len() > wire::MAX_CATALOG_BYTES {
-        return Err(Error::Limit("federation catalog response bytes"));
-    }
     let hash = digest(&bytes)
         .iter()
         .map(|v| format!("{v:02x}"))
@@ -1215,5 +1530,39 @@ fn policy(status: StatusCode, reason: &'static str) -> Error {
         status,
         reason,
         retry_after: None,
+    }
+}
+
+#[cfg(test)]
+mod chat_proof_tests {
+    use super::*;
+    #[test]
+    fn requires_a_single_plain_chat_proof() {
+        let mut req = Request::post(wire::INFERENCE)
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap();
+        assert!(chat_proof(&req, false).is_err());
+        req.headers_mut()
+            .insert("x-restai-chat-proof", HeaderValue::from_static("proof"));
+        assert_eq!(chat_proof(&req, false).unwrap().0, "proof");
+        assert!(chat_proof(&req, true).is_err());
+        req.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        assert_eq!(chat_proof(&req, true).unwrap().0, "proof");
+        assert!(chat_proof(&req, false).is_err());
+        req.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        req.headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        assert!(chat_proof(&req, false).is_err());
+        req.headers_mut().remove(header::CONTENT_ENCODING);
+        req.headers_mut()
+            .append("x-restai-chat-proof", HeaderValue::from_static("proof"));
+        assert!(chat_proof(&req, false).is_err());
     }
 }

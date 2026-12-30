@@ -11,11 +11,6 @@ impl Accounting {
     }
 }
 impl Reservation {
-    pub(crate) fn reconciliation_bound(&self) -> bool {
-        self.record
-            .as_ref()
-            .is_some_and(|r| r.reconcile_output_cap.is_some())
-    }
     pub(crate) fn correlation(&self) -> Option<String> {
         let record = self.record.as_ref()?;
         record.reconcile_output_cap?;
@@ -78,6 +73,9 @@ pub(super) struct Index {
     // Only the current boot and still-open legacy records retain a price snapshot.
     books: HashMap<[u8; 16], Vec<Arc<ModelConfig>>>,
     pending: HashMap<String, Pending>,
+    // These holds have no automated receipt path. Count them without retaining
+    // an extra copy of every historical record.
+    unbound: u64,
     consumed: HashSet<String>,
 }
 impl Index {
@@ -88,11 +86,15 @@ impl Index {
         self.books
             .insert(boot, models.iter().cloned().map(Arc::new).collect());
     }
+    pub(super) fn unknown_count(&self) -> u64 {
+        self.unbound + self.pending_count()
+    }
     pub(super) fn pending_count(&self) -> u64 {
         self.pending.len() as u64
     }
     pub(super) fn track(&mut self, r: &CompletionRecord) -> Result<()> {
         if r.reconcile_output_cap.is_none() {
+            self.unbound = self.unbound.checked_add(1).ok_or_else(invalid)?;
             return Ok(());
         }
         if r.speech.is_some() || r.realtime.is_some() {

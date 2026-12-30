@@ -64,6 +64,7 @@ impl std::fmt::Debug for UpstreamProxy {
 
 /// Default CLI configuration, relative to the current working directory.
 pub const DEFAULT_CONFIG_PATH: &str = "restai.toml";
+pub(crate) const ROUTING_ONLY: &str = "restai:routing-only";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(remote = "Self", default, deny_unknown_fields)]
@@ -394,6 +395,7 @@ impl Config {
         Ok(())
     }
     pub fn validate(&self, registry: &Registry) -> Result<()> {
+        registry.import_policy.validate(self)?;
         if let Some(backend) = &self.billing_backend {
             backend.validate(self)?;
         }
@@ -717,6 +719,27 @@ impl Config {
             }
 
             registry.validate_modules(&r.filters)?;
+            if r.upstream_url == ROUTING_ONLY {
+                if r.path != federation::CHAT
+                    || r.client_protocol != "openai"
+                    || r.upstream_protocol != "openai"
+                    || r.portal_models
+                    || r.byok
+                    || r.api_key_env.is_some()
+                    || r.upstream_model.is_some()
+                    || !self.routing.models.iter().any(|m| m.path == r.path)
+                    || self
+                        .routing
+                        .models
+                        .iter()
+                        .any(|m| m.path == r.path && m.model == "*")
+                {
+                    return Err(Error::Config(
+                        "routing_only requires explicit Chat Completions model rules".into(),
+                    ));
+                }
+                continue;
+            }
             let u =
                 reqwest::Url::parse(&r.upstream_url).map_err(|e| Error::Config(e.to_string()))?;
             let speech_ws = upstream

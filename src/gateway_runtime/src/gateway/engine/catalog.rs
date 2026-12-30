@@ -6,7 +6,12 @@ pub(super) struct MetadataAuth {
     local: Option<usize>,
     pub(super) portal: Option<crate::portal::Ticket>,
 }
-type Candidate = (usize, Arc<str>, Option<Arc<str>>);
+struct Candidate {
+    route: usize,
+    identity: Arc<str>,
+    provider: Option<Arc<str>>,
+    peer: Option<Arc<str>>,
+}
 pub(super) struct CatalogModel {
     id: String,
     candidates: Vec<Candidate>,
@@ -29,7 +34,7 @@ impl CatalogModel {
             };
         // Resolve each deployment identity once, even when thousands of public
         // aliases reuse a large candidate group. Catalog entries share the text.
-        let mut identities: HashMap<&str, Option<Arc<str>>> = HashMap::new();
+        let mut identities = HashMap::new();
         for deployment in &config.routing.deployments {
             let identity = if let Some(model) = &deployment.metering_model {
                 Some(model.clone())
@@ -40,7 +45,13 @@ impl CatalogModel {
                     deployment.model.as_deref(),
                 )?
             };
-            identities.insert(&deployment.id, identity.map(Arc::from));
+            identities.insert(
+                deployment.id.as_str(),
+                (
+                    identity.map(Arc::<str>::from),
+                    deployment.peer_id().map(Arc::<str>::from),
+                ),
+            );
         }
         let paths: HashMap<&str, usize> = config
             .routes
@@ -58,17 +69,20 @@ impl CatalogModel {
                 continue;
             }
             for id in &rule.deployments {
-                let identity = identities[id.as_str()]
-                    .clone()
-                    .unwrap_or_else(|| Arc::from(rule.model.as_str()));
-                models.entry(rule.model.clone()).or_default().push((
-                    route,
-                    identity,
-                    config
-                        .portal_channels
-                        .get(id)
-                        .map(|c| Arc::from(c.provider.as_str())),
-                ));
+                let (identity, peer) = identities[id.as_str()].clone();
+                let identity = identity.unwrap_or_else(|| Arc::from(rule.model.as_str()));
+                models
+                    .entry(rule.model.clone())
+                    .or_default()
+                    .push(Candidate {
+                        route,
+                        identity,
+                        peer,
+                        provider: config
+                            .portal_channels
+                            .get(id)
+                            .map(|c| Arc::from(c.provider.as_str())),
+                    });
             }
         }
         for (index, route) in config.routes.iter().enumerate() {
@@ -89,10 +103,12 @@ impl CatalogModel {
                 .map(|m| m.model);
             if let Some(public) = client.or_else(|| upstream.clone()) {
                 let authorization = upstream.unwrap_or_else(|| public.clone());
-                models
-                    .entry(public)
-                    .or_default()
-                    .push((index, authorization.into(), None));
+                models.entry(public).or_default().push(Candidate {
+                    route: index,
+                    identity: authorization.into(),
+                    provider: None,
+                    peer: None,
+                });
             }
         }
         Ok(models
@@ -176,23 +192,33 @@ impl PreparedGateway {
                 .expect("static method"));
         }
         let authorization = self.metadata_auth(req).await?;
-        let mut visible =
-            self.model_catalog
-                .iter()
-                .filter(|model| {
-                    model.candidates.iter().any(|(route, model, provider)| {
-                        self.metadata_allows(&authorization, &self.routes[*route], model)
-                            && authorization.portal.as_ref().is_none_or(|ticket| {
-                                ticket.allows_provider(model, provider.as_deref())
-                            })
-                    })
+        let catalogs = federation::Catalogs::all(self);
+        let mut visible = self
+            .model_catalog
+            .iter()
+            .filter(|model| {
+                model.candidates.iter().any(|candidate| {
+                    let model = &candidate.identity;
+                    candidate
+                        .peer
+                        .as_ref()
+                        .is_none_or(|peer| catalogs.contains(peer, model))
+                        && self.metadata_allows(
+                            &authorization,
+                            &self.routes[candidate.route],
+                            model,
+                        )
+                        && authorization.portal.as_ref().is_none_or(|ticket| {
+                            ticket.allows_provider(model, candidate.provider.as_deref())
+                        })
                 })
-                .map(|model| model.id.as_str());
+            })
+            .map(|model| model.id.as_str());
         let mut merged;
         let mut merged_iter;
         let visible: &mut dyn Iterator<Item = &str> = if let Some(federation) = &self.federation {
             merged = visible.by_ref().map(str::to_owned).collect();
-            federation.add_visible_models(self, &authorization, &mut merged);
+            federation.add_visible_models(self, &authorization, &catalogs, &mut merged);
             merged_iter = merged.iter().map(String::as_str);
             &mut merged_iter
         } else {

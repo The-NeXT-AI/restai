@@ -109,6 +109,12 @@ async fn run_prepared_with_dispatch(
     shutdown: impl Future<Output = Result<()>>,
     dispatch: bool,
 ) -> Result<()> {
+    let tls_addr = snapshots.load()[0].federation_tls_addr();
+    let tls_listener = tls_addr
+        .map(platform::bind_listener)
+        .transpose()?
+        .map(tokio::net::TcpListener::from_std)
+        .transpose()?;
     let worker_count = snapshots.load().len();
     let address = listener.local_addr()?;
     let mut acceptor = None;
@@ -184,6 +190,14 @@ async fn run_prepared_with_dispatch(
     }
     drop(tx);
     let outcome = {
+        let tls = async {
+            if let Some(listener) = tls_listener {
+                tracing::info!(listen=?tls_addr, "reverse federation TLS listener");
+                Gateway::serve_federation_tls(listener, || snapshots.load()[0].clone()).await
+            } else {
+                std::future::pending::<Result<()>>().await
+            }
+        };
         let dispatcher_snapshots = snapshots.clone();
         let dispatcher = async move {
             match acceptor {
@@ -199,6 +213,7 @@ async fn run_prepared_with_dispatch(
         } else {
             tokio::select! {
                 result = shutdown => result,
+                result = tls => result,
                 result = &mut dispatcher => result,
                 result = rx.recv() => Err(Error::Protocol(
                     result.flatten().unwrap_or_else(|| "worker stopped unexpectedly".into())

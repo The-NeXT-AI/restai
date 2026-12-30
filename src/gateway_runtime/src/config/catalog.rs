@@ -111,7 +111,7 @@ impl Catalog {
         if self.version.len() < 8 || self.version.len() > 64 {
             return Err(invalid("invalid catalog version"));
         }
-        if self.providers.len() > 256 || self.models.len() > 4096 {
+        if self.providers.len() > 256 {
             return Err(invalid("catalog capacity exceeded"));
         }
         let mut codes = HashSet::new();
@@ -614,14 +614,7 @@ impl Config {
         let used: HashSet<_> = rules.iter().flat_map(|r| r.deployments.iter()).collect();
         deployments.retain(|d| used.contains(&d.id));
         self.portal_channels.retain(|id, _| used.contains(id));
-        if self
-            .routing
-            .deployments
-            .len()
-            .saturating_add(deployments.len())
-            > 4096
-            || self.routing.models.len().saturating_add(rules.len()) > 65536
-            || self.routing.quotas.len().saturating_add(quotas.len()) > 4096
+        if self.routing.quotas.len().saturating_add(quotas.len()) > 4096
             || self.routing.policies.len().saturating_add(policies.len()) > 4096
         {
             return Err(invalid("routing table capacity exceeded by catalog"));

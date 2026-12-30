@@ -17,6 +17,117 @@ fn parse(text: &str) -> Config {
     toml::from_str(text).unwrap()
 }
 
+const GROUP: &str = r#"
+[federation]
+node_id = "center"
+[[federation.peers]]
+id = "provider"
+url = "https://edge.example"
+import = true
+import_model_prefix = "org/"
+import_model_alias_prefix = "lab/"
+dial_token_env = "DIAL"
+
+[[routing.deployments]]
+id = "remote"
+provider = "peer:provider"
+model = "org/qwen"
+[[routing.deployments]]
+id = "local"
+provider = "provider"
+model = "org/qwen"
+[[routing.models]]
+path = "/v1/chat/completions"
+model = "qwen"
+deployments = ["remote", "local"]
+strategy = "priority"
+"#;
+
+#[test]
+fn provider_references_preserve_shorthand_and_distinguish_peer_credentials() {
+    let config = format!(
+        "{SIMPLE}{GROUP}
+[upstream_api_key_env]
+'https://provider.example/v1/chat/completions#org/qwen' = 'OVERRIDE'
+'peer:provider#org/qwen' = 'IGNORED'"
+    );
+    let c = parse(&config);
+    c.validate(&Registry::builtins()).unwrap();
+    let sdk = crate::GatewayConfig::from_toml(&config).unwrap();
+    let [remote, local, first, second] = sdk.routing.deployments.as_slice() else {
+        panic!()
+    };
+    let original = parse(SIMPLE);
+    assert_eq!(first.id, original.routing.deployments[0].id);
+    assert_eq!(
+        first.id,
+        "simple.03103355618927030a2a9ddb996433395d4076a1135559070c93d9e1fd04b112"
+    );
+    assert_eq!(second.id, original.routing.deployments[1].id);
+    assert_eq!(first.api_key_env.as_deref(), Some("PROVIDER_KEY"));
+    assert_eq!(remote.peer_id(), Some("provider"));
+    assert_eq!(remote.api_key_env, None);
+    assert_eq!(remote.model.as_deref(), Some("org/qwen"));
+    assert_eq!(remote.metering_model.as_deref(), Some("lab/org/qwen"));
+    assert_eq!(local.api_key_env.as_deref(), Some("OVERRIDE"));
+    assert_eq!(local.metering_model.as_deref(), Some("provider/org/qwen"));
+    let mappings = &c.federation.unwrap().deployment_providers;
+    assert_eq!(mappings["local"], "provider");
+    assert_eq!(mappings[&first.id], "provider");
+    assert!(!mappings.contains_key("remote"));
+}
+
+#[test]
+fn mixed_groups_reject_invalid_sources_and_unsupported_policies() {
+    let valid = format!("{SIMPLE}{GROUP}");
+    let rejects = |s: String| {
+        if let Ok(c) = toml::from_str::<Config>(&s) {
+            assert!(c.validate(&Registry::builtins()).is_err(), "accepted {s}");
+        }
+    };
+    for (old, new) in [
+        ("peer:provider", "peer:unknown"),
+        ("import = true", "import = false"),
+        ("org/qwen", "excluded/qwen"),
+        ("provider = \"provider\"", "provider = 'unknown'"),
+        ("id = \"local\"", "id = 'remote'"),
+        ("model = \"qwen\"", "model = 'lab/qwen'"),
+        ("model = \"qwen\"", "model = 'provider/modela'"),
+        ("model = \"qwen\"", "model = '*'"),
+        ("priority", "custom"),
+        ("strategy = \"priority\"", "retry = { enabled = true }"),
+        ("/v1/chat/completions", "/other"),
+        ("models = [", "routing_only = true\nmodels = ["),
+        (
+            "models = [\"provider/modela\", \"provider/org/modelb\"]",
+            "upstream_protocol = 'openai'\nupstream_url = 'https://fixed.example'\nupstream_model = 'qwen'",
+        ),
+        (
+            "import = true",
+            "import = true\nshare = true\nshare_models = ['qwen']\naccept_token_env = 'ACCEPT'",
+        ),
+        (
+            "provider = \"peer:provider\"",
+            "url = 'peer:provider'\nprotocol = 'openai'",
+        ),
+    ] {
+        assert!(valid.contains(old));
+        rejects(valid.replace(old, new));
+    }
+    for field in [
+        "url = 'https://other.example'",
+        "protocol = 'openai'",
+        "api_key_env = 'OTHER'",
+        "byok = false",
+        "metering_model = 'other'",
+    ] {
+        rejects(valid.replace("id = \"remote\"", &format!("id = 'remote'\n{field}")));
+    }
+    rejects(String::from(
+        "[[routes]]\npath='/v1/chat/completions'\nclient_protocol='openai'\nrouting_only=true",
+    ));
+}
+
 #[test]
 fn upstream_key_overrides_are_scoped_to_the_exact_wire_model_and_endpoint() {
     let config = parse(&format!(

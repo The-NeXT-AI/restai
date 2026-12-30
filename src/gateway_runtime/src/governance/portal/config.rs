@@ -25,6 +25,14 @@ pub struct PortalConfig {
     pub grant_tokens: u64,
     /// Number of separately bound v3 grants to request in one round trip.
     pub v3_grant_batch: usize,
+    /// Maximum requests sharing one pinned, unwindowed V3 text authorization.
+    pub v3_pool_size: usize,
+    /// Negotiate transactional close on exhaustion and allow batching compatible pools.
+    pub v3_pool_finalize: bool,
+    /// Independent V3 grants per atomic settlement (requires Portal settle-many).
+    pub v3_settle_batch: usize,
+    /// Bounded concurrent delivery of independent settlements.
+    pub settlement_concurrency: usize,
     pub request_output_bound: bool,
     /// Exact upstream URL -> hard pause/credit protocol (opt in only).
     pub stream_windows: HashMap<String, StreamWindow>,
@@ -65,6 +73,10 @@ impl Default for PortalConfig {
             grant_amount: "1".into(),
             grant_tokens: 1_000_000,
             v3_grant_batch: 1,
+            v3_pool_size: 1,
+            v3_pool_finalize: false,
+            v3_settle_batch: 1,
+            settlement_concurrency: 1,
             request_output_bound: false,
             stream_windows: HashMap::new(),
             max_grants: 4096,
@@ -120,6 +132,9 @@ impl PortalConfig {
             }
         }
         if !(1..=16).contains(&self.v3_grant_batch)
+            || !(1..=64).contains(&self.v3_pool_size)
+            || !(1..=16).contains(&self.v3_settle_batch)
+            || !(1..=8).contains(&self.settlement_concurrency)
             || !(1..=86400).contains(&self.control_max_stale_secs)
             || self.control_max_stale_secs < self.catalog_poll_secs
             || !(1..=300).contains(&self.catalog_poll_secs)
@@ -212,5 +227,35 @@ pub(super) fn decimal(n: u128) -> String {
         whole.to_string()
     } else {
         format!("{whole}.{frac:015}").trim_end_matches('0').into()
+    }
+}
+
+#[cfg(test)]
+mod settlement_tests {
+    use super::*;
+
+    #[test]
+    fn settlement_limits_are_opt_in_and_bounded() {
+        let mut c = PortalConfig::default();
+        assert_eq!((c.v3_settle_batch, c.settlement_concurrency), (1, 1));
+        assert_eq!(c.v3_pool_size, 1);
+        assert!(!c.v3_pool_finalize);
+        for size in [0, 1, 16, 64, 65] {
+            c.v3_pool_size = size;
+            assert_eq!(c.validate().is_ok(), (1..=64).contains(&size));
+        }
+        c.v3_pool_size = 1;
+        for (batch, concurrency, valid) in [
+            (1, 1, true),
+            (16, 8, true),
+            (0, 1, false),
+            (17, 1, false),
+            (1, 0, false),
+            (1, 9, false),
+        ] {
+            c.v3_settle_batch = batch;
+            c.settlement_concurrency = concurrency;
+            assert_eq!(c.validate().is_ok(), valid);
+        }
     }
 }

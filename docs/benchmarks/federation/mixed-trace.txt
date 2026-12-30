@@ -1,0 +1,25 @@
+2026-12-28T08:16:32.024874Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"too_many_internal_resets", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:16:32.024906Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:16:32.025013Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=35143 kind=502 failure="upstream_transport"
+2026-12-28T08:16:32.025024Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=35149 kind=502 failure="upstream_transport"
+2026-12-28T08:16:32.025071Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=35147 kind=502 failure="upstream_transport"
+2026-12-28T08:16:32.025266Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=35145 kind=502 failure="upstream_transport"
+2026-12-28T08:16:32.025293Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=35150 kind=502 failure="upstream_transport"
+
+thread 'main' (1030010) panicked at src/core/examples/federation_bench.rs:251:17:
+502 Bad Gateway {"error":{"message":"upstream or gateway failure","type":"gateway_error"}}
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED trial=2 mode=cli-tls case=small c=16
+2026-12-28T08:16:33.464257Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"too_many_internal_resets", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:16:33.464306Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; connection error error=GoAway(b"", ENHANCE_YOUR_CALM, Library)
+2026-12-28T08:16:33.464541Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=38132 kind=502 failure="upstream_transport"
+2026-12-28T08:16:33.464560Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=38134 kind=502 failure="upstream_transport"
+2026-12-28T08:16:33.464587Z  WARN restai_gateway_runtime::gateway::engine: request rejected or upstream failed request_id=38133 kind=502 failure="upstream_transport"
+
+thread 'main' (1030153) panicked at src/core/examples/federation_bench.rs:254:53:
+called `Result::unwrap()` on an `Err` value: reqwest::Error { kind: Decode, source: reqwest::Error { kind: Body, source: hyper::Error(Body, Custom { kind: UnexpectedEof, error: IncompleteBody }) } }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED trial=2 mode=cli-tls case=big c=8
+2026-12-28T08:16:34.071937Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; IO error error=UnexpectedEof
+2026-12-28T08:16:34.072376Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; IO error error=UnexpectedEof
+2026-12-28T08:16:34.072406Z DEBUG Connection{peer=Client}: h2::proto::connection: Connection::poll; IO error error=UnexpectedEof

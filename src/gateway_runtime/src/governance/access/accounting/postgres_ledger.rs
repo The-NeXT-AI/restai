@@ -321,3 +321,37 @@ fn remote_ledger_requires_verified_tls_without_echoing_secrets() {
     assert!(err.contains("verify-full"));
     assert!(!err.contains("private"));
 }
+
+#[test]
+#[ignore = "requires isolated RESTAI_LEDGER_TEST_URL"]
+fn smaller_refill_after_failed_lease_uses_remaining_balance() {
+    let mut db = TestDb::create();
+    let a = Accounting::start_with(&limited(), db.db.clone()).unwrap();
+    let mut r = a.reserve(0, 40 * QUANTUM, 1).unwrap();
+    r.dispatched();
+    r.final_usage(
+        TokenCounts {
+            input: Some(1),
+            output: Some(0),
+            ..Default::default()
+        },
+        40 * QUANTUM,
+    )
+    .unwrap();
+    drop(r);
+    until(|| a.status().pending == 0);
+    assert!(a.reserve(0, 70 * QUANTUM, 1).is_err());
+    until(|| {
+        matches!(
+            a.reserve(0, 70 * QUANTUM, 1),
+            Err(Rejection::InsufficientBalance)
+        )
+    });
+    until(|| match a.reserve(0, 20 * QUANTUM, 1) {
+        Ok(_) => true,
+        Err(Rejection::GrantNotReady) => false,
+        Err(e) => panic!("unexpected rejection: {e:?}"),
+    });
+    stop(&a);
+    assert_eq!(db.balances(), (40, 0, 60, 2));
+}

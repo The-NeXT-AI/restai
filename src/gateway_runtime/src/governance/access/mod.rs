@@ -977,11 +977,7 @@ impl Ticket {
                     "provider violated funded token upper bound".into(),
                 ));
             }
-            if r.provider_details.as_ref().is_some_and(|d| d.invalid)
-                && self
-                    .reservation
-                    .as_ref()
-                    .is_some_and(Reservation::reconciliation_bound)
+            if self.reservation.is_some() && r.provider_details.as_ref().is_some_and(|d| d.invalid)
             {
                 // Invalid progress cannot raise the lower bound of a later receipt.
                 self.invalidate_usage();
