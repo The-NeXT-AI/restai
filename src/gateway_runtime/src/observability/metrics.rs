@@ -417,6 +417,9 @@ impl Observation {
                 byok: false,
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                cache_write_5m_tokens: None,
+                cache_write_1h_tokens: None,
+                reasoning_tokens: None,
                 billing_preview: None,
                 estimated_cost: None,
                 cost_currency: None,
@@ -490,6 +493,9 @@ impl Observation {
         self.report.output_tokens = record.output_tokens;
         self.report.cached_input_tokens = record.cached_input_tokens;
         self.report.cache_creation_input_tokens = record.cache_creation_input_tokens;
+        self.report.cache_write_5m_tokens = record.cache_write_tokens(300);
+        self.report.cache_write_1h_tokens = record.cache_write_tokens(3600);
+        self.report.reasoning_tokens = record.reasoning_tokens();
     }
     pub(crate) fn error(&mut self, e: &Error) {
         self.report.status = e.status().as_u16();

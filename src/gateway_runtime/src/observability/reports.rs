@@ -35,6 +35,12 @@ pub struct RequestReport {
     pub byok: bool,
     pub cached_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_5m_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
     /// Decimal display estimate from configured prices, never a provider settlement.
     pub estimated_cost: Option<String>,
     pub cost_currency: Option<String>,

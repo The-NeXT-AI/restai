@@ -370,6 +370,7 @@ struct Lifecycle {
     manual_channel: Option<String>,
     routing_identity: Option<(u64, u64)>,
     credentials: Option<crate::routing::CredentialOrder>,
+    credential_attempts: Option<crate::routing::CredentialAttempts>,
     server_tool_resources: Option<Box<server_tools::RunResources>>,
     access: Option<RequestTicket>,
     observation: Option<crate::telemetry::Observation>,
@@ -1889,6 +1890,10 @@ impl PreparedGateway {
             server_tool_run: false,
             manual_channel,
             routing_identity,
+            credential_attempts: req
+                .extensions()
+                .get::<crate::routing::CredentialAttempts>()
+                .cloned(),
             credentials: req
                 .extensions()
                 .get::<crate::routing::CredentialOrder>()

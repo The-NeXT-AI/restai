@@ -14,6 +14,13 @@ pub(super) fn usage(b: &mut BillingRecord, v: Ref<'_>) -> Result<()> {
         let cached = crate::billing::count(u.at("input_tokens_details"), "cached_tokens")?;
         let created = crate::billing::count(u.at("input_tokens_details"), "cache_write_tokens")?;
         b.check_keys(v, &["usage"]);
+        if let Some(n) = u
+            .at("output_tokens_details")
+            .at("reasoning_tokens")
+            .as_u64()
+        {
+            b.details().reasoning_tokens = Some(n);
+        }
         b.check_keys(
             u,
             &[

@@ -8,6 +8,13 @@ pub(crate) fn observe_ref(previous: &mut BillingRecord, v: crate::json::Ref<'_>)
     let usage = v.at("usage");
     if !usage.is_null() {
         previous.check_keys(v, &["usage"]);
+        if let Some(n) = usage
+            .at("completion_tokens_details")
+            .at("reasoning_tokens")
+            .as_u64()
+        {
+            previous.details().reasoning_tokens = Some(n);
+        }
         previous.check_keys(
             usage,
             &[
@@ -134,6 +141,15 @@ mod tests {
             let mut expected = seed;
             observe(&mut actual, raw.as_bytes()).unwrap();
             crate::json::with_slice(raw.as_bytes(), |v| legacy(&mut expected, v)).unwrap();
+            // The new reasoning breakdown is additional to the legacy fields.
+            let event: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let reasoning = event
+                .pointer("/usage/completion_tokens_details/reasoning_tokens")
+                .and_then(serde_json::Value::as_u64);
+            assert_eq!(actual.reasoning_tokens(), reasoning);
+            if reasoning.is_some() {
+                expected.details().reasoning_tokens = reasoning;
+            }
             assert_eq!(actual, expected, "{raw}");
         }
     }

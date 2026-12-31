@@ -3,6 +3,8 @@ mod binding;
 pub mod binding_cache;
 mod binding_store;
 mod config;
+mod credentials;
+pub use credentials::{CredentialAttempt, CredentialAttempts, CredentialRank};
 mod execution;
 mod policy;
 mod selector;

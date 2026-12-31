@@ -33,6 +33,9 @@ pub struct CacheWriteUse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProviderDetails {
+    /// Already included in output_tokens, never added a second time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
     pub writes: Option<[CacheWriteUse; 2]>,
     pub cache_hit: Option<u64>,
     pub cache_miss: Option<u64>,
@@ -141,6 +144,25 @@ impl BillingRecord {
         ]
         .into_iter()
         .any(|(old, new)| old.zip(new).is_some_and(|(a, b)| b < a))
+    }
+    pub fn cache_write_tokens(&self, ttl_seconds: u64) -> Option<u64> {
+        let provider = self
+            .provider_details
+            .as_deref()
+            .filter(|d| !d.invalid)
+            .and_then(|d| d.writes.as_ref());
+        self.cache_write_ttls
+            .as_deref()
+            .or_else(|| provider.map(|w| w.as_slice()))?
+            .iter()
+            .find(|w| w.ttl_seconds == ttl_seconds)
+            .map(|w| w.tokens)
+    }
+    pub fn reasoning_tokens(&self) -> Option<u64> {
+        self.provider_details
+            .as_ref()?
+            .reasoning_tokens
+            .filter(|v| self.output_tokens.is_none_or(|n| *v <= n))
     }
     pub fn total_tokens(&self) -> Option<u64> {
         self.input_tokens?.checked_add(self.output_tokens?)

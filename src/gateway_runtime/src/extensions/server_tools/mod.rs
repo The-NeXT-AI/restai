@@ -4,6 +4,7 @@ mod content;
 pub(crate) mod conversation;
 pub(crate) mod limits;
 mod mcp;
+pub use mcp::{ClientSession, ClientTransport};
 mod network;
 mod schema;
 use crate::{

@@ -238,6 +238,13 @@ pub trait HttpPolicy: Send + Sync {
     /// is the configured deployment, after admission and circuit checks.
     fn upstream_deployment(&self, _deployment: &str) {}
 
+    /// For shared static credential pools only. A 401/403 then counts as a
+    /// deployment failure under its configured threshold and cooldown.
+    /// Leave disabled when rejection can depend on the end user.
+    fn credential_auth_failures(&self) -> bool {
+        false
+    }
+
     /// Prepare a routed request with its actual deployment and endpoint.
     /// The URL includes the configured query and must be treated as sensitive.
     /// Overrides must preserve wire model and stream semantics.

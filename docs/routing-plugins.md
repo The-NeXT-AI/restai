@@ -189,3 +189,13 @@ When an embedded host enables `binding.host_managed_identity`, it must supply a 
 `RoutingIdentity` extension for bound routes even with shared gateway API key authentication.
 An authenticated access or portal identity still takes precedence. Missing host identity
 fails closed so clients cannot share the binding of the internal gateway token.
+
+## v0.5.0 宿主集成
+
+静态凭据池使用 `CredentialOrder::ranked` 对已授权的候选排序，输入为逻辑部署 ID、优先级、使用率和权重。优先级越小越靠前，同级先按使用率升序、再按权重降序，完全相同时保留输入顺序。只有最高优先级的全部候选都达到宿主指定的阈值，才优先按使用率排序。排序不会跳过部署准入、同端点重放校验和熔断检查。
+
+在每个请求的扩展里传入一份新的 `CredentialAttempts::default().clone()`，保留原句柄，在 `handle` 返回后用 `take()` 取出尝试的部署和 HTTP 状态。没有状态表示传输错误。跳过的部署不产生记录。共享静态密钥可通过 `HttpPolicy::credential_auth_failures` 将 401 和 403 纳入部署原有的失败阈值、冷却和半开探测，默认关闭。用户独立授权、签名或 BYOK 不应启用这一选项。
+
+`RequestReport` 增加可选的 `reasoning_tokens`、`cache_write_5m_tokens`、`cache_write_1h_tokens`。这些细项已包含在对应的总数中。只有 `usage_complete` 为真时才把完整用量用作最终统计。缺失细项保持未知。
+
+嵌入方可以实现 `server_tools::ClientTransport`，把已授权的双向传输交给 `ClientSession::connect`，由 RestAI 管理 JSON-RPC 初始化、分页、工具名称检查和调用。传输方负责进程、网络权限、认证和截止时间。中断时丢弃会话，禁止自动重放工具调用。此接口不会放宽网关内置 HTTP MCP 的显式白名单、只读授权和网络约束。

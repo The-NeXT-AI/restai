@@ -515,6 +515,7 @@ mod tests {
             manual_channel: None,
             routing_identity: None,
             credentials: None,
+            credential_attempts: None,
             server_tool_resources: None,
             access: None,
             observation: None,

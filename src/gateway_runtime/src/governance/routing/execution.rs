@@ -397,6 +397,9 @@ impl Lease {
         self.dispatched = true;
         self.state.dispatched.fetch_add(1, Relaxed);
     }
+    pub(crate) fn credential_rejected(&mut self) {
+        self.outcome = Some(false);
+    }
     pub(crate) fn rejected(
         &mut self,
         status: http::StatusCode,

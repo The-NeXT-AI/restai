@@ -188,6 +188,11 @@ impl PreparedGateway {
                     life.access.as_mut(),
                 )
                 .await;
+            if life.credentials.is_some()
+                && let (Some(trace), Some(lease)) = (&life.credential_attempts, &life.deployment)
+            {
+                trace.push(lease.id(), outcome.as_ref().ok().map(|r| r.status()));
+            }
             drop(retry_permit.take());
             let mut response = match outcome {
                 Ok(response) => response,
@@ -233,7 +238,17 @@ impl PreparedGateway {
             let retry_after = response.headers().get(header::RETRY_AFTER);
             let provider_delay = crate::config::inference_retry::retry_after(retry_after);
             if let Some(d) = &mut life.deployment {
-                d.rejected(response.status(), retry_after);
+                if life.credentials.is_some()
+                    && matches!(response.status().as_u16(), 401 | 403)
+                    && route
+                        .http_policy
+                        .as_ref()
+                        .is_some_and(|p| p.credential_auth_failures())
+                {
+                    d.credential_rejected();
+                } else {
+                    d.rejected(response.status(), retry_after);
+                }
             }
             let changes = exchange
                 .as_ref()

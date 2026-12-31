@@ -46,6 +46,9 @@ pub(crate) fn observe_ref(previous: &mut BillingRecord, v: Ref<'_>) -> Result<()
     let usage = v.at("usageMetadata");
     if !usage.is_null() {
         previous.check_keys(v, &["usageMetadata"]);
+        if let Some(n) = usage.at("thoughtsTokenCount").as_u64() {
+            previous.details().reasoning_tokens = Some(n);
+        }
         previous.check_keys(
             usage,
             &[

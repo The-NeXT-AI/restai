@@ -446,45 +446,7 @@ impl Session {
         Ok(directory.entries.clone())
     }
     async fn list_uncached(&self) -> Result<Vec<Value>> {
-        let mut all = Vec::new();
-        let mut cursor = None;
-        let mut cursors = HashSet::new();
-        let mut bytes = 0usize;
-        for _ in 0..32 {
-            let params = cursor
-                .as_ref()
-                .map_or_else(|| json!({}), |c| json!({"cursor":c}));
-            let r = self
-                .rpc("tools/list", params, &[], CATALOGUE_LIMIT)
-                .await?
-                .result()?;
-            bytes = bytes
-                .checked_add(crate::json::to_vec(&r)?.len())
-                .ok_or(Error::UpstreamLimit("MCP catalogue bytes"))?;
-            if bytes > CATALOGUE_LIMIT {
-                return Err(Error::UpstreamLimit("MCP catalogue bytes"));
-            }
-            for t in r
-                .get("tools")
-                .and_then(Value::as_array)
-                .ok_or_else(protocol)?
-            {
-                if all.len() >= 256 {
-                    return Err(Error::UpstreamLimit("MCP tools count"));
-                }
-                all.push(t.clone());
-            }
-            match r.get("nextCursor") {
-                None | Some(Value::Null) => return Ok(all),
-                Some(Value::String(c))
-                    if !c.is_empty() && c.len() <= 4096 && cursors.insert(c.clone()) =>
-                {
-                    cursor = Some(c.clone())
-                }
-                _ => return Err(protocol()),
-            }
-        }
-        Err(Error::UpstreamLimit("MCP pagination"))
+        catalogue(&mut { self }).await
     }
     pub async fn call(
         &self,
@@ -614,5 +576,183 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+
+// Native read-only tools and trusted embed transports share one bounded
+// catalogue implementation, including cursor and aggregate byte limits.
+trait Pages: Send {
+    fn list_page(&mut self, params: Value) -> futures_util::future::BoxFuture<'_, Result<Value>>;
+}
+impl Pages for &Session {
+    fn list_page(&mut self, params: Value) -> futures_util::future::BoxFuture<'_, Result<Value>> {
+        Box::pin(async move {
+            self.rpc("tools/list", params, &[], CATALOGUE_LIMIT)
+                .await?
+                .result()
+        })
+    }
+}
+impl<T: ClientTransport> Pages for ClientSession<T> {
+    fn list_page(&mut self, params: Value) -> futures_util::future::BoxFuture<'_, Result<Value>> {
+        Box::pin(self.rpc("tools/list", params))
+    }
+}
+async fn catalogue(page: &mut dyn Pages) -> Result<Vec<Value>> {
+    let mut all = Vec::new();
+    let mut cursor = None;
+    let mut cursors = HashSet::new();
+    let mut bytes = 0usize;
+    for _ in 0..32 {
+        let params = cursor
+            .as_ref()
+            .map_or_else(|| json!({}), |c| json!({"cursor":c}));
+        let r = page.list_page(params).await?;
+        bytes = bytes
+            .checked_add(crate::json::to_vec(&r)?.len())
+            .ok_or(Error::UpstreamLimit("MCP catalogue bytes"))?;
+        if bytes > CATALOGUE_LIMIT {
+            return Err(Error::UpstreamLimit("MCP catalogue bytes"));
+        }
+        for t in r
+            .get("tools")
+            .and_then(Value::as_array)
+            .ok_or_else(protocol)?
+        {
+            if all.len() >= 256 {
+                return Err(Error::UpstreamLimit("MCP tools count"));
+            }
+            all.push(t.clone());
+        }
+        match r.get("nextCursor") {
+            None | Some(Value::Null) => return Ok(all),
+            Some(Value::String(c))
+                if !c.is_empty() && c.len() <= 4096 && cursors.insert(c.clone()) =>
+            {
+                cursor = Some(c.clone())
+            }
+            _ => return Err(protocol()),
+        }
+    }
+    Err(Error::UpstreamLimit("MCP pagination"))
+}
+
+/// A transport selected by an embedding application. The host owns grants,
+/// process creation, credentials, cancellation and network policy. This API
+/// never enables new transports in the gateway's server_tools configuration.
+pub trait ClientTransport: Send {
+    fn exchange<'a>(
+        &'a mut self,
+        message: &'a Value,
+    ) -> futures_util::future::BoxFuture<'a, Result<Value>>;
+    fn negotiated(&mut self, _version: &str) {}
+}
+
+/// An initialized host transport. Drop the session on error or cancellation.
+/// Commands are never replayed. Only advertised tool names may be called.
+pub struct ClientSession<T> {
+    transport: T,
+    seq: u64,
+    tools: Vec<Value>,
+}
+impl<T: ClientTransport> ClientSession<T> {
+    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        let mut message = json!({"jsonrpc":"2.0","method":method,"params":params});
+        let notify = method.starts_with("notifications/");
+        if !notify {
+            self.seq = self.seq.checked_add(1).ok_or_else(protocol)?;
+            message["id"] = json!(self.seq);
+        }
+        let reply = self.transport.exchange(&message).await?;
+        if notify {
+            return Ok(Value::Null);
+        }
+        validate_envelope(&reply, self.seq)?;
+        Reply {
+            value: Some(reply),
+            status: StatusCode::OK,
+            session: None,
+        }
+        .result()
+    }
+    pub async fn connect(transport: T, version: &str, client_name: &str) -> Result<Self> {
+        let mut session = Self {
+            transport,
+            seq: 0,
+            tools: Vec::new(),
+        };
+        let init = session
+            .rpc(
+                "initialize",
+                json!({"protocolVersion":version,"capabilities":{},
+            "clientInfo":{"name":client_name,"version":env!("CARGO_PKG_VERSION")}}),
+            )
+            .await?;
+        let version = init["protocolVersion"]
+            .as_str()
+            .filter(|v| !v.is_empty() && v.len() <= 64 && v.bytes().all(|c| c.is_ascii_graphic()))
+            .ok_or_else(protocol)?;
+        session.transport.negotiated(version);
+        session.rpc("notifications/initialized", json!({})).await?;
+        session.tools = catalogue(&mut session).await?;
+        Ok(session)
+    }
+    pub fn tools(&self) -> &[Value] {
+        &self.tools
+    }
+    pub fn into_transport(self) -> T {
+        self.transport
+    }
+    pub async fn call(&mut self, name: &str, args: Value) -> Result<Value> {
+        if !args.is_object() || !self.tools.iter().any(|t| t["name"].as_str() == Some(name)) {
+            return Err(Error::Invalid(
+                "unknown MCP tool or invalid arguments".into(),
+            ));
+        }
+        self.rpc("tools/call", json!({"name":name,"arguments":args}))
+            .await
+    }
+}
+
+#[cfg(test)]
+mod host_transport_tests {
+    use super::*;
+    struct Mock(bool);
+    impl ClientTransport for Mock {
+        fn exchange<'a>(
+            &'a mut self,
+            m: &'a Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                let result = match m["method"].as_str().unwrap() {
+                    "initialize" => json!({"protocolVersion":"2025-06-18"}),
+                    "notifications/initialized" => {
+                        assert!(m["id"].is_null());
+                        return Ok(Value::Null);
+                    }
+                    "tools/list" if self.0 || m["params"]["cursor"].is_null() => {
+                        json!({"tools":[],"nextCursor":"next"})
+                    }
+                    "tools/list" => json!({"tools":[{"name":"echo"}]}),
+                    "tools/call" => json!({"content":[]}),
+                    _ => panic!(),
+                };
+                Ok(json!({"jsonrpc":"2.0","id":m["id"],"result":result}))
+            })
+        }
+    }
+    #[tokio::test]
+    async fn catalogue_and_call_are_bounded() {
+        assert!(
+            ClientSession::connect(Mock(true), "2025-06-18", "host")
+                .await
+                .is_err()
+        );
+        let mut client = ClientSession::connect(Mock(false), "2025-06-18", "host")
+            .await
+            .unwrap();
+        assert_eq!(client.tools().len(), 1);
+        assert!(client.call("other", json!({})).await.is_err());
+        assert!(client.call("echo", json!({})).await.is_ok());
     }
 }

@@ -648,3 +648,97 @@ async fn final_json_shares_js_state_and_rejects_before_dispatch() {
     assert_eq!(read(&g).await, "hello");
     g.control().shutdown(Duration::from_secs(1)).await;
 }
+#[tokio::test]
+async fn credential_rejections_use_the_existing_deployment_circuit() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let same = mock(move |r| {
+        let key = r.headers()["authorization"].to_str().unwrap().to_owned();
+        seen.lock().unwrap().push(key.clone());
+        async move {
+            if key == "Bearer canary" {
+                Response::builder()
+                    .status(401)
+                    .body(json_body(json!({})))
+                    .unwrap()
+            } else {
+                ok("rotated")
+            }
+        }
+    })
+    .await;
+    let other = upstream("never").await;
+    let mut c = config(&same, &same, &other);
+    c.routing.policies.clear();
+    c.routing.models[0].strategy = "priority".into();
+    let mut secrets = MapSecrets(Default::default());
+    for d in &mut c.routing.deployments {
+        secrets.0.insert(d.id.clone(), d.id.clone());
+        d.api_key_env = Some(d.id.clone());
+    }
+    struct Auth;
+    impl plugin::HttpPolicy for Auth {
+        fn credential_auth_failures(&self) -> bool {
+            true
+        }
+        fn allow_deployment_replay(&self) -> bool {
+            true
+        }
+    }
+    let mut registry = plugin::Registry::builtins();
+    registry
+        .register_http_policy(&c.routes[0].path, Arc::new(Auth))
+        .unwrap();
+    for d in &mut c.routing.deployments {
+        d.failure_threshold = 1;
+        d.cooldown_ms = 60_000;
+    }
+    let g = builder(c, registry)
+        .secrets(Arc::new(secrets))
+        .build()
+        .await
+        .unwrap();
+    let request = |ids: &[&str], rotate| {
+        let mut req = request_chat();
+        req.extensions_mut().insert(CredentialOrder {
+            deployments: ids.iter().map(|id| id.to_string()).collect(),
+            rotate,
+        });
+        req
+    };
+
+    for expected in [vec![401, 200], vec![200]] {
+        let attempts = CredentialAttempts::default();
+        let mut r = request(&["canary", "stable"], true);
+        r.extensions_mut().insert(attempts.clone());
+        let reply = g.handle(r).await;
+        assert_eq!(reply.status(), 200);
+        assert!(text(reply).await.contains("rotated"));
+        assert_eq!(
+            attempts
+                .take()
+                .iter()
+                .map(|a| a.status.unwrap().as_u16())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["Bearer canary", "Bearer stable", "Bearer stable"]
+    );
+}
+#[test]
+fn normalized_usage_includes_cache_tiers_and_reasoning() {
+    let mut b = billing_sdk::BillingRecord::default();
+    b.observe("openai",br#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":3}}}"#).unwrap();
+    assert_eq!(b.reasoning_tokens(), Some(3));
+    assert_eq!(b.total_tokens(), Some(15));
+    #[cfg(feature = "protocol-anthropic")]
+    {
+        let mut b = billing_sdk::BillingRecord::default();
+        b.observe("anthropic",br#"{"usage":{"input_tokens":1,"cache_creation_input_tokens":6,"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":4}}}"#).unwrap();
+        assert_eq!(b.cache_write_tokens(300), Some(2));
+        assert_eq!(b.cache_write_tokens(3600), Some(4));
+    }
+}
