@@ -4,6 +4,14 @@
 
 **插件决定哪些请求走哪些部署、先后顺序及允许的回退范围。网关逐项校验并执行。** 普通路由无需加载插件。第 1 节演示兼容接口，第 2 节起使用分层调度插件。
 
+## 在同一条本地推理路由上组合插件
+
+`restai.tiered_v1` 支持 `model = "*"`，精确匹配优先。省略部署的 `model` 会转发请求模型。`PolicyScope.model` 是配置选择器，`PlanInput.model`、软亲和和观察事件使用本次实际请求的模型。候选可使用不同推理协议，插件看到的是经过授权的候选及其上游协议。计量身份必须一致。
+
+执行顺序为请求过滤、流量决策、部署准入、协议转换、`HttpPolicy::prepare_deployment`、实际发送和响应过滤。宿主可在 `prepare_deployment` 使用选中部署的 ID 与 URL 准备鉴权。默认调用原有的 `prepare_inference`。URL 可含敏感查询参数，不应写入日志。发送前的 `upstream_deployment` 报告实际部署 ID，宿主无需从鉴权头反推选中项。
+
+切换额度域会重用已编码的正文和 HTTP 策略的改写结果。仅当整个组可以安全重放这些内容时，宿主才可让 `allow_deployment_replay` 返回 `true`。每个目标仍使用其配置的静态密钥。临时签名、限定目标的授权头或一次性票据应保留默认值。分层策略仍不适用于联邦转发、内置工具循环、请求字段规则、独立资源操作及 WebSocket 会话。
+
 ## 1. 当前就能运行的 Rust 灰度插件
 
 [可运行的集成测试](../src/embed/tests/routing_plugin.rs) 在两个本地 mock 之间分流。宿主通过 `Registry::register_strategy` 注册工厂，构建时传入 `EmbeddedGateway::builder(config).registry(registry)`。策略按下面的现有配置生效，两个部署和入口的完整定义见测试。
@@ -31,7 +39,7 @@ cargo test --locked --offline -p restai-embed --features protocol-openai --test 
 |---|---|
 | [DeploymentSelector](../src/gateway_runtime/src/governance/routing/selector.rs) | 接收全组信息，返回起点，随后环扫。只作旧接口兼容，不适合限制候选或处理权限敏感数据 |
 | [RoutingStrategyFactory / RoutingStrategy](../src/gateway_runtime/src/governance/routing/policy.rs) | `prepare(options)` 构造策略，`rank` 对通过 eligible 的候选输出有序子集。索引是过滤后数组中的位置。手动渠道、强绑定命中不调用 rank。原接口没有显式拒绝语义或结果回调 |
-| [Registry](../src/gateway_runtime/src/extensions/plugin.rs) 与 [QuickJS](../src/gateway_runtime/src/extensions/javascript/mod.rs) | Rust 策略需要宿主编译注册。现有 JS 脚本只能注册协议或过滤器，单独写 selector 名称无法在原版 CLI 中安装一个调度脚本 |
+| [Registry](../src/gateway_runtime/src/extensions/plugin.rs) 与 [QuickJS](../src/gateway_runtime/src/extensions/javascript/mod.rs) | Rust 策略需要宿主编译注册。使用 `javascript.routing` 注册独立流量脚本，再在分层策略中声明可用能力 |
 
 [LiteLLM 的自定义路由](https://docs.litellm.ai/docs/routing)提供了让应用选择部署的参考。RestAI 还需要保留发送前准入回退，适合让插件一次交出完整计划。直接改写请求的 `model` 无法表达禁用候选、回退边界和拒绝原因。
 

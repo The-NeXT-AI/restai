@@ -116,6 +116,12 @@ impl TrafficPolicy for Policy {
         self.0.1.fetch_add(1, Ordering::Relaxed);
         let index = |id| input.candidates.iter().position(|c| c.id == id).unwrap();
         match self.1.as_str() {
+            #[cfg(feature = "protocol-anthropic")]
+            "compose" => {
+                assert_eq!(input.model, "chat");
+                assert_eq!(input.candidates[index("stable")].protocol, "anthropic");
+                out.push(index("stable"))?;
+            }
             "deny" => return Ok(Decision::Reject(RejectKind::Throttled)),
             "skip" => out.push(index("backup"))?,
             "broken" => out.push(63)?,
@@ -181,7 +187,7 @@ async fn invalid_plans_and_reloads_fail_closed() {
 
 #[tokio::test]
 async fn temporary_rate_limit_switches_domains_once_and_preserves_plan() {
-    for mode in ["route", "cap"] {
+    for mode in ["route", "cap", "wildcard"] {
         let a = mock(|r| async move {
             assert_eq!(r.headers()["authorization"], "Bearer first");
             Response::builder()
@@ -203,7 +209,14 @@ async fn temporary_rate_limit_switches_domains_once_and_preserves_plan() {
         })
         .await;
         let mut c = config(&a, &b, &d);
-        let (registry, audit) = install(&mut c, mode);
+        let wildcard = mode == "wildcard";
+        if wildcard {
+            c.routing.models[0].model = "*".into();
+            for d in &mut c.routing.deployments {
+                d.model = None;
+            }
+        }
+        let (registry, audit) = install(&mut c, if wildcard { "route" } else { mode });
         c.routing.policies[0].options["on_temporary_429"] = json!("next_deployment");
         c.routing.models[0].retry =
             Some(serde_json::from_value(json!({"enabled":true,"max_retries":2})).unwrap());
@@ -231,7 +244,7 @@ async fn temporary_rate_limit_switches_domains_once_and_preserves_plan() {
             .build()
             .await
             .unwrap();
-        if mode == "route" {
+        if mode != "cap" {
             assert_eq!(read(&g).await, "independent");
         } else {
             assert_eq!(g.handle(request_chat()).await.status(), 429);
@@ -255,7 +268,15 @@ async fn temporary_rate_limit_switches_domains_once_and_preserves_plan() {
             .iter()
             .map(|e| e.stage)
             .collect::<Vec<_>>();
-        assert_eq!(stages.len(), if mode == "route" { 4 } else { 3 });
+        assert_eq!(stages.len(), if mode == "cap" { 3 } else { 4 });
+        assert!(
+            audit
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|event| event.model.as_ref() == "chat")
+        );
         assert_eq!(stages[0], TrafficStage::Decision);
         g.control().shutdown(Duration::from_secs(1)).await;
     }
@@ -345,5 +366,107 @@ async fn pure_order_policy_can_fall_back_on_execution_failure_only() {
         g.control().reload(c.clone()).await.unwrap();
         assert_eq!(g.handle(request_chat()).await.status(), 503, "{mode}");
     }
+    g.control().shutdown(Duration::from_secs(1)).await;
+}
+
+#[cfg(feature = "protocol-anthropic")]
+#[tokio::test]
+async fn wildcard_traffic_filter_conversion_and_deployment_auth_share_the_dispatch() {
+    use futures_util::future::BoxFuture;
+    struct Redact;
+    impl plugin::Module for Redact {
+        fn name(&self) -> &str {
+            "redact"
+        }
+        fn create(&self) -> Box<dyn plugin::Filter> {
+            Box::new(Redact)
+        }
+    }
+    impl plugin::Filter for Redact {
+        fn on_request(&mut self, _: &mut plugin::RequestContext, body: &mut Value) -> Result<()> {
+            body["messages"][0]["content"] = json!("redacted");
+            Ok(())
+        }
+        fn on_response(&mut self, _: &mut plugin::RequestContext, body: &mut Value) -> Result<()> {
+            body["choices"][0]["message"]["content"] = json!("restored");
+            Ok(())
+        }
+    }
+    #[derive(Default)]
+    struct Auth(Mutex<Vec<String>>);
+    impl plugin::HttpPolicy for Auth {
+        fn prepare_deployment<'a>(
+            &'a self,
+            ctx: &'a plugin::HttpContext<'_>,
+            deployment: &'a str,
+            url: &'a str,
+            _: &'a http::HeaderMap,
+            body: &'a buffer::BufferChain,
+        ) -> Option<BoxFuture<'a, Result<plugin::PreparedInference>>> {
+            assert_eq!(deployment, "stable");
+            assert_eq!(ctx.upstream_protocol, "anthropic");
+            assert!(url.ends_with("/v1/messages"));
+            Some(Box::pin(async move {
+                let bytes: Vec<_> = body.segments().flatten().copied().collect();
+                let mut value: Value = serde_json::from_slice(&bytes)?;
+                assert_eq!(value["model"], "chat");
+                assert!(value.to_string().contains("redacted"));
+                value["metadata"] = json!({"user_id":"prepared"});
+                let mut headers = http::HeaderMap::new();
+                headers.insert("x-api-key", "per-request".parse().unwrap());
+                Ok(plugin::PreparedInference {
+                    headers,
+                    body: serde_json::to_vec(&value)?.into(),
+                })
+            }))
+        }
+        fn upstream_deployment(&self, id: &str) {
+            self.0.lock().unwrap().push(id.into())
+        }
+    }
+    let a = mock(|r| async move {
+        assert_eq!(r.headers()["x-api-key"], "per-request");
+        let bytes = r.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["metadata"]["user_id"], "prepared");
+        Response::new(json_body(json!({
+            "id":"msg_one","type":"message","role":"assistant","model":"chat",
+            "content":[{"type":"text","text":"raw"}],"stop_reason":"end_turn",
+            "usage":{"input_tokens":5,"output_tokens":1}
+        })))
+    })
+    .await;
+    let unused = upstream("unused").await;
+    let mut c = config(&a, &unused, &unused);
+    c.routing.models[0].model = "*".into();
+    for d in &mut c.routing.deployments {
+        d.model = None;
+    }
+    c.routing.deployments[0].protocol = "anthropic".into();
+    c.routing.deployments[0].url = format!("{}/v1/messages", a.url);
+    c.routes[0].filters.push("redact".into());
+    let (mut registry, audit) = install(&mut c, "compose");
+    registry.register_module(Arc::new(Redact)).unwrap();
+    let auth = Arc::new(Auth::default());
+    registry
+        .register_http_policy(&c.routes[0].path, auth.clone())
+        .unwrap();
+    let g = builder(c, registry).build().await.unwrap();
+    let r = g
+        .handle(request_at(
+            "/v1/chat/completions",
+            json!({"model":"chat","max_tokens":10,"messages":[{"role":"user","content":"secret"}]}),
+        ))
+        .await;
+    let status = r.status();
+    let result = text(r).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&result).unwrap()["choices"][0]["message"]["content"],
+        "restored"
+    );
+    assert_eq!(*auth.0.lock().unwrap(), ["stable"]);
+    assert_eq!(audit.1.load(Ordering::Relaxed), 1);
+    assert_eq!(unused.accepted.load(Ordering::Relaxed), 0);
     g.control().shutdown(Duration::from_secs(1)).await;
 }

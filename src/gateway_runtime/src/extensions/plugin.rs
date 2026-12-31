@@ -212,6 +212,31 @@ pub trait InferenceObserver: Send + Sync {
 
 /// HTTP policy hooks for inference and remote token counts.
 pub trait HttpPolicy: Send + Sync {
+    /// Opt into replaying the prepared body, query and header overrides on
+    /// another deployment in a validated tiered retry group. Leave disabled
+    /// for per-target credentials, request signatures and stateful operations.
+    fn allow_deployment_replay(&self) -> bool {
+        false
+    }
+
+    /// Called once per physical inference dispatch, including retries. The ID
+    /// is the configured deployment, after admission and circuit checks.
+    fn upstream_deployment(&self, _deployment: &str) {}
+
+    /// Prepare a routed request with its actual deployment and endpoint.
+    /// The URL includes the configured query and must be treated as sensitive.
+    /// Overrides must preserve wire model and stream semantics.
+    fn prepare_deployment<'a>(
+        &'a self,
+        context: &'a HttpContext<'_>,
+        _deployment: &'a str,
+        _url: &'a str,
+        client_headers: &'a HeaderMap,
+        body: &'a crate::buffer::BufferChain,
+    ) -> Option<BoxFuture<'a, Result<PreparedInference>>> {
+        self.prepare_inference(context, client_headers, body)
+    }
+
     /// Observe each client inference attempt or outbound WebSocket handshake
     /// after authentication, header filtering and per-request overrides.
     /// Both maps may contain credentials. Never log or retain sensitive values.

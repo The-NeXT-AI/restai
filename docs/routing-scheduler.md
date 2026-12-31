@@ -8,11 +8,11 @@
 
 | 入口 | 运行规则 |
 |---|---|
-| 本地配置 | 在第 3 节的 options 下指定 1–8 层，每组最多 64 个部署。仅支持同协议、固定上游模型、相同计量身份的 OpenAI Chat Completions 和 Anthropic Messages。静态凭据支持 JSON 和 SSE |
+| 本地配置 | 在第 3 节的 options 下指定 1–8 层，每组最多 64 个部署。本地推理支持跨协议、注册的编解码器、请求与响应过滤器、HTTP 策略、静态密钥或宿主动态鉴权。模型可写为 `*`，部署省略 `model` 时沿用请求模型。同组计量身份仍需一致 |
 | Rust / QuickJS | 参见[插件契约](routing-plugins.md)。启用插件后仅在插件批准的候选中逐层准入 |
 | 软亲和 | 设置 `routing.policies.options.affinity_ttl_secs` 为 1–86400。embed 宿主注入可信 `HostContext.metadata["routing_session"]` 字符串和已认证身份（access 或 `RoutingIdentity`）。成功后在实例共享的 8192 项 LRU 内记录目标，TTL 自上次成功起算。缺失身份、空会话或超过 256 字节时不生效。不读取客户端自报的 HTTP 头 |
-| Portal | 目录的 `models[].routing.strategy` 使用 `restai.tiered_v1`，在 `upstreams` 之外增加 `tiers`，成员用目录上游模型 ID。最多 16 个上游，按入口过滤后生成内部部署 ID。限定上述同协议入口，不允许拼接 sticky、BYOK、远程脚本或跨账户重试。先升级节点再下发 |
-| 跨部署重试 | 默认关闭。仅当供应商确认临时 429 未开始生成，并且管理员确认各 quota 属于独立额度域时，才将 `routing.policies.options.on_temporary_429` 设为 `"next_deployment"` 并配置模型 `retry = { enabled = true, max_retries = 1 }`。同账户部署必须共用显式 quota。至少两个域、相同真实模型、无 access 或 Portal。不会凭不同 URL 推断独立性 |
+| Portal | 目录的 `models[].routing.strategy` 使用 `restai.tiered_v1`，在 `upstreams` 之外增加 `tiers`，成员用目录上游模型 ID。最多 16 个上游，按入口过滤后生成内部部署 ID。限定同协议 OpenAI Chat 或 Anthropic Messages 入口，不允许拼接 sticky、BYOK、远程脚本或跨账户重试。先升级节点再下发 |
+| 跨部署重试 | 默认关闭。仅当供应商确认临时 429 未开始生成，并且管理员确认各 quota 属于独立额度域时，才将 `routing.policies.options.on_temporary_429` 设为 `"next_deployment"` 并配置模型 `retry = { enabled = true, max_retries = 1 }`。同账户部署必须共用显式 quota。至少两个域、相同上游协议与真实模型、无 access、Portal 或 BYOK。绑定 HTTP 策略时须显式允许重放。不会凭不同 URL 推断独立性 |
 | 指标 | 在原有 metrics 入口查看 `restai_routing_decisions_total`、`restai_routing_skips_total`、`restai_routing_attempts_total`、`restai_routing_duration_micros_total`、`restai_routing_plugin_errors_total`、`restai_routing_plugin_fallbacks_total` 和 `restai_routing_feedback_dropped_total` |
 
 分层策略的实现位于 [tiered.rs](../src/gateway_runtime/src/governance/routing/tiered.rs)。多机一致性、按真实首 token 延迟或预测费用自动排序仍属后续评估项。下文保留调研、算法依据和发布建议，指标以本节实际名称为准。

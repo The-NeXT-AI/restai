@@ -82,19 +82,28 @@ pub(crate) fn validate(
         .iter()
         .find(|route| route.path == m.path)
         .ok_or_else(|| bad("unknown path"))?;
-    if !matches!(route.client_protocol.as_str(), "openai" | "anthropic")
+    // Use the same codec checks as the inference engine. Operation routes,
+    // sockets and stateful interaction handles have separate ownership rules.
+    let inference = |name: &str| -> Result<bool> {
+        let adapter = r.adapter(name)?;
+        Ok(adapter.operation().is_none()
+            && adapter.websocket_protocol().is_none()
+            && name != "gemini-interactions")
+    };
+    if !inference(&route.client_protocol)?
         || route.byok
         || (route.portal_models && !c.portal_catalog_applied)
-        || !route.filters.is_empty()
-        || m.model == "*"
         || c.request_fields.contains_key(&m.path)
-        || r.http_policy(&m.path).is_some()
         || r.server_tools()
             .is_some_and(|tools| tools.routes.iter().any(|t| t.path == m.path))
-        || (c.federation.is_some() && m.path == crate::config::federation::CHAT)
+        || (c.federation.is_some()
+            && matches!(
+                m.path.as_str(),
+                crate::config::federation::CHAT | crate::config::federation::RESPONSES
+            ))
     {
         return Err(bad(
-            "requires an explicit, stateless, local chat route without hooks",
+            "requires a local inference route without server tools or field rules",
         ));
     }
     let (options, _) = parse(r, m, opts)?;
@@ -109,8 +118,18 @@ pub(crate) fn validate(
             "cross-deployment retry cannot transfer accounting tickets",
         ));
     }
+    // A retry reuses fully encoded bytes. An arbitrary HTTP policy may have
+    // signed them or attached a bearer scoped to exactly one deployment.
+    if cross
+        && r.http_policy(&m.path)
+            .is_some_and(|p| !p.allow_deployment_replay())
+    {
+        return Err(bad(
+            "cross-deployment retry requires a replay-safe HTTP policy",
+        ));
+    }
     let mut meter = None;
-    let mut model = None;
+    let mut encoding = None;
     let mut quotas = HashSet::new();
     for id in &m.deployments {
         let d = c
@@ -119,24 +138,23 @@ pub(crate) fn validate(
             .iter()
             .find(|d| d.id == *id)
             .ok_or_else(|| bad("unknown deployment"))?;
-        if d.byok
-            || d.protocol != route.client_protocol
-            || d.model.is_none()
+        if !inference(&d.protocol)?
+            || d.peer_id().is_some()
+            || (d.byok && (cross || route.portal_models))
             || reqwest::Url::parse(&d.url)
                 .is_ok_and(|u| u.path().starts_with(crate::config::federation::PREFIX))
         {
-            return Err(bad("requires fixed, same-protocol static deployments"));
+            return Err(bad("incompatible tiered deployment or credential scope"));
         }
         let billing = d.metering_model.as_ref().or(d.model.as_ref());
-        if meter.is_some() && meter != billing {
+        if meter.replace(billing).is_some_and(|old| old != billing) {
             return Err(bad("inconsistent metering model"));
         }
-        meter = billing;
         if cross {
-            if model.is_some() && model != d.model.as_ref() {
-                return Err(bad("retry requires identical wire models"));
+            let wire = (&d.protocol, &d.model);
+            if encoding.replace(wire).is_some_and(|old| old != wire) {
+                return Err(bad("retry requires identical wire protocols and models"));
             }
-            model = d.model.as_ref();
             quotas.insert(
                 d.quota
                     .as_ref()
@@ -329,12 +347,16 @@ impl Compiled {
         value: &serde_json::Value,
     ) -> Result<Arc<Self>> {
         let (o, tiers) = parse(r, m, value)?;
-        let protocol = &c
-            .routes
+        // The planner sees the largest available budget. Dispatch still
+        // intersects the plan with the selected upstream protocol's own cap.
+        let retries = c
+            .routing
+            .deployments
             .iter()
-            .find(|route| route.path == m.path)
-            .expect("validated")
-            .client_protocol;
+            .filter(|d| m.deployments.contains(&d.id))
+            .map(|d| c.inference_retry.retry_limit(&d.protocol, m.retry))
+            .max()
+            .unwrap_or_default();
         let plugin = if let Some(p) = o.plugin {
             let scope = PolicyScope {
                 path: &m.path,
@@ -380,7 +402,7 @@ impl Compiled {
             seed: Default::default(),
             buckets: bank.buckets.clone(),
             generation: bank.generation.fetch_add(1, Relaxed),
-            max_attempts: 1 + u16::from(c.inference_retry.retry_limit(protocol, m.retry)),
+            max_attempts: 1 + u16::from(retries),
         }))
     }
 }
@@ -598,8 +620,7 @@ impl PreparedRouting {
             .identity
             .zip(req.session.filter(|s| !s.is_empty() && s.len() <= 256));
         let hash = if let Some(s) = scope {
-            c.buckets
-                .hash_one((&p.config.name, &c.path, &g.model_label, s))
+            c.buckets.hash_one((&p.config.name, &c.path, req.model, s))
         } else {
             c.seed.hash_one(run.seq)
         };
@@ -609,7 +630,7 @@ impl PreparedRouting {
             .collect::<SmallVec<[_; 64]>>();
         let input = PlanInput {
             path: &c.path,
-            model: &g.model_label,
+            model: req.model,
             bucket: (hash % 10000) as u16,
             session_bucket: scope.is_some(),
             remaining_ms: run.planning_budget().as_micros().div_ceil(1000) as u64,
@@ -708,13 +729,17 @@ impl PreparedRouting {
             .map(|((tenant, credential), id)| BindingKey {
                 tenant,
                 credential,
-                scope: c.buckets.hash_one((&c.path, &g.model_label, id)),
+                scope: c.buckets.hash_one((&c.path, req.model, id)),
             });
         let mut run = Schedule {
             session,
             compiled: c.clone(),
             metrics: self.metrics.clone(),
-            model: g.model_label.clone(),
+            model: if g.wildcard {
+                req.model.into()
+            } else {
+                g.model_label.clone()
+            },
             seq: g.sequence.fetch_add(1, Relaxed),
             start: Instant::now(),
             attempt_start: None,
@@ -764,7 +789,7 @@ impl PreparedRouting {
                 }
                 Err(e) => return Err(e),
             }
-            self.admit(g, &g.model_label, &order, req.output_cap, eligible, origin)
+            self.admit(g, req.model, &order, req.output_cap, eligible, origin)
         })();
         self.metrics
             .micros
@@ -812,7 +837,11 @@ impl PreparedRouting {
         eligible: impl Fn(usize) -> bool,
         mut origin: impl FnMut(usize) -> Result<Option<P>>,
     ) -> Result<(Selection, P)> {
-        let g = &self.groups[&index][model];
+        let g = self
+            .groups
+            .get(&index)
+            .and_then(|groups| Self::group_for(groups, model))
+            .ok_or_else(|| failure("no_retry_target"))?;
         let remaining = &mut run.remaining;
         let deployment = |i: usize| &self.deployments[g.deployments[i]];
         let previous = &deployment(run.position.expect("selected") as usize)

@@ -3104,7 +3104,11 @@ impl PreparedGateway {
             .transpose()?
             .unwrap_or_default();
         if let Some(exchange) = &exchange {
-            exchange.prepare(&mut http, &mut chain).await?;
+            let id = life.deployment.as_ref().map(|d| d.id());
+            let target = id
+                .as_deref()
+                .map(|id| (id, route.urls[usize::from(stream)].as_str()));
+            exchange.prepare(&mut http, &mut chain, target).await?;
         }
         let output_len = chain.byte_len();
         if output_len > c.max_request_bytes {
@@ -3799,6 +3803,9 @@ impl PreparedGateway {
         }
         let request = append_correlation(client, request, correlation)?;
         if let (Some(policy), Some(input)) = (&route.http_policy, client_headers) {
+            if let Some(lease) = deployment.as_ref() {
+                policy.upstream_deployment(&lease.id());
+            }
             policy.upstream_headers(input, request.headers());
         }
         // Inference may spend an unbounded time computing before the first byte.

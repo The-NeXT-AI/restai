@@ -596,6 +596,13 @@ fn tiered_retry_requires_explicit_independent_domains_and_same_encoding() {
     assert!(c.validate(&r).is_err());
     c.routing.deployments[3].quota = Some("two".into());
     c.validate(&r).unwrap();
+    struct Signed;
+    impl crate::plugin::HttpPolicy for Signed {}
+    let mut signed = r.clone();
+    signed
+        .register_http_policy("/chat", Arc::new(Signed))
+        .unwrap();
+    assert!(c.validate(&signed).is_err());
     c.routing.deployments[3].model = Some("different".into());
     assert!(c.validate(&r).is_err());
 }

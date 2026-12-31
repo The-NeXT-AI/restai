@@ -82,10 +82,15 @@ impl<'a> Exchange<'a> {
         &self,
         changes: &mut RequestChanges,
         body: &mut crate::buffer::BufferChain,
+        target: Option<(&str, &str)>,
     ) -> Result<()> {
         if let Some(plugin) = &self.route.http_policy {
-            let Some(future) = plugin.prepare_inference(&self.context, self.client_headers, body)
-            else {
+            let Some(future) = (match target {
+                Some((id, url)) => {
+                    plugin.prepare_deployment(&self.context, id, url, self.client_headers, body)
+                }
+                None => plugin.prepare_inference(&self.context, self.client_headers, body),
+            }) else {
                 return Ok(());
             };
             let prepared = future.await?;
