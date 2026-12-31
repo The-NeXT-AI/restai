@@ -1201,11 +1201,11 @@ impl PreparedRouting {
         let Some(b) = self.bindings.as_ref() else {
             return authenticated.or_else(|| host.map(|h| (h.tenant_id, h.credential_id)));
         };
-        let identity = authenticated.or(self.legacy_identity).or_else(|| {
+        let identity = authenticated.or_else(|| {
             if b.config.host_managed_identity {
                 host.map(|h| (h.tenant_id, h.credential_id))
             } else {
-                None
+                self.legacy_identity
             }
         })?;
         Some(if let Some(key) = byok {
@@ -1299,6 +1299,35 @@ impl PreparedRouting {
                 reason: "unknown_model",
                 retry_after: None,
             })?;
+        if let Some(ids) = request.order {
+            if !matches!(group.strategy, Strategy::Priority)
+                || group.scope.is_some()
+                || manual.is_some()
+                || request.manual_requested
+                || ids.is_empty()
+                || ids.len() > group.deployments.len()
+                || ids.len() > 64
+            {
+                return Err(Error::Invalid("invalid credential order".into()));
+            }
+            let mut order = super::CandidateOrder::default();
+            for id in ids {
+                let position = group
+                    .deployments
+                    .iter()
+                    .position(|d| self.deployments[*d].config.id == *id)
+                    .ok_or_else(|| Error::Invalid("credential outside model group".into()))?;
+                order.push(position)?;
+            }
+            return self.admit(
+                group,
+                model,
+                order.indices(),
+                output_cap,
+                &eligible,
+                &mut origin,
+            );
+        }
         if let Strategy::Tiered(compiled) = &group.strategy {
             if manual.is_some() || request.manual_requested {
                 return Err(Error::Invalid(

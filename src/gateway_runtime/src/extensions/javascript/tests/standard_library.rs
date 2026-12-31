@@ -6,7 +6,7 @@ fn definition(source: &str, config: ScriptConfig) -> Definition {
         config: Arc::new(config),
         program: super::super::cache::Program::prepare("restai-user", Arc::from(source)),
         prepared: Arc::default(),
-        hooks: [true, false, false, false, false, false, false],
+        hooks: [true, false, false, false, false, false, false, false],
         batch_events: false,
         batch_deltas: false,
         http: reqwest::Client::new(),

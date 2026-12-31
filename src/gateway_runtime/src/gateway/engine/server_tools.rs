@@ -383,7 +383,11 @@ impl PreparedGateway {
             }
             let wire = wire.as_mut().expect("upstream conversation");
             conversation::set_limit(wire, route.upstream.name(), cap);
-            let bytes = Bytes::from(crate::json::to_vec(wire)?);
+            let bytes = if life.filters.iter().any(|f| f.needs_upstream_json()) {
+                plugin::filter_upstream_json(&mut life.filters, &mut life.ctx, wire.clone()).await?
+            } else {
+                Bytes::from(crate::json::to_vec(wire)?)
+            };
             if bytes.len() > self.config.max_request_bytes
                 || bytes.len() > profile.max_history_bytes
             {

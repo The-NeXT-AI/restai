@@ -57,6 +57,21 @@ pub trait Filter: Send {
     fn needs_request_json(&self) -> bool {
         true
     }
+    /// Opt in to fully encoded inference JSON after HTTP preparation. This
+    /// hook uses the same per-request instance as ingress and response hooks.
+    fn needs_upstream_json(&self) -> bool {
+        false
+    }
+    fn on_upstream_request(&mut self, _ctx: &mut RequestContext, _json: &mut Value) -> Result<()> {
+        Ok(())
+    }
+    fn on_upstream_request_async<'a>(
+        &'a mut self,
+        ctx: &'a mut RequestContext,
+        input: &'a mut Value,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.on_upstream_request(ctx, input) })
+    }
     fn needs_response_json(&self) -> bool {
         true
     }
@@ -536,6 +551,40 @@ impl Registry {
         }
         Ok(())
     }
+    /// Use the same final checks for externally encoded JSON transports.
+    /// This is an independent dispatch. Normal inference uses its live filters.
+    pub async fn prepare_upstream_json(
+        &self,
+        names: &[String],
+        path: &str,
+        input: Value,
+    ) -> Result<bytes::Bytes> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static IDS: AtomicU64 = AtomicU64::new(1);
+        struct Dispatch {
+            ctx: RequestContext,
+            filters: Vec<Box<dyn Filter>>,
+        }
+        impl Drop for Dispatch {
+            fn drop(&mut self) {
+                for filter in self.filters.iter_mut().rev() {
+                    filter.on_finish(&self.ctx);
+                }
+            }
+        }
+        let mut dispatch = Dispatch {
+            ctx: RequestContext::new(IDS.fetch_add(1, Ordering::Relaxed), path.into()),
+            filters: self.filters(names)?,
+        };
+        if dispatch.filters.iter().any(|f| !f.needs_upstream_json()) {
+            return Err(Error::Config("expected upstream JSON filters".into()));
+        }
+        dispatch.ctx.state.advance(Phase::Reading)?;
+        dispatch.ctx.state.advance(Phase::Routing)?;
+        dispatch.ctx.client_model = input["model"].as_str().unwrap_or_default().into();
+        filter_upstream_json(&mut dispatch.filters, &mut dispatch.ctx, input).await
+    }
+
     pub fn filters(&self, names: &[String]) -> Result<Vec<Box<dyn Filter>>> {
         names
             .iter()
@@ -548,6 +597,61 @@ impl Registry {
             .collect()
     }
 }
+pub(crate) async fn filter_upstream_json(
+    filters: &mut [Box<dyn Filter>],
+    ctx: &mut RequestContext,
+    mut value: Value,
+) -> Result<bytes::Bytes> {
+    // These controls have already been used for routing, response framing
+    // and admission. In particular an MCP continuation has a per-round cap.
+    const CONTROLS: [&str; 7] = [
+        "/model",
+        "/stream",
+        "/max_tokens",
+        "/max_output_tokens",
+        "/max_completion_tokens",
+        "/generationConfig/maxOutputTokens",
+        "/generation_config/max_output_tokens",
+    ];
+    let mut tool_limit = value.get("max_tool_calls").cloned();
+    let original = CONTROLS.map(|p| value.pointer(p).cloned());
+    for filter in filters {
+        if !filter.needs_upstream_json() {
+            continue;
+        }
+        if filter.asynchronous() {
+            filter.on_upstream_request_async(ctx, &mut value).await?;
+        } else {
+            filter.on_upstream_request(ctx, &mut value)?;
+        }
+        // A protocol bridge may project a stricter hosted-search limit.
+        // Once present, no subsequent filter may remove or raise it.
+        if value.get("max_tool_calls") != tool_limit.as_ref() {
+            let Some(next) = value["max_tool_calls"].as_u64().filter(|n| *n > 0) else {
+                return Err(Error::Plugin("invalid tool limit".into()));
+            };
+            if tool_limit
+                .as_ref()
+                .is_some_and(|old| old.as_u64().is_none_or(|n| next > n))
+            {
+                return Err(Error::Plugin("upstream filter raised tool limit".into()));
+            }
+            tool_limit = Some(next.into());
+        }
+        if !value.is_object()
+            || CONTROLS
+                .iter()
+                .zip(&original)
+                .any(|(p, v)| value.pointer(p) != v.as_ref())
+        {
+            return Err(Error::Plugin(
+                "upstream filter changed model, stream or output limits".into(),
+            ));
+        }
+    }
+    Ok(serde_json::to_vec(&value)?.into())
+}
+
 pub use restai_kernel::events::{append_events, validate_events};
 pub fn filter_events(
     filters: &mut [Box<dyn Filter>],

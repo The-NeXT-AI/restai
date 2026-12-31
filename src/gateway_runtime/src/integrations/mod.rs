@@ -20,6 +20,17 @@ pub struct RoutingIdentity {
 }
 /// Nonblocking observation; persistence and exactly-once delivery belong to the host.
 pub trait Observer: Send + Sync {
+    /// Select a request-local sink at admission. The sink follows the full
+    /// response lifetime, including streaming after the handler has returned.
+    fn for_request(&self, _extensions: &http::Extensions) -> Option<std::sync::Arc<dyn Observer>> {
+        None
+    }
+    /// Opt into bounded per-decision and per-attempt tiered routing metadata.
+    /// Like on_report, callbacks must not block.
+    fn traffic_enabled(&self) -> bool {
+        false
+    }
+    fn on_traffic(&self, _event: &crate::routing::TrafficEvent) {}
     /// Explicit opt-in avoids constructing reports for legacy finish-only observers.
     fn reports_enabled(&self) -> bool {
         false

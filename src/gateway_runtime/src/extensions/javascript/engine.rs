@@ -37,7 +37,7 @@ pub(super) struct Definition {
     pub(super) config: Arc<ScriptConfig>,
     program: Arc<super::cache::Program>,
     prepared: Arc<std::sync::OnceLock<Prepared>>,
-    hooks: [bool; 7],
+    hooks: [bool; 8],
     batch_events: bool,
     batch_deltas: bool,
     http: reqwest::Client,
@@ -101,7 +101,7 @@ pub(super) async fn install(
             config: Arc::new(config.clone()),
             program: super::cache::Program::prepare("restai-user", source),
             prepared: Arc::default(),
-            hooks: [false; 7],
+            hooks: [false; 8],
             batch_events: false,
             batch_deltas: false,
             instances: Arc::new(Semaphore::new(config.max_instances)),
@@ -293,10 +293,10 @@ impl EngineSession {
             timeout: duration,
         })
     }
-    pub(super) async fn exports(&self, config: &ScriptConfig) -> Result<([bool; 7], bool, bool)> {
+    pub(super) async fn exports(&self, config: &ScriptConfig) -> Result<([bool; 8], bool, bool)> {
         self.context
-            .with(|ctx| -> Result<([bool; 7], bool, bool)> {
-                let mut hooks = [false; 7];
+            .with(|ctx| -> Result<([bool; 8], bool, bool)> {
+                let mut hooks = [false; 8];
                 let mut batch_events = false;
                 let mut batch_deltas = false;
                 if config.filter {
@@ -309,6 +309,7 @@ impl EngineSession {
                         "on_ws_open",
                         "on_ws_message",
                         "on_ws_close",
+                        "on_upstream_request",
                     ]
                     .iter()
                     .enumerate()
@@ -327,7 +328,15 @@ impl EngineSession {
                     }
                     batch_events = batch.is_function();
                     hooks[2] |= batch_events;
-                    if !hooks.iter().any(|x| *x) {
+                    if config.upstream_only {
+                        if !hooks[0] && !hooks[7] {
+                            return Err(Error::Config(
+                                "expected on_upstream_request or on_request".into(),
+                            ));
+                        }
+                        hooks[..7].fill(false);
+                        batch_events = false;
+                    } else if !hooks.iter().any(|x| *x) {
                         return Err(Error::Config("JS hooks export is empty".into()));
                     }
                 }
@@ -756,7 +765,7 @@ impl JsFilter {
 
 impl Filter for JsFilter {
     fn needs_websocket(&self) -> bool {
-        self.def.hooks[4..].iter().any(|v| *v)
+        self.def.hooks[4..7].iter().any(|v| *v)
     }
     fn on_ws_open_async<'a>(
         &'a mut self,
@@ -809,6 +818,24 @@ impl Filter for JsFilter {
 
     fn needs_request_json(&self) -> bool {
         self.def.hooks[0]
+    }
+    fn needs_upstream_json(&self) -> bool {
+        self.def.config.upstream_only || self.def.hooks[7]
+    }
+    fn on_upstream_request_async<'a>(
+        &'a mut self,
+        ctx: &'a mut RequestContext,
+        input: &'a mut Value,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let name = if self.def.hooks[7] {
+                "on_upstream_request"
+            } else {
+                "on_request"
+            };
+            *input = self.call_json(name, std::mem::take(input), ctx).await?;
+            Ok(())
+        })
     }
     fn needs_response_json(&self) -> bool {
         self.def.hooks[1]

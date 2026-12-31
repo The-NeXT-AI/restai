@@ -369,6 +369,7 @@ struct Lifecycle {
     server_tool_run: bool,
     manual_channel: Option<String>,
     routing_identity: Option<(u64, u64)>,
+    credentials: Option<crate::routing::CredentialOrder>,
     server_tool_resources: Option<Box<server_tools::RunResources>>,
     access: Option<RequestTicket>,
     observation: Option<crate::telemetry::Observation>,
@@ -1888,6 +1889,10 @@ impl PreparedGateway {
             server_tool_run: false,
             manual_channel,
             routing_identity,
+            credentials: req
+                .extensions()
+                .get::<crate::routing::CredentialOrder>()
+                .cloned(),
             server_tool_resources: None,
             observation: observation.take(),
             schedule: None,
@@ -2490,6 +2495,8 @@ impl PreparedGateway {
                             model,
                             output_cap,
                             identity: life.routing_identity,
+                            observer: life.observer.as_ref(),
+                            order: life.credentials.as_ref().map(|c| c.deployments.as_slice()),
                             manual: life.manual_channel.as_deref(),
                             manual_requested,
                             stream: route.config.stream.unwrap_or_else(|| {
@@ -3109,6 +3116,17 @@ impl PreparedGateway {
                 .as_deref()
                 .map(|id| (id, route.urls[usize::from(stream)].as_str()));
             exchange.prepare(&mut http, &mut chain, target).await?;
+        }
+        // The prepared bytes are checked once, before metering and dispatch.
+        // A permitted retry reuses exactly those bytes and the same decision.
+        if life.filters.iter().any(|f| f.needs_upstream_json()) {
+            if chain.byte_len() > c.max_request_bytes {
+                return Err(Error::Limit("upstream request bytes"));
+            }
+            let input = serde_json::from_reader(bytes::Buf::reader(chain))?;
+            chain = plugin::filter_upstream_json(&mut life.filters, &mut life.ctx, input)
+                .await?
+                .into();
         }
         let output_len = chain.byte_len();
         if output_len > c.max_request_bytes {

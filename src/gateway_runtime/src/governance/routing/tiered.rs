@@ -330,6 +330,7 @@ pub(super) struct Compiled {
     tiers: Vec<u8>,
     algorithms: Vec<Balance>,
     plugin: Option<Installed>,
+    policy_name: Arc<str>,
     path: String,
     cross: bool,
     affinity: Option<(Arc<Affinity>, u64)>,
@@ -397,6 +398,7 @@ impl Compiled {
             tiers,
             algorithms: o.tiers.iter().map(|t| t.balance).collect(),
             plugin,
+            policy_name: m.strategy.as_str().into(),
             path: m.path.clone(),
             cross: o.on_temporary_429 == RetryMode::NextDeployment,
             seed: Default::default(),
@@ -417,8 +419,11 @@ pub(crate) struct RoutingRequest<'a> {
     pub stream: bool,
     pub manual_requested: bool,
     pub session: Option<&'a str>,
+    pub observer: Option<&'a Arc<dyn crate::Observer>>,
+    pub order: Option<&'a [String]>,
 }
 pub(crate) struct Schedule {
+    observer: Option<Arc<dyn crate::Observer>>,
     compiled: Arc<Compiled>,
     metrics: Arc<Metrics>,
     model: Arc<str>,
@@ -448,12 +453,13 @@ impl Schedule {
         std::time::Duration::from_millis(ms).saturating_sub(self.start.elapsed())
     }
     fn event(&self, stage: TrafficStage, outcome: &'static str, at: Instant) {
-        let Some(p) = &self.compiled.plugin else {
+        let plugin = self.compiled.plugin.as_ref();
+        let feedback = plugin.and_then(|p| p.sink.as_ref().map(|tx| (p, tx)));
+        if feedback.is_none() && self.observer.is_none() {
             return;
-        };
-        let Some(tx) = &p.sink else { return };
+        }
         let event = TrafficEvent {
-            policy: p.name.clone(),
+            policy: plugin.map_or_else(|| self.compiled.policy_name.clone(), |p| p.name.clone()),
             model: self.model.clone(),
             generation: self.compiled.generation,
             sequence: self.seq,
@@ -465,7 +471,12 @@ impl Schedule {
             skipped: self.skipped,
             elapsed: at.elapsed(),
         };
-        if tx.try_send((p.policy.clone(), event)).is_err() {
+        if let Some(o) = &self.observer {
+            let _ = catch_unwind(AssertUnwindSafe(|| o.on_traffic(&event)));
+        }
+        if let Some((p, tx)) = feedback
+            && tx.try_send((p.policy.clone(), event)).is_err()
+        {
             self.metrics.dropped.fetch_add(1, Relaxed);
         }
     }
@@ -732,6 +743,7 @@ impl PreparedRouting {
                 scope: c.buckets.hash_one((&c.path, req.model, id)),
             });
         let mut run = Schedule {
+            observer: req.observer.filter(|o| o.traffic_enabled()).cloned(),
             session,
             compiled: c.clone(),
             metrics: self.metrics.clone(),

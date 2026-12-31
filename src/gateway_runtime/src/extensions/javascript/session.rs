@@ -171,7 +171,7 @@ impl Session {
     pub(super) async fn exports(
         &mut self,
         config: super::ScriptConfig,
-    ) -> Result<([bool; 7], bool, bool)> {
+    ) -> Result<([bool; 8], bool, bool)> {
         self.dispatch(move |inner| async move {
             let result = inner.exports(&config).await;
             (inner, result)

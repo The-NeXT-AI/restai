@@ -470,3 +470,181 @@ async fn wildcard_traffic_filter_conversion_and_deployment_auth_share_the_dispat
     assert_eq!(unused.accepted.load(Ordering::Relaxed), 0);
     g.control().shutdown(Duration::from_secs(1)).await;
 }
+
+#[tokio::test]
+async fn trusted_priority_order_rotates_only_authorized_keys_at_the_same_url() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let same = mock(move |r| {
+        let key = r.headers()["authorization"].to_str().unwrap().to_owned();
+        seen.lock().unwrap().push(key.clone());
+        async move {
+            if key == "Bearer canary" {
+                Response::builder()
+                    .status(401)
+                    .body(json_body(json!({})))
+                    .unwrap()
+            } else {
+                ok("rotated")
+            }
+        }
+    })
+    .await;
+    let other = upstream("never").await;
+    let mut c = config(&same, &same, &other);
+    c.routing.policies.clear();
+    c.routing.models[0].strategy = "priority".into();
+    let mut secrets = MapSecrets(Default::default());
+    for d in &mut c.routing.deployments {
+        secrets.0.insert(d.id.clone(), d.id.clone());
+        d.api_key_env = Some(d.id.clone());
+    }
+    let g = builder(c, plugin::Registry::builtins())
+        .secrets(Arc::new(secrets))
+        .build()
+        .await
+        .unwrap();
+    let request = |ids: &[&str], rotate| {
+        let mut req = request_chat();
+        req.extensions_mut().insert(CredentialOrder {
+            deployments: ids.iter().map(|id| id.to_string()).collect(),
+            rotate,
+        });
+        req
+    };
+    for ids in [&[][..], &["missing"], &["canary", "canary"]] {
+        assert!(!g.handle(request(ids, true)).await.status().is_success());
+    }
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(
+        g.handle(request(&["canary", "stable"], false))
+            .await
+            .status(),
+        401
+    );
+    assert_eq!(
+        g.handle(request(&["canary", "backup"], true))
+            .await
+            .status(),
+        401
+    );
+    assert_eq!(other.accepted.load(Ordering::Relaxed), 0);
+    let response = g.handle(request(&["canary", "stable"], true)).await;
+    assert_eq!(response.status(), 200);
+    assert!(text(response).await.contains("rotated"));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            "Bearer canary",
+            "Bearer canary",
+            "Bearer canary",
+            "Bearer stable"
+        ]
+    );
+    g.control().shutdown(Duration::from_secs(1)).await;
+}
+
+#[derive(Default)]
+struct Events(Mutex<Vec<TrafficStage>>, AtomicUsize);
+impl Observer for Events {
+    fn reports_enabled(&self) -> bool {
+        true
+    }
+    fn traffic_enabled(&self) -> bool {
+        true
+    }
+    fn on_traffic(&self, event: &TrafficEvent) {
+        self.0.lock().unwrap().push(event.stage);
+    }
+    fn on_report(&self, report: telemetry::RequestReport) {
+        if report.deployment.is_some() && report.status == 200 {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+#[tokio::test]
+async fn scoped_observer_receives_traffic_and_final_report() {
+    struct Factory;
+    impl Observer for Factory {
+        fn for_request(&self, extensions: &http::Extensions) -> Option<Arc<dyn Observer>> {
+            Some(extensions.get::<Arc<Events>>()?.clone())
+        }
+    }
+    let a = upstream("ok").await;
+    let c = config(&a, &a, &a);
+    let g = builder(c, plugin::Registry::builtins())
+        .observer(Arc::new(Factory))
+        .build()
+        .await
+        .unwrap();
+    let mut req = request_chat();
+    let events = Arc::new(Events::default());
+    req.extensions_mut().insert(events.clone());
+    assert!(text(g.handle(req).await).await.contains("ok"));
+    let _ = read(&g).await;
+    assert_eq!(
+        *events.0.lock().unwrap(),
+        [
+            TrafficStage::Decision,
+            TrafficStage::AttemptEnd,
+            TrafficStage::RequestEnd
+        ]
+    );
+    assert_eq!(events.1.load(Ordering::Relaxed), 1);
+    g.control().shutdown(Duration::from_secs(1)).await;
+}
+
+#[cfg(feature = "javascript")]
+#[tokio::test]
+async fn final_json_shares_js_state_and_rejects_before_dispatch() {
+    let a = mock(|req| async move {
+        let body = req.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["messages"][0]["content"], "masked!");
+        ok("echo")
+    })
+    .await;
+    let mut c = config(&a, &a, &a);
+    let file = std::env::temp_dir().join(format!("restai-final-filter-{}.js", std::process::id()));
+    std::fs::write(
+        &file,
+        r#"export const hooks={
+        on_request(b,s) {s.value=b.messages[0].content;b.messages[0].content='masked';return b;},
+        on_upstream_request(b,s) {
+            if(s.value==='reject') throw Error('deny');
+            if(s.value==='model') b.model='changed';
+            if(s.value==='stream') b.stream=true;
+            if(s.value==='limit') b.max_tokens=999;
+            b.max_tool_calls=1;
+            b.messages[0].content+='!';return b;
+        },
+        on_response(b,s){b.choices[0].message.content=s.value;return b;}
+    };"#,
+    )
+    .unwrap();
+    c.routes[0].filters = vec!["final".into()];
+    c.javascript = vec![javascript::ScriptConfig {
+        name: "final".into(),
+        path: file.file_name().unwrap().to_str().unwrap().into(),
+        filter: true,
+        ..Default::default()
+    }];
+    let g = builder(c, plugin::Registry::builtins())
+        .base_dir(file.parent().unwrap())
+        .build()
+        .await
+        .unwrap();
+    std::fs::remove_file(file).unwrap();
+    for msg in ["reject", "model", "stream", "limit"] {
+        let r = g
+            .handle(request_at(
+                "/v1/chat/completions",
+                json!({"model":"chat","messages":[{"role":"user","content":msg}]}),
+            ))
+            .await;
+        assert!(!r.status().is_success());
+    }
+    assert_eq!(a.accepted.load(Ordering::Relaxed), 0);
+    assert_eq!(read(&g).await, "hello");
+    g.control().shutdown(Duration::from_secs(1)).await;
+}

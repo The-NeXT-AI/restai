@@ -462,12 +462,17 @@ impl EmbeddedGateway {
                 .map(|body| GatewayBody::new(body, Some(lease), self.inner.tasks.stop.clone()));
             }
         }
+        let observer = self
+            .inner
+            .observer
+            .for_request(request.extensions())
+            .unwrap_or_else(|| self.inner.observer.clone());
         // Upgraded sockets must pin the instance/generation beyond the empty 101 body.
         request.extensions_mut().insert(lease.clone());
         let response = tokio::select! {
             biased;
             _ = self.inner.tasks.stop.cancelled() => None,
-            result = lease.generation.gateway.clone().handle(request, Some(self.inner.observer.clone())) =>
+            result = lease.generation.gateway.clone().handle(request, Some(observer)) =>
                 Some(match result { Ok(response) => response, Err(never) => match never {} }),
         };
         let Some(response) = response else {

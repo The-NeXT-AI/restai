@@ -234,3 +234,25 @@ async fn byok_keys_are_isolated_and_never_persisted_as_plaintext() {
         assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
     }
 }
+
+#[tokio::test]
+async fn shared_gateway_token_does_not_override_host_binding_identity() {
+    let a = server("a").await;
+    let b = server("b").await;
+    let mut c = cfg(&a.url, &b.url);
+    c.routing.binding.as_mut().unwrap().host_managed_identity = true;
+    let g = build(c).await;
+    assert_eq!(g.handle(call("alias", None, false)).await.status(), 401);
+    for (credential_id, expected) in [(1, "a"), (2, "b"), (1, "a")] {
+        let mut req = call("alias", None, false);
+        req.extensions_mut().insert(RoutingIdentity {
+            tenant_id: 1,
+            credential_id,
+        });
+        let response = g.handle(req).await;
+        assert_eq!(response.status(), 200);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["choices"][0]["message"]["content"], expected);
+    }
+}

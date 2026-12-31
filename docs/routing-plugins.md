@@ -8,9 +8,19 @@
 
 `restai.tiered_v1` 支持 `model = "*"`，精确匹配优先。省略部署的 `model` 会转发请求模型。`PolicyScope.model` 是配置选择器，`PlanInput.model`、软亲和和观察事件使用本次实际请求的模型。候选可使用不同推理协议，插件看到的是经过授权的候选及其上游协议。计量身份必须一致。
 
-执行顺序为请求过滤、流量决策、部署准入、协议转换、`HttpPolicy::prepare_deployment`、实际发送和响应过滤。宿主可在 `prepare_deployment` 使用选中部署的 ID 与 URL 准备鉴权。默认调用原有的 `prepare_inference`。URL 可含敏感查询参数，不应写入日志。发送前的 `upstream_deployment` 报告实际部署 ID，宿主无需从鉴权头反推选中项。
+执行顺序为请求过滤、流量决策、部署准入、协议转换、`HttpPolicy::prepare_deployment`、`on_upstream_request`、实际发送和响应过滤。宿主可在 `prepare_deployment` 使用选中部署的 ID 与 URL 准备鉴权。默认调用原有的 `prepare_inference`。URL 可含敏感查询参数，不应写入日志。发送前的 `upstream_deployment` 报告实际部署 ID，宿主无需从鉴权头反推选中项。
 
 切换额度域会重用已编码的正文和 HTTP 策略的改写结果。仅当整个组可以安全重放这些内容时，宿主才可让 `allow_deployment_replay` 返回 `true`。每个目标仍使用其配置的静态密钥。临时签名、限定目标的授权头或一次性票据应保留默认值。分层策略仍不适用于联邦转发、内置工具循环、请求字段规则、独立资源操作及 WebSocket 会话。
+
+### 嵌入式宿主的请求生命周期
+
+从 v0.4.0 起，Rust 的 `Filter::needs_upstream_json` 可选择启用 `on_upstream_request` 或其异步版本。JavaScript 的 `hooks.on_upstream_request(body, state, ctx)` 与同一模块的入口和响应钩子共享本次请求的状态。它看到供应商编码及 HTTP 准备后的 JSON，无法读取传输凭据。改变模型、流模式或受保护的输出上限会导致拒绝。允许收紧 `max_tool_calls`。每一轮内置 MCP 推理都检查该轮的 JSON，重试则复用已经检查的字节。对正文签名的宿主应保证签名之后的检查只读。WebSocket、独立资源和联邦传输不属于此钩子的覆盖范围。
+
+兼容旧式独立出站脚本时，设置 `filter = true` 和 `upstream_only = true`。仅执行出站钩子，缺少此导出时改用 `on_request`。宿主自行编码的独立 JSON 请求可调用 `Registry::prepare_upstream_json`，每次调用创建独立的过滤器实例。
+
+宿主可在经过认证的 HTTP 推理请求扩展中插入 `routing::CredentialOrder { deployments, rotate }`，只在无绑定的 `priority` 组内收窄候选并调整先后。空集、重复或越界 ID 都会被拒绝。设为 `rotate: true` 表示宿主明确允许在收到 401、403、429 或 5xx 后向同一端点的下一个静态密钥重放。请求有副作用时不要开启。不得与独立重试预算、动态签名、BYOK 或计费票据组合使用。受信任的 HTTP 策略也必须显式同意重放。网络传输异常不会触发引擎的自动密钥轮换。
+
+`Observer::for_request` 可从请求扩展中选取与本次请求关联的观察器，响应流结束前始终保留。实现 `traffic_enabled` 和非阻塞的 `on_traffic` 可接收分层决策、尝试结束和请求结束事件。此观察器与脚本隔离，独立于流量策略的 `observe` 能力。最终报告通过 `reports_enabled` 与 `on_report` 获取。
 
 ## 1. 当前就能运行的 Rust 灰度插件
 
@@ -174,3 +184,8 @@ JS 不接受 observe 权限。原生插件的反馈队列按网关实例共享�
 cargo run --locked -- --config src/core/examples/tiered-routing.toml --check
 cargo test --locked -p restai-embed --features protocol-openai,javascript --test tiered
 ```
+
+When an embedded host enables `binding.host_managed_identity`, it must supply a trusted
+`RoutingIdentity` extension for bound routes even with shared gateway API key authentication.
+An authenticated access or portal identity still takes precedence. Missing host identity
+fails closed so clients cannot share the binding of the internal gateway token.

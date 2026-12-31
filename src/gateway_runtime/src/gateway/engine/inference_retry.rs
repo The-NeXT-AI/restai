@@ -108,6 +108,32 @@ impl PreparedGateway {
         let mut upstream_body = Some(chain);
         let mut request_changes = Some(http);
         let mut last_limit: Option<RateLimitedReply> = None;
+        // Host-selected key chains are bounded by the original ordered
+        // subset. They cannot combine with a second retry budget or move a
+        // ticket, signature, or encoded body to a different endpoint.
+        let rotation = life
+            .credentials
+            .as_ref()
+            .filter(|c| c.rotate && c.deployments.len() > 1);
+        if rotation.is_some()
+            && (routing.is_none()
+                || max_retries != 0
+                || life.access.is_some()
+                || life.byok.is_some()
+                || route.byok
+                || route.config.api_key_env.is_none()
+                || route.peer_provider.is_some()
+                || route.portal_channel.is_some()
+                || life.schedule.is_some()
+                || route
+                    .http_policy
+                    .as_ref()
+                    .is_some_and(|p| !p.allow_deployment_replay()))
+        {
+            return Err(Error::Invalid(
+                "credential rotation requires replay-safe static routing".into(),
+            ));
+        }
         loop {
             if retries > 0 && Instant::now() >= deadline {
                 life.ctx.state.advance(Phase::Failed)?;
@@ -115,12 +141,21 @@ impl PreparedGateway {
                     last_limit.take().expect("saved 429").into_response(),
                 ));
             }
-            let body = if retries < max_retries {
+            let remaining = rotation
+                .zip(life.deployment.as_ref())
+                .and_then(|(chain, current)| {
+                    let id = current.id();
+                    let at = chain.deployments.iter().position(|d| d == id.as_ref())?;
+                    let rest = &chain.deployments[at + 1..];
+                    (!rest.is_empty()).then_some(rest)
+                });
+            let retain = remaining.is_some() || retries < max_retries;
+            let body = if retain {
                 share_request(upstream_body.as_ref().expect("buffered request"))
             } else {
                 upstream_body.take().expect("buffered request")
             };
-            let http = if retries < max_retries {
+            let http = if retain {
                 request_changes.as_ref().expect("request headers").clone()
             } else {
                 request_changes.take().expect("request headers")
@@ -169,7 +204,7 @@ impl PreparedGateway {
                 response.observer = Some(observer);
             }
             drop(last_limit.take());
-            if retries >= max_retries {
+            if !retain {
                 drop(request_owner.take());
                 drop(request_budget.take());
             }
@@ -193,6 +228,7 @@ impl PreparedGateway {
                 return Ok(Outcome::Accepted(response, winner));
             }
 
+            let rotate = matches!(response.status().as_u16(), 401 | 403 | 429 | 500..=599);
             let received = Instant::now();
             let retry_after = response.headers().get(header::RETRY_AFTER);
             let provider_delay = crate::config::inference_retry::retry_after(retry_after);
@@ -233,6 +269,64 @@ impl PreparedGateway {
             }
             if temporary && let Some(d) = &mut life.deployment {
                 d.mark_temporary();
+            }
+            if rotate
+                && let (Some(ids), Some(selected)) = (remaining, routing)
+                && Instant::now() < deadline
+            {
+                if temporary && let Some(d) = &mut life.deployment {
+                    d.complete_rate_limit_rejection();
+                }
+                drop(life.deployment.take());
+                drop(life._scopes.pop().expect("upstream origin permit"));
+                let next = self
+                    .routing
+                    .resolve_request(
+                        crate::routing::RoutingRequest {
+                            index: selected.entry,
+                            model,
+                            output_cap: selected.output_cap,
+                            order: Some(ids),
+                            ..Default::default()
+                        },
+                        |i| {
+                            let other = &self.routes[i];
+                            !other.byok
+                                && other.peer_provider.is_none()
+                                && other.portal_channel.is_none()
+                                && other.config.api_key_env.is_some()
+                                && other.urls == route.urls
+                                && other.config.upstream_protocol == route.config.upstream_protocol
+                                && other.effective_model == route.effective_model
+                                && other.metering_model == route.metering_model
+                        },
+                        |i| match self.routes[i]
+                            .upstream_admission
+                            .acquire(self.upstream_limit)
+                        {
+                            Ok(p) => Ok(Some(p)),
+                            Err(Error::Busy) => Ok(None),
+                            Err(e) => Err(e),
+                        },
+                    )
+                    .await;
+                if let Ok((mut selection, permit)) = next {
+                    route = &self.routes[selection.route];
+                    selection.lease.reserve_tokens(
+                        upstream_body.as_ref().expect("retained request"),
+                        route.upstream.as_ref(),
+                        route.effective_model.as_deref().unwrap_or(model),
+                        stream,
+                    )?;
+                    winner = Some(selection.route);
+                    if let Some(o) = &mut life.observation {
+                        o.report.deployment = Some(selection.lease.id());
+                        o.report.upstream_request_id = None;
+                    }
+                    life._scopes.push(permit);
+                    life.deployment = Some(selection.lease);
+                    continue;
+                }
             }
             if !temporary || max_retries == 0 {
                 life.ctx.state.advance(Phase::Failed)?;

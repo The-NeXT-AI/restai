@@ -12,6 +12,8 @@ pub struct ScriptConfig {
     pub protocol: Option<String>,
     /// Register the exported `hooks` object under `name` in route.filters.
     pub filter: bool,
+    /// Run only the final JSON hook. Accept on_request for legacy final-only modules.
+    pub upstream_only: bool,
     /// Register a dedicated, capability-limited routing script instead of hooks.
     pub routing: Option<Vec<crate::routing::Capability>>,
     /// Active VMs across all workers for this script, fail-fast when full.
@@ -42,6 +44,7 @@ impl Default for ScriptConfig {
             path: String::new(),
             protocol: None,
             filter: false,
+            upstream_only: false,
             routing: None,
             max_instances: 64,
             memory_limit: 16 * 1024 * 1024,
@@ -109,6 +112,7 @@ impl ScriptConfig {
         if self.name.is_empty()
             || self.name.len() > 128
             || self.path.is_empty()
+            || (self.upstream_only && (!self.filter || self.protocol.is_some()))
             || (!self.filter && self.protocol.is_none() && self.routing.is_none())
             || self.routing.as_ref().is_some_and(|caps| {
                 self.filter
