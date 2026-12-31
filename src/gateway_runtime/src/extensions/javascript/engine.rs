@@ -32,13 +32,26 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Hooks {
+    request: bool,
+    response: bool,
+    event: bool,
+    events: bool,
+    sse_end: bool,
+    billing: bool,
+    ws_open: bool,
+    ws_message: bool,
+    ws_close: bool,
+    upstream_request: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct Definition {
     pub(super) config: Arc<ScriptConfig>,
     program: Arc<super::cache::Program>,
     prepared: Arc<std::sync::OnceLock<Prepared>>,
-    hooks: [bool; 8],
-    batch_events: bool,
+    hooks: Hooks,
     batch_deltas: bool,
     http: reqwest::Client,
     instances: Arc<Semaphore>,
@@ -101,8 +114,7 @@ pub(super) async fn install(
             config: Arc::new(config.clone()),
             program: super::cache::Program::prepare("restai-user", source),
             prepared: Arc::default(),
-            hooks: [false; 8],
-            batch_events: false,
+            hooks: Hooks::default(),
             batch_deltas: false,
             instances: Arc::new(Semaphore::new(config.max_instances)),
             http: reqwest::Client::builder()
@@ -114,7 +126,7 @@ pub(super) async fn install(
                 .map_err(Error::http)?,
         };
         let mut session = def.session().await?;
-        (def.hooks, def.batch_events, def.batch_deltas) = session.exports(config.clone()).await?;
+        (def.hooks, def.batch_deltas) = session.exports(config.clone()).await?;
         session.close().await?;
         let def = Arc::new(def);
         if let Some(name) = &config.protocol {
@@ -293,50 +305,45 @@ impl EngineSession {
             timeout: duration,
         })
     }
-    pub(super) async fn exports(&self, config: &ScriptConfig) -> Result<([bool; 8], bool, bool)> {
+    pub(super) async fn exports(&self, config: &ScriptConfig) -> Result<(Hooks, bool)> {
         self.context
-            .with(|ctx| -> Result<([bool; 8], bool, bool)> {
-                let mut hooks = [false; 8];
-                let mut batch_events = false;
+            .with(|ctx| -> Result<(Hooks, bool)> {
+                let mut hooks = Hooks::default();
                 let mut batch_deltas = false;
                 if config.filter {
                     let object: Object = ctx.globals().get("__hooks").map_err(js_error)?;
-                    for (i, name) in [
-                        "on_request",
-                        "on_response",
-                        "on_event",
-                        "on_billing",
-                        "on_ws_open",
-                        "on_ws_message",
-                        "on_ws_close",
-                        "on_upstream_request",
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        let value: JsValue = object.get(*name).map_err(js_error)?;
-                        hooks[i] = value.is_function();
+                    let exported = |name: &str| -> Result<bool> {
+                        let value: JsValue = object.get(name).map_err(js_error)?;
                         if !value.is_undefined() && !value.is_function() {
                             return Err(Error::Config(format!(
                                 "JS hook {name} must be a function"
                             )));
                         }
-                    }
-                    let batch: JsValue = object.get("on_events").map_err(js_error)?;
-                    if !batch.is_undefined() && !batch.is_function() {
-                        return Err(Error::Config("on_events must be a function".into()));
-                    }
-                    batch_events = batch.is_function();
-                    hooks[2] |= batch_events;
+                        Ok(value.is_function())
+                    };
+                    hooks = Hooks {
+                        request: exported("on_request")?,
+                        response: exported("on_response")?,
+                        event: exported("on_event")?,
+                        events: exported("on_events")?,
+                        sse_end: exported("on_sse_end")?,
+                        billing: exported("on_billing")?,
+                        ws_open: exported("on_ws_open")?,
+                        ws_message: exported("on_ws_message")?,
+                        ws_close: exported("on_ws_close")?,
+                        upstream_request: exported("on_upstream_request")?,
+                    };
                     if config.upstream_only {
-                        if !hooks[0] && !hooks[7] {
+                        if !hooks.request && !hooks.upstream_request {
                             return Err(Error::Config(
                                 "expected on_upstream_request or on_request".into(),
                             ));
                         }
-                        hooks[..7].fill(false);
-                        batch_events = false;
-                    } else if !hooks.iter().any(|x| *x) {
+                        hooks = Hooks {
+                            upstream_request: hooks.upstream_request,
+                            ..Hooks::default()
+                        };
+                    } else if hooks == Hooks::default() {
                         return Err(Error::Config("JS hooks export is empty".into()));
                     }
                 }
@@ -365,7 +372,7 @@ impl EngineSession {
                         }
                     }
                 }
-                Ok((hooks, batch_events, batch_deltas))
+                Ok((hooks, batch_deltas))
             })
             .await
     }
@@ -765,7 +772,7 @@ impl JsFilter {
 
 impl Filter for JsFilter {
     fn needs_websocket(&self) -> bool {
-        self.def.hooks[4..7].iter().any(|v| *v)
+        self.def.hooks.ws_open || self.def.hooks.ws_message || self.def.hooks.ws_close
     }
     fn on_ws_open_async<'a>(
         &'a mut self,
@@ -773,7 +780,7 @@ impl Filter for JsFilter {
         session: &'a crate::plugin::WebSocketSession,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            if self.def.hooks[4] {
+            if self.def.hooks.ws_open {
                 let _: (Option<Value>, _) =
                     self.call_owned("on_ws_open", session.clone(), ctx).await?;
             }
@@ -787,7 +794,7 @@ impl Filter for JsFilter {
         message: Value,
     ) -> BoxFuture<'a, Result<Vec<Value>>> {
         Box::pin(async move {
-            if !self.def.hooks[5] {
+            if !self.def.hooks.ws_message {
                 return Ok(vec![message]);
             }
             let input = json!({"direction":direction,"message":message});
@@ -798,7 +805,7 @@ impl Filter for JsFilter {
     }
     fn on_ws_close_async<'a>(&'a mut self, ctx: &'a RequestContext) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let result = if self.def.hooks[6] {
+            let result = if self.def.hooks.ws_close {
                 self.call_owned::<_, Option<Value>>(
                     "on_ws_close",
                     json!({"phase":format!("{:?}",ctx.state.phase())}),
@@ -817,10 +824,10 @@ impl Filter for JsFilter {
     }
 
     fn needs_request_json(&self) -> bool {
-        self.def.hooks[0]
+        self.def.hooks.request
     }
     fn needs_upstream_json(&self) -> bool {
-        self.def.config.upstream_only || self.def.hooks[7]
+        self.def.config.upstream_only || self.def.hooks.upstream_request
     }
     fn on_upstream_request_async<'a>(
         &'a mut self,
@@ -828,7 +835,7 @@ impl Filter for JsFilter {
         input: &'a mut Value,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let name = if self.def.hooks[7] {
+            let name = if self.def.hooks.upstream_request {
                 "on_upstream_request"
             } else {
                 "on_request"
@@ -838,13 +845,13 @@ impl Filter for JsFilter {
         })
     }
     fn needs_response_json(&self) -> bool {
-        self.def.hooks[1]
+        self.def.hooks.response
     }
     fn needs_sse_events(&self) -> bool {
-        self.def.hooks[2]
+        self.def.hooks.event || self.def.hooks.events || self.def.hooks.sse_end
     }
     fn needs_billing(&self) -> bool {
-        self.def.hooks[3]
+        self.def.hooks.billing
     }
     fn asynchronous(&self) -> bool {
         true
@@ -870,10 +877,11 @@ impl Filter for JsFilter {
             *input = self
                 .call_json("on_request", std::mem::take(input), ctx)
                 .await?;
-            if !self.def.hooks[1]
-                && !self.def.hooks[2]
-                && !self.def.hooks[3]
-                && !self.def.hooks[4..].iter().any(|v| *v)
+            if !self.needs_response_json()
+                && !self.needs_sse_events()
+                && !self.needs_billing()
+                && !self.needs_websocket()
+                && !self.needs_upstream_json()
                 && let Some(session) = self.session.take()
             {
                 session.close().await?;
@@ -899,8 +907,11 @@ impl Filter for JsFilter {
         event: Event,
     ) -> BoxFuture<'a, Result<Vec<Event>>> {
         Box::pin(async move {
+            if !self.def.hooks.event && !self.def.hooks.events {
+                return Ok(vec![event]);
+            }
             let wire = WireEvent::try_from(event.clone())?;
-            let output: Option<Vec<WireEvent>> = if self.def.batch_events {
+            let output: Option<Vec<WireEvent>> = if self.def.hooks.events {
                 self.call_owned::<_, Option<Vec<WireEvent>>>("on_events", vec![wire], ctx)
                     .await?
                     .0
@@ -915,8 +926,25 @@ impl Filter for JsFilter {
             ))
         })
     }
+    fn on_sse_end_async<'a>(
+        &'a mut self,
+        ctx: &'a mut RequestContext,
+    ) -> BoxFuture<'a, Result<Vec<Event>>> {
+        Box::pin(async move {
+            if !self.def.hooks.sse_end {
+                return Ok(Vec::new());
+            }
+            let (tail, _): (Option<Vec<WireEvent>>, _) =
+                self.call_owned("on_sse_end", json!({}), ctx).await?;
+            Ok(tail
+                .unwrap_or_default()
+                .into_iter()
+                .map(Event::from)
+                .collect())
+        })
+    }
     fn batch_sse(&self) -> bool {
-        self.def.batch_events
+        self.def.hooks.events
     }
     fn on_events_async<'a>(
         &'a mut self,

@@ -87,6 +87,15 @@ pub trait Filter: Send {
     fn on_event(&mut self, _ctx: &mut RequestContext, event: Event) -> Result<Vec<Event>> {
         Ok(vec![event])
     }
+    /// Drain any held events once at the end of a successfully decoded HTTP
+    /// SSE stream, including clean EOF without a protocol marker. Runs after
+    /// this filter's last input and before on_finish. Output passes through
+    /// subsequent SSE filters. Hold or flush before an in-band terminator in
+    /// on_event if the client must receive buffered text before that marker.
+    /// Not a cleanup hook: cancellation and failed streams can skip this.
+    fn on_sse_end(&mut self, _ctx: &mut RequestContext) -> Result<Vec<Event>> {
+        Ok(Vec::new())
+    }
     /// Observe raw upstream data before conversion. Disabled unless requested.
     fn needs_billing(&self) -> bool {
         false
@@ -117,6 +126,12 @@ pub trait Filter: Send {
         event: Event,
     ) -> BoxFuture<'a, Result<Vec<Event>>> {
         Box::pin(async move { self.on_event(ctx, event) })
+    }
+    fn on_sse_end_async<'a>(
+        &'a mut self,
+        ctx: &'a mut RequestContext,
+    ) -> BoxFuture<'a, Result<Vec<Event>>> {
+        Box::pin(async move { self.on_sse_end(ctx) })
     }
     fn on_billing_async<'a>(
         &'a mut self,
@@ -711,31 +726,58 @@ pub async fn filter_events_async(
     {
         return filter_events(filters, ctx, events, max);
     }
+    run_sse_filters(filters, ctx, events, max, false).await
+}
+
+/// Process the final (possibly empty) input batch. Each filter gets the
+/// previous stage's entire output, including its tail, before it drains itself.
+/// Do not run this on an error, or pass an already filtered batch here.
+pub async fn finish_sse_async(
+    filters: &mut [Box<dyn Filter>],
+    ctx: &mut RequestContext,
+    events: Vec<Event>,
+    max: usize,
+) -> Result<Vec<Event>> {
+    run_sse_filters(filters, ctx, events, max, true).await
+}
+
+async fn run_sse_filters(
+    filters: &mut [Box<dyn Filter>],
+    ctx: &mut RequestContext,
+    mut events: Vec<Event>,
+    max: usize,
+    last: bool,
+) -> Result<Vec<Event>> {
     validate_events(&events, max)?;
-    let mut events = events;
     for filter in filters.iter_mut().filter(|f| f.needs_sse_events()) {
         if filter.batch_sse() {
             events = filter.on_events_async(ctx, events, max).await?;
             validate_events(&events, max)?;
-            continue;
+        } else {
+            let mut next = Vec::new();
+            let mut size = 0usize;
+            for event in events {
+                let output = if filter.asynchronous() {
+                    filter.on_event_async(ctx, event).await?
+                } else {
+                    filter.on_event(ctx, event)?
+                };
+                append_events(&mut next, output, &mut size, max)?;
+            }
+            events = next;
         }
-        let mut next = Vec::new();
-        let mut size = 0usize;
-        for event in events {
-            let output = if filter.asynchronous() {
-                filter.on_event_async(ctx, event).await?
+        if last {
+            let mut tail = if filter.asynchronous() {
+                filter.on_sse_end_async(ctx).await?
             } else {
-                filter.on_event(ctx, event)?
+                filter.on_sse_end(ctx)?
             };
-            for event in output {
-                size = size.saturating_add(event.encoded_len()?);
-                if size > max || next.len() >= 1024 {
-                    return Err(Error::Limit("plugin event expansion"));
-                }
-                next.push(event);
+            if !tail.is_empty() {
+                // A tail shares the final batch's byte and event budget.
+                events.append(&mut tail);
+                validate_events(&events, max)?;
             }
         }
-        events = next;
     }
     Ok(events)
 }

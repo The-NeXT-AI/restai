@@ -4035,7 +4035,7 @@ impl PreparedGateway {
                             if let Some(decoder)=&mut meter_only {decoder.finish()?;}
                             if funded {let record=codecs.as_ref().and_then(|(d,_)|d.billing()).or_else(||meter_only.as_ref().and_then(|d|d.billing()));if let Some(record)=record {let complete=codecs.as_ref().is_some_and(|(d,_)|d.billing_complete())||meter_only.as_ref().is_some_and(|d|d.billing_complete());life.observe_usage(record,complete)?;}}
                             life.upstream_complete=true;
-                            plugin::filter_events_async(&mut life.filters,&mut life.ctx,out,c.max_event_bytes).await
+                            plugin::finish_sse_async(&mut life.filters,&mut life.ctx,out,c.max_event_bytes).await
                         }.await;
                         match finished {
                             Ok(mut events)=>{life.finish_accounting().await?;for output in event_batches(&mut events){yield Frame::data(output?);}life.ctx.state.advance(Phase::Completed)?;}
@@ -4154,12 +4154,36 @@ impl PreparedGateway {
                                 plugin::observe_billing(&mut life.filters,&mut life.ctx,input,c.max_event_bytes).await?;
                             }
                         }
-                        if filter_sse{pending=plugin::filter_events_async(&mut life.filters,&mut life.ctx,std::mem::take(&mut pending),c.max_event_bytes.saturating_mul(4)).await?;}
-                        else{plugin::validate_events(&pending,c.max_event_bytes.saturating_mul(4))?;}
-                        Ok::<(),Error>(())
+                        let max = c.max_event_bytes.saturating_mul(4);
+                        let terminal = codecs.as_ref().is_some_and(|(d,_)| d.is_complete())
+                            || meter_only.as_ref().is_some_and(|d| d.is_complete());
+                        if filter_sse {
+                            // A completed decoder is recycled without another EOF poll.
+                            // Keep the last batch unfiltered until the whole chunk has
+                            // been checked, so a split trailer cannot drain it twice.
+                            if terminal && start + c.buffer_size < chunk.len() {
+                                plugin::validate_events(&pending, max)?;
+                                return Ok(false);
+                            }
+                            let events = std::mem::take(&mut pending);
+                            pending = if terminal {
+                                if let Err(error) = sse.finish() {
+                                    life.upstream_complete = false;
+                                    return Err(error);
+                                }
+                                life.upstream_complete = true;
+                                plugin::finish_sse_async(&mut life.filters, &mut life.ctx, events, max).await?
+                            } else {
+                                plugin::filter_events_async(&mut life.filters, &mut life.ctx, events, max).await?
+                            };
+                        } else {
+                            plugin::validate_events(&pending, max)?;
+                        }
+                        Ok::<bool,Error>(!(life.durable() && terminal))
                     }.await;
                     match transformed{
-                        Ok(())=>{let terminal=codecs.as_ref().is_some_and(|(d,_)|d.is_complete())||meter_only.as_ref().is_some_and(|d|d.is_complete());if !(life.durable() && terminal) {for output in event_batches(&mut pending){yield Frame::data(output?);}}}
+                        Ok(true) => for output in event_batches(&mut pending) { yield Frame::data(output?); },
+                        Ok(false) => {}
                         Err(error)=>{life.ctx.state.advance(Phase::Failed)?;let packet=stream_error_for(&error,Some(client.as_ref()));if !transform {Err::<(),Error>(error)?;}yield Frame::data(packet.into());return;}
                     }
                 }
@@ -4167,7 +4191,7 @@ impl PreparedGateway {
                 if terminal {
                     #[cfg(feature = "otel")]
                     if let Some(call)=life.observation.as_ref().and_then(|o|o.otel.as_ref()).and_then(|o|o.current()){call.end(true);}
-                    if life.durable() && let Err(error)=sse.finish() {life.ctx.state.advance(Phase::Failed)?;life.upstream_complete=false;Err::<(),Error>(error)?;}
+                    if life.durable() && !filter_sse && let Err(error)=sse.finish() {life.ctx.state.advance(Phase::Failed)?;life.upstream_complete=false;Err::<(),Error>(error)?;}
                     life.upstream_complete=true;
                     life.finish_accounting().await?;
                 }

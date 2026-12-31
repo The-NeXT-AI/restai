@@ -78,6 +78,40 @@ let app = axum::Router::new()
 
 宿主身份可通过 `HostContext` request extension 注入到插件 `RequestContext.metadata`，不读取客户端自报身份头；其编码大小受实例限制。`Observer::on_finish` 观察终态，不会让请求路径自动解析 JSON/SSE；回调应非阻塞，panic 被隔离。Rust 原生插件是可信代码，内部线程、外部扣费可靠投递与任意内存分配不在 Embed 的隔离/生命周期保证范围内。
 
+## SSE 流结束钩子
+
+使用请求级的 `Filter` 实例或 QuickJS `state` 保存跨事件的内容。例如，隐私过滤器可以只保留可能构成占位符的末尾前缀，收到下一段文本后继续匹配。CLI 和 Embed 使用同一条过滤器链。
+
+- Rust 实现 `Filter::on_sse_end(&mut self, ctx: &mut RequestContext) -> Result<Vec<Event>>`，默认返回空列表。`needs_sse_events()` 必须为真。异步过滤器将 `asynchronous()` 设为真，并可覆盖 `on_sse_end_async`。
+- QuickJS 导出 `hooks.on_sse_end(_, state, ctx)`。首个参数是空对象，后两个参数与 `on_event` 或 `on_events` 共享请求状态和上下文。返回事件数组或解析为数组的 Promise。没有内容时返回 `[]`。
+- 每个过滤器处理完自己的最后一批输入后，网关调用它的结束钩子一次。返回的事件追加到当前批次，一起受字节上限和 1024 条事件上限约束，再依次交给后续过滤器。MCP 多轮调用只对最终客户端流收尾。
+
+协议解码器确认结束时，网关无需等待连接关闭。没有终止标记时，只有 SSE 帧完整且协议允许正常 EOF 才会收尾。上游读取失败、协议校验失败或客户端提前取消时，不能依赖此钩子执行清理。Rust 清理逻辑仍放在 `on_finish`。普通 JSON 响应和 WebSocket 帧不触发此钩子。
+
+`[DONE]` 等协议终止标记会先进入常规事件钩子。客户端可能收到标记就停止读取，因此要在转发标记前先输出缓存内容。下面的示例将一个事件延迟到下一个事件到达，遇到标记或正常 EOF 就释放缓存。
+
+```js
+function flush(state) {
+  const event = state.pending;
+  delete state.pending;
+  return event ? [event] : [];
+}
+
+export const hooks = {
+  on_event(event, state) {
+    const ready = flush(state);
+    if (event.data === "[DONE]") return [...ready, event];
+    state.pending = event;
+    return ready;
+  },
+  on_sse_end(_, state) {
+    return flush(state);
+  }
+};
+```
+
+完整测试见 [Rust](tests/sse_end.rs) 和 [QuickJS](tests/javascript.rs)。
+
 ## 响应所有权和完成语义
 
 原生 `GatewayData: Buf` 保留分段输出与精细消费跟踪。固定长度响应的生命周期附着于最终数据，不依赖额外 EOF poll。Body 或数据被部分消费/未消费即丢弃会取消；完成和取消只执行一次终态回调。

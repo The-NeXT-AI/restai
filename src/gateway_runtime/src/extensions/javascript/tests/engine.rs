@@ -10,8 +10,10 @@ fn definition(source: &str) -> Definition {
         config: Arc::new(ScriptConfig::default()),
         program: super::super::cache::Program::prepare("restai-user", Arc::from(source)),
         prepared: Arc::default(),
-        hooks: [true, false, false, false, false, false, false, false],
-        batch_events: false,
+        hooks: Hooks {
+            request: true,
+            ..Hooks::default()
+        },
         batch_deltas: false,
         http: reqwest::Client::new(),
         instances: Arc::new(Semaphore::new(1)),
@@ -229,7 +231,12 @@ fn cleanup_reservations_are_bounded_and_recover_when_released() {
 
 fn ws_definition(source: &str) -> Definition {
     let mut d = definition(source);
-    d.hooks = [false, false, false, false, true, true, true, false];
+    d.hooks = Hooks {
+        ws_open: true,
+        ws_message: true,
+        ws_close: true,
+        ..Hooks::default()
+    };
     d
 }
 fn ws_info() -> crate::plugin::WebSocketSession {

@@ -1533,3 +1533,61 @@ async fn byok_server_tools_reuses_request_key_for_model_rounds_but_not_mcp_and_r
     assert_eq!((r.input_tokens, r.output_tokens), (Some(10), Some(4)));
     assert_eq!(r.estimated_cost.as_deref(), Some("0.000018"));
 }
+
+#[tokio::test]
+async fn server_tools_drains_only_the_final_client_stream() {
+    use restai_embed::{
+        Result,
+        plugin::{Filter, Module, RequestContext},
+        sse::Event,
+    };
+    #[derive(Default)]
+    struct Terminal(Option<Event>);
+    impl Module for Terminal {
+        fn name(&self) -> &str {
+            "hold-terminal"
+        }
+        fn create(&self) -> Box<dyn Filter> {
+            Box::new(Self::default())
+        }
+    }
+    impl Filter for Terminal {
+        fn on_event(&mut self, _: &mut RequestContext, event: Event) -> Result<Vec<Event>> {
+            if event.data == "[DONE]" {
+                self.0 = Some(event);
+                Ok(vec![])
+            } else {
+                Ok(vec![event])
+            }
+        }
+        fn on_sse_end(&mut self, _: &mut RequestContext) -> Result<Vec<Event>> {
+            let terminal = self.0.take().expect("one terminal per client stream");
+            Ok(vec![Event::data("flushed"), terminal])
+        }
+    }
+    let m = mcp(McpOptions::default()).await;
+    let model = model("openai", ModelOptions::default()).await;
+    let mut c = gwconfig(&model.server.url, "openai", "openai");
+    let mut registry = Registry::builtins();
+    registry
+        .register_module(Arc::new(Terminal::default()))
+        .unwrap();
+    c.routes[0].filters.push("hold-terminal".into());
+    let g = EmbeddedGateway::builder(c)
+        .registry(registry)
+        .auth(AuthPolicy::HostManaged)
+        .server_tools(settings(&m.server.url))
+        .build()
+        .await
+        .unwrap();
+    let (status, b) = request(&g, input("openai", true)).await;
+    let wire = std::str::from_utf8(&b).unwrap();
+    assert_eq!(status, 200, "{wire}");
+    assert_eq!(model.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        wire.ends_with("data: flushed\n\ndata: [DONE]\n\n"),
+        "{wire}"
+    );
+    assert_eq!(wire.matches("flushed").count(), 1);
+    assert_eq!(wire.matches("[DONE]").count(), 1);
+}

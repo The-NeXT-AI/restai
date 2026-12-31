@@ -147,8 +147,14 @@ impl PreparedGateway {
                 deltas.extend([Delta::Usage(completion.usage),Delta::Finish(completion.reason),Delta::End]);
                 for delta in deltas {
                     let encoded=async {
-                        let events=encoder.encode(delta)?;
-                        plugin::filter_events_async(&mut life.filters,&mut life.ctx,events,self.config.max_event_bytes.saturating_mul(4)).await
+                        let last = matches!(delta, Delta::End);
+                        let events = encoder.encode(delta)?;
+                        let max = self.config.max_event_bytes.saturating_mul(4);
+                        if last {
+                            plugin::finish_sse_async(&mut life.filters, &mut life.ctx, events, max).await
+                        } else {
+                            plugin::filter_events_async(&mut life.filters, &mut life.ctx, events, max).await
+                        }
                     }.await;
                     let mut events=match encoded {
                         Ok(events)=>events,

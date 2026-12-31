@@ -461,6 +461,7 @@ proxy_password_env = "RESTAI_EDGE_PROXY_PASSWORD"
 - **协议与过滤器**：可通过 Rust `ProtocolAdapter`（[`custom_protocol.rs`](src/core/examples/custom_protocol.rs)）或 QuickJS `protocol` 对象（[`javascript.toml`](src/core/examples/javascript.toml)、[`custom_protocol.js`](src/core/examples/custom_protocol.js)）扩展私有协议及请求/响应/SSE/WS 过滤逻辑。
 - **QuickJS 运行时**：默认启用（可用 `--no-default-features --features protocols` 移除）。内置受 origin 白名单与次数/并发/体积/超时约束的异步 `fetch`（默认禁网）、njs 风格 `Buffer`、`crypto`/WebCrypto、`TextEncoder`/`Decoder`、`querystring`、`zlib`、只读 XML 及显式授权的异步 `fs` / `process.env` 子集（[`standard_library.toml`](src/core/examples/standard_library.toml)）。
 - **Rust 宿主 JSON/协议 API**：支持局部 SIMD 提取、原文替换、内置协议 JSON/SSE 编解码与流式 `state.append`（[`host_protocol.toml`](src/core/examples/host_protocol.toml)）。
+- **SSE 流结束钩子**。Rust 的 `on_sse_end`、`on_sse_end_async` 和 QuickJS 的 `hooks.on_sse_end(_, state, ctx)` 可在协议正常结束或接受 EOF 时补发缓存事件。补发内容继续经过后续过滤器。遇到 `[DONE]` 等终止标记时，应先输出缓存文本再转发标记。见 [SDK 用法](src/embed/README.md#sse-流结束钩子)。
 - **观测钩子（`on_billing`）**：读取转换前上游用量并合并累计 token/cache/金额快照（仅用于观测，并非自动扣费或 exactly-once 结算）。
 - **执行模型**：默认运行在有界专用 executor（支持低延迟 inline 模式），具备进程内 bytecode cache、标准库惰性加载与批量 SSE 投递；每会话独立 runtime/context，脚本更新需显式重载配置。
 

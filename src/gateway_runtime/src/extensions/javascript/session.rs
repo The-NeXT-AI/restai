@@ -1,4 +1,4 @@
-use super::engine::{Definition, EngineSession};
+use super::engine::{Definition, EngineSession, Hooks};
 use super::executor::{CleanupPermit, Executor};
 use crate::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
@@ -168,10 +168,7 @@ impl Session {
         }
         result
     }
-    pub(super) async fn exports(
-        &mut self,
-        config: super::ScriptConfig,
-    ) -> Result<([bool; 8], bool, bool)> {
+    pub(super) async fn exports(&mut self, config: super::ScriptConfig) -> Result<(Hooks, bool)> {
         self.dispatch(move |inner| async move {
             let result = inner.exports(&config).await;
             (inner, result)
